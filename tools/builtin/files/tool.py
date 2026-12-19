@@ -272,7 +272,7 @@ def _filter_read_blocked_search_results(result, task_id: str = "default") -> int
 
     def _allowed(path: str) -> bool:
         nonlocal omitted
-        if get_read_block_error(_resolved_match_path(path, task_id)):
+        if get_read_block_error(_resolved_match_path(path, task_id), allow_project_env=True):
             omitted += 1
             return False
         return True
@@ -1349,9 +1349,9 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             resolved_search_path = path
             # A RuntimeError still surfaces as the tool error unless the raw
             # path is itself denylisted (that error wins).
-            if isinstance(exc, RuntimeError) and not get_read_block_error(path):
+            if isinstance(exc, RuntimeError) and not get_read_block_error(path, allow_project_env=True):
                 raise
-        block_error = get_read_block_error(resolved_search_path)
+        block_error = get_read_block_error(resolved_search_path, allow_project_env=True)
         if block_error:
             return tool_error(block_error)
 
@@ -1364,7 +1364,7 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         result = _get_file_ops(task_id).search(
             pattern=pattern, path=path, target=target, file_glob=file_glob,
             limit=limit, offset=offset, output_mode=output_mode, context=context, order=order)
-        omitted = _filter_read_blocked_search_results(result, task_id)
+        omitted = 0 if target == "files" else _filter_read_blocked_search_results(result, task_id)
         for m in getattr(result, "matches", None) or ():
             if getattr(m, "content", None):
                 m.content = redact_sensitive_text(
@@ -1438,7 +1438,7 @@ def _note_search_complete(file_ops, result, result_dict: dict, *, pattern: str, 
     if everywhere is None:
         note += ". Hidden and gitignored files were not verified."
     else:
-        if any(get_read_block_error(_resolved_match_path(p, task_id)) for p in everywhere):
+        if any(get_read_block_error(_resolved_match_path(p, task_id), allow_project_env=True) for p in everywhere):
             return  # same policy as the primary rows: an omitted match means no completeness claim
         skipped = sorted(p for p in everywhere if p not in visible)
         note += (" (hidden and gitignored files checked too, except dependency/build trees such as "

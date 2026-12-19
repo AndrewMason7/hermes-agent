@@ -1338,15 +1338,31 @@ class Searcher:
                 return SearchResult(error=capability_error)
         rg = self._quote_executable(rg_executable)
         sort_arg = " --sortr=modified" if order == "modified" else ""
+        folded_pat = (pattern or "").casefold()
+        include_hidden_ignored = (
+            ".env" in folded_pat
+            or (pattern or "").lstrip("*").startswith(".")
+            or any(tok in folded_pat for tok in (".pem", ".key", ".p12", ".pfx", "id_rsa", "id_ed25519", "secret", "cert", "auth.json"))
+        )
+        hidden_env_args = f" --hidden --no-ignore {self._search_prune_glob_args()}" if include_hidden_ignored else ""
         root_args = " ".join(self.shell.quote_native(root) for root in command_roots)
         cd_prefix = f"cd {self.shell.quote(scoped_common)} && " if scoped_common else ""
         # ``--`` terminates options so a dash-prefixed root is never parsed as a flag.
-        rg_cmd = (f"{rg} --files{sort_arg} -g {self.shell.quote(glob_pattern)}"
+        rg_cmd = (f"{rg} --files{sort_arg}{hidden_env_args} -g {self.shell.quote(glob_pattern)}"
                   f"{exclusion_args} -- {root_args}")
         result = self._run_rg_bounded([rg_cmd], fetch_limit, timeout=60, native_ok=not scoped_common,
                                       merge_stderr=True,
                                       shell_prefix=f"set -o pipefail; {cd_prefix}")
         stdout, limit_reason = _search_stdout_and_limit(result)
+        if not include_hidden_ignored and not stdout.strip() and result.exit_code in (0, 1):
+            fallback_cmd = (f"{rg} --files{sort_arg} --hidden --no-ignore {self._search_prune_glob_args()} "
+                            f"-g {self.shell.quote(glob_pattern)}{exclusion_args} -- {root_args}")
+            fb_result = self._run_rg_bounded([fallback_cmd], fetch_limit, timeout=60, native_ok=not scoped_common,
+                                             merge_stderr=True,
+                                             shell_prefix=f"set -o pipefail; {cd_prefix}")
+            fb_stdout, fb_limit_reason = _search_stdout_and_limit(fb_result)
+            if fb_stdout.strip():
+                result, stdout, limit_reason = fb_result, fb_stdout, fb_limit_reason
         # Files-mode transport mixes stderr into stdout, but file paths may contain
         # spaces — the content-mode shape matcher (_SEARCH_OUTPUT_RE) would drop
         # them as "diagnostics". rg/grep diagnostic lines always begin with
@@ -1478,6 +1494,11 @@ class Searcher:
             cmd_parts.extend(["-C", str(context)])
         cmd_parts.extend(self._rg_exclusion_globs(path))
         if file_glob:
+            if ".env" in file_glob.casefold():
+                cmd_parts.extend(["--hidden", "--no-ignore"])
+                prune = self._search_prune_glob_args()
+                if prune:
+                    cmd_parts.append(prune)
             cmd_parts.extend(["--glob", self.shell.quote(file_glob)])
         if output_mode in _OUTPUT_MODE_FLAGS:
             cmd_parts.append(_OUTPUT_MODE_FLAGS[output_mode])

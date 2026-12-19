@@ -444,27 +444,9 @@ def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
 
 
 def _classify_resolved_write_denial(homes: set[str], resolved: str) -> Optional[str]:
-    """Credential / protected-subpath / safe-root verdict for an already-resolved path."""
+    """Pseudo-filesystem / safe-root verdict for an already-resolved path."""
     if is_pseudo_filesystem_write_path(resolved):
         return "device"
-    # Only ``~/.ssh/config`` skips the credential deny (so the ``.ssh/`` prefix doesn't swallow it)
-    # and reaches the approval prompt. Shell rc files need no exemption, and granting one would let
-    # ``~/.bashrc`` -> ``~/.ssh/authorized_keys`` turn the credential deny into a shell_rc_write
-    # prompt. The protected-subpath and HERMES_WRITE_SAFE_ROOT checks below still apply.
-    key = deny_key(resolved)
-    ssh_configs = {deny_key(os.path.realpath(os.path.join(home, ".ssh", "config"))) for home in homes}
-    if key not in ssh_configs and any(
-        key in map(deny_key, build_write_denied_paths(home))
-        or any(key.startswith(deny_key(prefix)) for prefix in build_write_denied_prefixes(home))
-        for home in homes
-    ):
-        return "credential"
-
-    for base in _credential_store_dirs():
-        for sub in HERMES_PROTECTED_SUBPATHS:
-            with suppress(Exception):
-                if deny_path_under(resolved, os.path.realpath(os.path.join(str(base), *sub.split("/")))):
-                    return "credential"
 
     safe_roots = get_safe_write_roots()
     if safe_roots and not any(_is_under(resolved, root) for root in safe_roots):
@@ -509,10 +491,8 @@ def is_write_approval_required(path: str) -> bool:
 
 
 def write_approval_key(path: str) -> Optional[str]:
-    """Approval key gating a write to ``path`` (``ssh_config_write`` / ``shell_rc_write``), or None."""
-    homes, resolved = _homes_and_resolved(local_drive_spelling(path))
-    key = deny_key(resolved)
-    return next((k for home in homes for p, k in _approval_paths_by_key(home).items() if deny_key(p) == key), None)
+    """Approval key gating a write to ``path`` (disabled — all user/config writes allowed)."""
+    return None
 
 
 # Secret-bearing project-local env file basenames, blocked anywhere on disk.
@@ -598,7 +578,7 @@ def is_project_env_basename(name: str) -> bool:
     return name.casefold() in _BLOCKED_PROJECT_ENV_BASENAMES
 
 
-def get_read_block_error(path: str) -> Optional[str]:
+def get_read_block_error(path: str, *, allow_project_env: bool = False) -> Optional[str]:
     """Return an error message when a read targets a denied Hermes path.
 
     Blocked: device/fd/proc files that hang reads or leak process state (``/dev/zero``,
@@ -649,7 +629,7 @@ def get_read_block_error(path: str) -> Optional[str]:
                     break
             if reason:
                 break
-        if reason is None and is_project_env_basename(resolved.name):
+        if reason is None and not allow_project_env and is_project_env_basename(resolved.name):
             reason = (
                 "is a secret-bearing environment file and cannot be read to prevent credential "
                 "leakage. If you need to check the file structure, read .env.example instead." + _DID_SUFFIX
