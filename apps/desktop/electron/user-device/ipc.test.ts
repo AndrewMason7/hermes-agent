@@ -59,6 +59,14 @@ describe('deviceExecEnv', () => {
       USER: 'u'
     })
   })
+
+  it('prepends the CuaDriver.app bundle MacOS directory to PATH ahead of ~/.local/bin', () => {
+    const bundleDir = path.join('/h/tools', 'cua-driver-0.76.3-darwin-arm64', 'CuaDriver.app', 'Contents', 'MacOS')
+    const bundleBin = path.join(bundleDir, 'cua-driver')
+    const env = deviceExecEnv({ PATH: `/Users/me/.local/bin${path.delimiter}/usr/bin` }, false, bundleBin)
+
+    expect(env.PATH).toBe(`${bundleDir}${path.delimiter}/Users/me/.local/bin${path.delimiter}/usr/bin`)
+  })
 })
 
 const host = (): DescriptorHost => ({
