@@ -46,13 +46,27 @@ function shellName(state: UserDeviceState): string {
 /** What this computer offers: OS + shell, the Git Bash fix when Windows has none, computer use.
  *  The redesign sets the environment line (OS, shell, computer use) in mono under the description,
  *  on the card's own footer line; classic keeps its caption text. */
-function UserDeviceStatus({ notAsked, state }: { notAsked: boolean; state: UserDeviceState }) {
+function UserDeviceStatus({
+  connectionLabel,
+  notAsked,
+  state
+}: {
+  connectionLabel: null | string
+  notAsked: boolean
+  state: UserDeviceState
+}) {
   const { t } = useI18n()
   const copy = t.settings.gateway.userDevice
   const redesign = usePortalShell()
   const { descriptor } = state
   const missingShell = !descriptor.shell_available
   const shell = missingShell ? '—' : shellName(state)
+  const connectionPrefix = connectionLabel ? (
+    <>
+      <span data-slot="user-device-connection">{connectionLabel}</span>
+      {' · '}
+    </>
+  ) : null
   const asked = (className: string) =>
     notAsked && (
       <p className={className} data-slot="user-device-not-asked">
@@ -71,6 +85,7 @@ function UserDeviceStatus({ notAsked, state }: { notAsked: boolean; state: UserD
     return (
       <div className="grid gap-1" data-slot="user-device-status">
         <p className="m-0 font-mono text-[length:var(--portal-type-ui-size)] text-(--portal-text-tertiary)">
+          {connectionPrefix}
           {copy.status(descriptor.os_version || OS_LABEL[descriptor.os], shell)}
           {' · '}
           {descriptor.computer_use ? copy.computerUseOn : copy.computerUseOff}
@@ -84,6 +99,7 @@ function UserDeviceStatus({ notAsked, state }: { notAsked: boolean; state: UserD
   return (
     <div className="grid gap-1 text-[length:var(--conversation-caption-font-size)]" data-slot="user-device-status">
       <p className="m-0 text-(--ui-text-secondary)">
+        {connectionPrefix}
         {copy.status(descriptor.os_version || OS_LABEL[descriptor.os], shell)}
         {' · '}
         {descriptor.computer_use ? copy.computerUseOn : copy.computerUseOff}
@@ -120,8 +136,12 @@ export function useAgentUserDevice(owner: AgentRouteOwner) {
   }
 
   const mode = agentUserDeviceMode(state, agent)
+  const connectionEntry = registry?.connections.find(c => c.id === owner.connectionId)
+  const connectionLabel =
+    connectionEntry?.label.trim() || (agentMachine(owner.connectionId) !== 'local' ? owner.connectionId : null)
 
   return {
+    connectionLabel,
     /** Not answered yet: reads Off (nothing runs here), and the agent's first reach asks. */
     notAsked: mode === 'unset' && agent.profile !== null,
     on: mode === 'on',
@@ -172,7 +192,13 @@ export function AgentUserDeviceSetting({ owner }: { owner: AgentRouteOwner }) {
       <SettingsCard>
         <ListRow
           action={<UserDeviceSwitch device={device} label={copy.title} />}
-          below={<UserDeviceStatus notAsked={device.notAsked} state={device.state} />}
+          below={
+            <UserDeviceStatus
+              connectionLabel={device.connectionLabel}
+              notAsked={device.notAsked}
+              state={device.state}
+            />
+          }
           description={copy.description}
           title={copy.title}
           wide={redesign}
