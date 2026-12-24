@@ -51,7 +51,10 @@ def _get_required_environment_variables(frontmatter: dict[str, Any]) -> list[dic
     setup_help = _clean_str(setup.get("help"))
     prereqs = frontmatter.get("prerequisites")
     legacy = (prereqs.get("env_vars") if isinstance(prereqs, dict) else None) or []
-    legacy = [legacy] if isinstance(legacy, str) else legacy
+    if isinstance(legacy, str):
+        legacy = [legacy]
+    elif not isinstance(legacy, (list, tuple, set)):
+        legacy = []
     required: dict[str, dict[str, Any]] = {}  # env name -> entry, insertion-ordered, first wins
     declared = _as_dict_list(frontmatter.get("required_environment_variables"))
     entries = [{"name": i} if isinstance(i, str) else i for i in declared

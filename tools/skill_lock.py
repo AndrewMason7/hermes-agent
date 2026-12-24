@@ -17,8 +17,10 @@ from __future__ import annotations
 import glob
 import itertools
 import os
+from pathlib import Path
 import re
 import shlex
+import threading
 from typing import Iterable
 
 # Verbs whose every path operand is written (or removed/renamed).
@@ -48,41 +50,117 @@ _WRITEISH_CODE = re.compile(
 _SEPARATORS = frozenset({";", "&", "&&", "|", "||", "(", ")", "|&", ";;"})
 
 
+_UNSTATABLE = (-1, -1, -1, -1)
+_guard_cache_lock = threading.Lock()
+_usage_state_cache: tuple[str, tuple[int, int, int, int] | None, frozenset[str], str | None] | None = None
+_skill_dirs_cache: dict[
+    tuple[tuple[str, ...], frozenset[str] | None],
+    tuple[tuple[tuple[str, tuple[int, int, int] | None], ...], list[tuple[str, str]]],
+] = {}
+_MAX_SKILL_DIRS_CACHE_ENTRIES = 8
+
+
+def _file_stat_sig(path: str | os.PathLike[str]) -> tuple[int, int, int, int] | None:
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _UNSTATABLE
+
+
+def _dir_stat_sig(path: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return (-1, -1, -1)
+
+
+def _dir_sigs_match(watched: tuple[tuple[str, tuple[int, int, int] | None], ...]) -> bool:
+    for path, expected in watched:
+        if expected == (-1, -1, -1) or _dir_stat_sig(path) != expected:
+            return False
+    return True
+
+
 def _skill_usage():
     from tools import skill_usage
     return skill_usage
 
 
-def _skill_dirs(names: set[str] | None) -> list[tuple[str, str]]:
+def _skill_dirs(names: set[str] | frozenset[str] | None) -> list[tuple[str, str]]:
     """``(name, realpath)`` of skills in the active profile from ONE walk of the skills dirs; *names*
     limits the result to them (None = every skill). Locks are keyed by directory name, so no
     frontmatter is read."""
     if names is not None and not names:
         return []
     from agent.skill_utils import get_all_skills_dirs, is_excluded_skill_path
+
+    bases = get_all_skills_dirs()
+    bases_key = tuple(str(b) for b in bases)
+    names_key = None if names is None else frozenset(names)
+    cache_key = (bases_key, names_key)
+    with _guard_cache_lock:
+        cached = _skill_dirs_cache.get(cache_key)
+    if cached is not None and _dir_sigs_match(cached[0]):
+        return list(cached[1])
+
     found: dict[str, str] = {}
-    for base in get_all_skills_dirs():
+    watched: list[tuple[str, tuple[int, int, int] | None]] = []
+    for base in bases:
+        base_str = str(base)
         if not base.is_dir():
+            watched.append((base_str, _dir_stat_sig(base_str)))
             continue
-        for skill_md in base.rglob("SKILL.md"):
-            name = skill_md.parent.name
-            if names is not None and name not in names:
+        for root, _subdirs, files in os.walk(base_str):
+            watched.append((root, _dir_stat_sig(root)))
+            if "SKILL.md" not in files:
+                continue
+            skill_md = Path(root) / "SKILL.md"
+            name = os.path.basename(root)
+            if names_key is not None and name not in names_key:
                 continue
             if name in found or is_excluded_skill_path(skill_md, root=base):
                 continue
-            found[name] = os.path.realpath(skill_md.parent)
-    return sorted(found.items())
+            found[name] = os.path.realpath(root)
+    result = sorted(found.items())
+    watched_tuple = tuple(watched)
+    with _guard_cache_lock:
+        _skill_dirs_cache.pop(cache_key, None)
+        _skill_dirs_cache[cache_key] = (watched_tuple, result)
+        while len(_skill_dirs_cache) > _MAX_SKILL_DIRS_CACHE_ENTRIES:
+            del _skill_dirs_cache[next(iter(_skill_dirs_cache))]
+    return list(result)
 
 
 def _guard_state() -> tuple[list[tuple[str, str]], str | None]:
     """The locked skills, plus the read error when the sidecar exists but cannot be read or parsed.
     The guards then fail CLOSED over every skill in the profile: an unknown lock set is not "nothing is
     locked", and ``locked_skill_names`` keeps its best-effort answer for the listings (#147986)."""
+    global _usage_state_cache
+    usage = _skill_usage()
+    usage_path = os.path.realpath(usage._usage_file())
+    sig = _file_stat_sig(usage_path)
+    if sig != _UNSTATABLE:
+        with _guard_cache_lock:
+            cached = _usage_state_cache
+        if cached is not None and cached[0] == usage_path and cached[1] == sig:
+            names, error = cached[2], cached[3]
+            return ([], error) if error is not None else (_skill_dirs(names), None)
     try:
-        names = set(_skill_usage().locked_skill_names(strict=True))
+        names = frozenset(usage.locked_skill_names(strict=True))
+        error: str | None = None
     except (OSError, ValueError) as e:  # json.JSONDecodeError subclasses ValueError
-        return [], str(e) or type(e).__name__
-    return _skill_dirs(names), None
+        names = frozenset()
+        error = str(e) or type(e).__name__
+    if sig != _UNSTATABLE:
+        with _guard_cache_lock:
+            _usage_state_cache = (usage_path, sig, names, error)
+    return ([], error) if error is not None else (_skill_dirs(names), None)
 
 
 def is_locked_skill(name: str, locked_names: Iterable[str] | None = None) -> bool:

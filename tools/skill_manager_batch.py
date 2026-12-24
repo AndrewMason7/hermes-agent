@@ -152,12 +152,17 @@ def _validate_batch_ops(operations, default_name, tool_error, smt):
         act, nm = op["action"], names[i]
         # create and full-rewrite patch (content) always hit SKILL.md.
         full_rewrite = act == "patch" and bool(op.get("content"))
-        fp = (op.get("file_path") or "").strip()
-        target = ("SKILL.md" if (act == "create" or full_rewrite or not fp)
-                  else posixpath.normpath(fp.lstrip("/")))
+        raw_fp = op.get("file_path")
+        fp = (raw_fp.replace("\\", "/") if isinstance(raw_fp, str) else "").strip()
+        if act == "create" or full_rewrite or not fp:
+            target = "SKILL.md"
+        else:
+            norm = posixpath.normpath(fp.lstrip("/"))
+            parts = norm.split("/")
+            target = "SKILL.md" if len(parts) == 2 and parts[1] == "SKILL.md" else norm
         keys = {(nm, target)}
         if len(set(names)) > 1:
-            path = target if target == "SKILL.md" else op["file_path"].lstrip("/")
+            path = target if target == "SKILL.md" else fp.lstrip("/")
             keys.add(_op_file(smt, op, nm, path, texts, labels) or (nm, target))
         if (act in ("create", "write_file", "remove_file") or full_rewrite) and keys & touched_files:
             return fail(i, f": {act} on '{target}' of skill '{nm}' — an earlier op in this "

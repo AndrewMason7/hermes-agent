@@ -136,8 +136,9 @@ MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
 MAX_SKILL_CONTENT_CHARS = 100_000   # ~36k tokens at 2.75 chars/token
 MAX_SKILL_FILE_BYTES = 1_048_576    # 1 MiB per supporting file
-VALID_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]*$')  # filesystem-safe, URL-friendly
+VALID_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]*\Z')  # filesystem-safe, URL-friendly (no trailing \n)
 ALLOWED_SUBDIRS = {"references", "templates", "scripts", "assets"}  # for write_file/remove_file
+_FRONTMATTER_OPEN_RE = re.compile(r'^---[ \t]*\r?\n')
 _FRONTMATTER_END_RE = re.compile(r'\n---\s*\n')
 _NAME_RULE = "Use lowercase letters, numbers, hyphens, dots, and underscores."
 
@@ -162,6 +163,9 @@ def _validate_category(category: Optional[str]) -> Optional[str]:
         return None
     if not isinstance(category, str):
         return "Category must be a string."
+    if "\n" in category or "\r" in category:
+        return (f"Invalid category '{category}'. {_NAME_RULE} "
+                "Categories must be a single directory name.")
     category = category.strip()
     invalid = (f"Invalid category '{category}'. {_NAME_RULE} "
                "Categories must be a single directory name.")
@@ -172,16 +176,18 @@ def _validate_category(category: Optional[str]) -> Optional[str]:
 
 def _validate_frontmatter(content: str) -> Optional[str]:
     """Validate frontmatter (name + description) and a non-empty body."""
-    if not content.strip():
+    if not isinstance(content, str) or not content.strip():
         return "Content cannot be empty."
     content = content.lstrip("\ufeff")  # tolerate a Windows UTF-8 BOM
-    if not content.startswith("---"):
+    open_match = _FRONTMATTER_OPEN_RE.match(content)
+    if not open_match:
         return "SKILL.md must start with YAML frontmatter (---). See existing skills for format."
-    end_match = _FRONTMATTER_END_RE.search(content[3:])
+    body_start = open_match.end()
+    end_match = _FRONTMATTER_END_RE.search(content, body_start - 1)
     if not end_match:
         return "SKILL.md frontmatter is not closed. Ensure you have a closing '---' line."
     try:
-        parsed = yaml.safe_load(content[3:end_match.start() + 3])
+        parsed = yaml.safe_load(content[body_start:end_match.start()])
     except yaml.YAMLError as e:
         return f"YAML frontmatter parse error: {e}"
     if not isinstance(parsed, dict):
@@ -189,10 +195,12 @@ def _validate_frontmatter(content: str) -> Optional[str]:
     for field in ("name", "description"):
         if field not in parsed:
             return f"Frontmatter must include '{field}' field."
-    desc = str(parsed["description"])
-    if len(desc) > MAX_DESCRIPTION_LENGTH:
+        value = parsed[field]
+        if not isinstance(value, str) or not value.strip():
+            return f"Frontmatter field '{field}' must be a non-empty string."
+    if len(parsed["description"]) > MAX_DESCRIPTION_LENGTH:
         return f"Description exceeds {MAX_DESCRIPTION_LENGTH} characters."
-    if not content[end_match.end() + 3:].strip():
+    if not content[end_match.end():].strip():
         return "SKILL.md must have content after the frontmatter (instructions, procedures, etc.)."
     return None
 
@@ -417,7 +425,7 @@ def _validate_file_path(file_path: str, *, writing: bool = True) -> Optional[str
     predicate): only a catalog provider writes that file. ``remove_file`` may still clear one that arrived
     by hand (a plugin tree copied under ``templates/``), which is an ordinary file below the skill root."""
     from utils.path_safety import has_traversal_component
-    if not file_path:
+    if not isinstance(file_path, str) or not file_path:
         return "file_path is required."
     parts = Path(file_path).parts
     # Traversal first, so the SKILL.md exception is unreachable by a traversal-laden path.
@@ -426,9 +434,12 @@ def _validate_file_path(file_path: str, *, writing: bool = True) -> Optional[str
     if writing and provenance._is_catalog_marker(file_path):
         return (f"'{provenance.MARKER}' is the skill catalog marker; only a catalog provider writes it, so no "
                 f"path part may carry that name. Got: '{file_path}'")
-    # SKILL.md lives at the skill root; accept 'SKILL.md' and '<skill>/SKILL.md'.
-    if parts and parts[-1] == "SKILL.md" and len(parts) in (1, 2):
-        return None
+    # SKILL.md lives at the skill root only; callers use 'SKILL.md'.
+    if parts and parts[-1] == "SKILL.md":
+        if len(parts) == 1:
+            return None
+        return (f"Nested '{file_path}' is not allowed; use 'SKILL.md' to address "
+                f"the skill's root file.")
     if not parts or parts[0] not in ALLOWED_SUBDIRS:
         allowed = ", ".join(sorted(ALLOWED_SUBDIRS))
         return f"File must be under one of: {allowed}. Got: '{file_path}'"
@@ -441,9 +452,13 @@ def _resolve_supporting_file(skill_dir: Path, file_path: str, *, writing: bool =
     """Validate ``file_path`` and resolve it inside ``skill_dir``
     -> ``(target, None)`` | ``(None, error_dict)``."""
     from utils.path_safety import validate_within_dir
-    target = skill_dir / (file_path or "")
-    err = _validate_file_path(file_path, writing=writing) or validate_within_dir(target, skill_dir)
-    return (None, _err(err)) if err else (target, None)
+    err = _validate_file_path(file_path, writing=writing)
+    if err:
+        return None, _err(err)
+    target = skill_dir / file_path
+    if path_err := validate_within_dir(target, skill_dir):
+        return None, _err(path_err)
+    return target, None
 
 
 def _locate_for_write(name: str, action: str, not_found_suffix: str = ""):
@@ -466,9 +481,15 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
     if target.exists():
         if read_guard := _background_review_read_before_write_guard(name, target, action, label):
             return read_guard
-        original = target.read_text(encoding="utf-8-sig")
-    if target == skill_dir / "SKILL.md" and (err := _description_budget_error(content, before=original)):
-        return _err(err)
+        try:
+            original = target.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError as exc:
+            return _err(f"Cannot modify '{label}': file is not valid UTF-8 ({exc}).")
+    if target == skill_dir / "SKILL.md":
+        if err := _validate_frontmatter(content):
+            return _err(f"Invalid SKILL.md structure: {err}")
+        if err := _description_budget_error(content, before=original):
+            return _err(err)
     scope, baseline, scan_error = _scan_baseline(skill_dir, target)
     if scan_error:
         return _err(scan_error)
@@ -620,7 +641,10 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | N
         return _err(f"File not found: {target.relative_to(skill_dir)}")
     if read_guard := _background_review_read_before_write_guard(name, target, "patch", target_label):
         return read_guard
-    content = target.read_text(encoding="utf-8-sig")
+    try:
+        content = target.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        return _err(f"Cannot patch '{target_label}': file is not valid UTF-8 ({exc}).")
 
     # Use the same fuzzy matching engine as the file patch tool.
     from tools.builtin.files.fuzzy import fuzzy_find_and_replace
@@ -657,7 +681,7 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> dict[str, A
     skill_dir, guard = _locate_for_write(name, "delete")
     if guard := guard or _curator_consolidation_delete_guard(name, absorbed_into):
         return guard
-    if pinned_err := _pinned_guard(name):
+    if pinned_err := _pinned_guard(skill_dir.name):
         return _err(pinned_err)
     absorbed_target = absorbed_into.strip() if isinstance(absorbed_into, str) else ""
     if absorbed_target:
@@ -707,8 +731,10 @@ def _write_file(name: str, file_path: str, file_content: str) -> dict[str, Any]:
     """Add or overwrite a supporting file within any skill directory."""
     if err := _validate_file_path(file_path):
         return _err(err)
-    if not file_content and file_content != "":
+    if file_content is None:
         return _err("file_content is required.")
+    if not isinstance(file_content, str):
+        return _err("file_content must be a string.")
     if (content_bytes := len(file_content.encode("utf-8"))) > MAX_SKILL_FILE_BYTES:
         return _err(f"File content is {content_bytes:,} bytes (limit: {MAX_SKILL_FILE_BYTES:,} "
                     f"bytes / 1 MiB). Consider splitting into smaller files.")
@@ -738,6 +764,10 @@ def _remove_file(name: str, file_path: str) -> dict[str, Any]:
     target, err = _resolve_supporting_file(skill_dir, file_path, writing=False)
     if err:
         return err
+    if target == skill_dir / "SKILL.md":
+        return _err(
+            f"Cannot remove 'SKILL.md' from skill '{name}' with action='remove_file'. "
+            f"Use action='delete' to remove the skill (subject to delete guards).")
     if not target.exists():  # list what IS there so the model can pick the right path
         available = [str(f.relative_to(skill_dir)) for subdir in ALLOWED_SUBDIRS
                      if (skill_dir / subdir).exists() for f in (skill_dir / subdir).rglob("*") if f.is_file()]
@@ -854,11 +884,11 @@ def _record_success(action, name, result, *, file_path, absorbed_into, task_id,
         clear_skills_system_prompt_cache(clear_snapshot=True)
     return lambda: _publish_success(
         action, name, result, file_path=file_path, absorbed_into=absorbed_into, task_id=task_id,
-        session_id=session_id, before=ledger_before, after=after)
+        session_id=session_id, before=ledger_before, after=after, folder=folder)
 
 
 def _publish_success(action, name, result, *, file_path, absorbed_into, task_id, session_id,
-                     before, after) -> None:
+                     before, after, folder=None) -> None:
     with suppress(Exception):
         # delete: consolidation vs prune, and whether the recoverable archive handled it
         _evidence = ({"absorbed_into": absorbed_into, "archived": bool(result.get("_archived"))}
@@ -884,13 +914,14 @@ def _publish_success(action, name, result, *, file_path, absorbed_into, task_id,
         # and `hermes curator restore` promises the skill can be brought back. Route through the recoverable
         # archive primitive instead of permanent rmtree so a misjudged consolidation can be undone (#29912).
         # Foreground, user-directed deletes keep their existing hard-delete semantics.
+        usage_name = (canonical_name := (folder.name if folder else Path(name).name)) or name
         if action == "create":
-            skill_usage.record_created(name, agent_created=skill_provenance.is_background_review(),
+            skill_usage.record_created(canonical_name, agent_created=skill_provenance.is_background_review(),
                                        task_id=task_id, session_id=session_id)
         elif action in {"patch", "edit", "write_file", "remove_file"}:
-            skill_usage.bump_patch(name, action=action, task_id=task_id, session_id=session_id)
+            skill_usage.bump_patch(usage_name, action=action, task_id=task_id, session_id=session_id)
         elif action == "delete" and not result.get("_archived"):
-            skill_usage.forget(name)
+            skill_usage.forget(usage_name)
 
 
 def skill_manage(
@@ -905,7 +936,12 @@ def skill_manage(
     ``_folders``, the only folders it can undo."""
     if operations is not None:
         return _skill_manage_batch(
-            operations, default_name=name or None, task_id=task_id, session_id=session_id)
+            operations, default_name=name if isinstance(name, str) and name else None,
+            task_id=task_id, session_id=session_id)
+    if not isinstance(action, str) or not action:
+        return json.dumps(_err("action must be a non-empty string."), ensure_ascii=False)
+    if not isinstance(name, str):
+        return json.dumps(_err("Skill name must be a string."), ensure_ascii=False)
     if (preflight := _background_review_preflight(action, name)) is not None:
         return json.dumps(preflight, ensure_ascii=False)
     # Approval gate: skills are too large to review inline, so they always stage regardless

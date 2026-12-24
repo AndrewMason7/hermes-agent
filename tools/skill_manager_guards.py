@@ -146,20 +146,24 @@ def _pinned_guard(name: str) -> Optional[str]:
     """Refusal message if *name* is pinned or essential, else None. Pin only guards DELETION;
     patches/edits stay allowed. ESSENTIAL_SKILLS are permanently pinned (the system prompt
     references them). Best-effort: an unreadable sidecar lets the delete through."""
+    base = Path(name).name if isinstance(name, str) and name else name
+    candidates = tuple(dict.fromkeys(c for c in (base, name) if isinstance(c, str) and c))
     try:
         from agent.skill_utils import ESSENTIAL_SKILLS
-        if name in ESSENTIAL_SKILLS:
-            return (
-                f"Skill '{name}' is essential to Hermes (the agent's own "
-                f"operating manual referenced by the system prompt) and "
-                f"cannot be deleted. Patches and edits are still allowed.")
+        for cand in candidates:
+            if cand in ESSENTIAL_SKILLS:
+                return (
+                    f"Skill '{cand}' is essential to Hermes (the agent's own "
+                    f"operating manual referenced by the system prompt) and "
+                    f"cannot be deleted. Patches and edits are still allowed.")
     except Exception:
         logger.debug("essential-guard lookup failed for %s", name, exc_info=True)
-    if _is_pinned(name, "pinned-guard"):
-        return (
-            f"Skill '{name}' is pinned and cannot be deleted by skill_manage. Ask the user to "
-            f"run `hermes curator unpin {name}` if they want to delete it. Patches and edits "
-            f"are allowed on pinned skills; only deletion is blocked.")
+    for cand in candidates:
+        if _is_pinned(cand, "pinned-guard"):
+            return (
+                f"Skill '{cand}' is pinned and cannot be deleted by skill_manage. Ask the user to "
+                f"run `hermes curator unpin {cand}` if they want to delete it. Patches and edits "
+                f"are allowed on pinned skills; only deletion is blocked.")
     return None
 
 
@@ -169,12 +173,13 @@ def _background_review_delete_guard(name: str, skill_dir: Path) -> Optional[dict
     write is ledgered and reversible, while an archive removes a skill the user relies on."""
     if not _is_background_review():
         return None
+    canonical = skill_dir.name or name
     refuse = "Refusing background curator delete for"
-    if _is_pinned(name, "pinned skill guard"):
+    if _is_pinned(canonical, "pinned skill guard") or (canonical != name and _is_pinned(name, "pinned skill guard")):
         return _refusal(
             f"{refuse} pinned skill '{name}': pinned skills "
             f"are off-limits to autonomous maintenance. Ask the user to run `hermes curator "
-            f"unpin {name}` if they want it changed.")
+            f"unpin {canonical}` if they want it changed.")
     try:
         from agent.skill_utils import is_external_skill_path
         if is_external_skill_path(skill_dir):
@@ -189,12 +194,13 @@ def _background_review_delete_guard(name: str, skill_dir: Path) -> Optional[dict
             (skill_usage.is_protected_builtin, "protected built-in"),
             (skill_usage.is_hub_installed, "hub-installed"),
             (skill_usage.is_bundled, "bundled")):
-            if predicate(name):
+            if predicate(canonical) or (canonical != name and predicate(name)):
                 return _refusal(f"{refuse} {label} skill '{name}'.")
         # Not curator-managed (no `created_by: "agent"`) => user-owned, never archived
         # autonomously. A MISSING record and `created_by: null` must resolve identically:
         # keying on presence let the guard's own bookkeeping flip the verdict (#67140).
-        usage_rec = skill_usage.load_usage().get(name)
+        usage_map = skill_usage.load_usage()
+        usage_rec = usage_map.get(canonical) if canonical in usage_map else usage_map.get(name)
         if not skill_usage._is_curator_managed_record(usage_rec):
             _detail = (f"created_by={usage_rec.get('created_by')!r}" if isinstance(usage_rec, dict)
                        else "no usage record")

@@ -224,6 +224,8 @@ def skill_lookup_path_error(name: str) -> Optional[str]:
     if not isinstance(name, str):
         return "Skill name must be a string."
     win = PureWindowsPath(candidate := name.strip())
+    if not candidate:
+        return "Skill name is required."
     if PurePosixPath(candidate).is_absolute() or win.is_absolute() or win.drive:
         return "Skill name must be a relative path within the skills directory."
     if has_traversal_component(candidate):
@@ -453,9 +455,17 @@ def _skill_catalog(
                         "row", skill_md, _read_skill_text(skill_md)[:4000], _catalog_row_fields)
                     if not isinstance(description, str):  # memo-shared value: detach it
                         description = copy.deepcopy(description)
+                    raw_name = frontmatter.get("name", skill_md.parent.name)
+                    safe_name = (
+                        raw_name if isinstance(raw_name, str) and raw_name.strip()
+                        else (str(raw_name).strip() if raw_name is not None and not isinstance(raw_name, (dict, list))
+                              else skill_md.parent.name)
+                    )
+                    if not safe_name:
+                        safe_name = skill_md.parent.name
                     rows.append((
                         skill_md, frontmatter,
-                        frontmatter.get("name", skill_md.parent.name)[:MAX_NAME_LENGTH],
+                        safe_name[:MAX_NAME_LENGTH],
                         _truncate_description(description),
                     ))
                 except (UnicodeDecodeError, PermissionError) as e:

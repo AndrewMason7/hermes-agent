@@ -36,7 +36,11 @@ def _read_skill_text(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig", errors="replace")
 
 
-def _truncate_description(description: str) -> str:
+def _truncate_description(description):
+    if description is None:
+        return ""
+    if not isinstance(description, str):
+        return description if isinstance(description, (list, dict)) else str(description)
     if len(description) <= MAX_DESCRIPTION_LENGTH:
         return description
     return description[: MAX_DESCRIPTION_LENGTH - 3] + "..."
@@ -99,7 +103,10 @@ def _serve_skill_file(
             "hint": "Use one of the available file paths listed above"}
         return _fail(f"File '{file_path}' not found in skill '{label}'.", **listing)
     try:
-        content = _read_skill_text(source)
+        raw = source.read_bytes()
+        if b"\x00" in raw[:8192]:
+            raise UnicodeDecodeError("utf-8", raw[:1], 0, 1, "binary NUL byte")
+        content = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         result = _LinkedFileResult(_json({
             "success": True, "name": label, "file": file_path, "is_binary": True,
