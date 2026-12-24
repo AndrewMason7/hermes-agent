@@ -68,18 +68,28 @@ class _FakeFileRpcEnvironment:
                 for name in os.listdir(directory)
                 if fnmatch.fnmatch(name, filename)
             )
-            return {"output": "\n".join(paths)}
+            return {"output": "\n".join(paths), "returncode": 0}
 
         if parts[0] == "cat":
             with open(parts[1], encoding="utf-8") as request_file:
-                return {"output": request_file.read()}
+                return {"output": request_file.read(), "returncode": 0}
+
+        if parts[:2] == ["test", "-f"] and "head" in parts:
+            req_path = parts[2]
+            if not os.path.isfile(req_path) or os.path.islink(req_path):
+                return {"output": "", "returncode": 1}
+            head_idx = parts.index("head")
+            limit = int(parts[head_idx + 2]) if parts[head_idx + 1] == "-c" else None
+            with open(req_path, "rb") as request_file:
+                raw = request_file.read(limit) if limit is not None else request_file.read()
+            return {"output": raw.decode("utf-8", errors="replace"), "returncode": 0}
 
         if parts[:2] == ["rm", "-f"]:
             try:
                 os.unlink(parts[2])
             except FileNotFoundError:
                 pass
-            return {"output": ""}
+            return {"output": "", "returncode": 0}
 
         raise AssertionError(f"Unexpected fake remote command: {command}")
 

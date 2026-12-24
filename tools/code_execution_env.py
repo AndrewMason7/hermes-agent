@@ -10,10 +10,14 @@ import os
 import platform
 import subprocess
 import sys
+import threading
 from typing import Dict
 
 from agent.runtime_cwd import process_cwd, scope_terminal_cwd
 from agent.turn_lineage import mark_turn_child_env
+from hermes_constants import (
+    SCRATCH_DIR_MARKER_ENV, apply_scratch_tmp_env, apply_subprocess_home_env, get_hermes_home_override,
+)
 from pm.user_facing import git_path_for_children
 from session_rules.local_create import is_secret_env_name
 from terminal_backends.local_env_policy import (
@@ -31,8 +35,15 @@ _IS_WINDOWS = platform.system() == "Windows"
 # The broad "HERMES_" prefix is deliberately NOT safe — it leaked config vars
 # without a secret substring (HERMES_BASE_URL, HERMES_KANBAN_DB, *_WEBHOOK).
 # HERMES_RPC_SOCKET / HERMES_RPC_DIR / TZ / HOME are injected after scrubbing.
-_SAFE_ENV_PREFIXES = ("PATH", "HOME", "USER", "LANG", "LC_", "TERM", "TMPDIR", "TMP", "TEMP", "SHELL",
-                      "LOGNAME", "XDG_", "PYTHONPATH", "VIRTUAL_ENV", "CONDA")
+# Exact safe names (plus underscore-terminated prefixes below). Previously bare
+# prefixes like "USER", "HOME", "PATH", "TERM", "CONDA" leaked unrelated vars
+# (USER_EMAIL, HOME_ASSISTANT_URL, PATH_FLAG, TERMINAL_EXTRA, CONDA_PRIVATE).
+_SAFE_ENV_EXACT = frozenset({
+    "PATH", "PATHEXT", "HOME", "HOMEDRIVE", "HOMEPATH", "USER", "USERPROFILE",
+    "LANG", "TERM", "TMPDIR", "TMP", "TEMP", "SHELL", "LOGNAME", "PYTHONPATH",
+    "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "CONDA_PYTHON_EXE", "CONDA_SHLVL",
+})
+_SAFE_ENV_PREFIXES = ("LC_", "XDG_")
 
 # Non-secret runtime-location flags that repo-root modules a sandbox script
 # imports may read at import time. HERMES_DELEGATED_CHILD_CONTEXT must ride
@@ -65,13 +76,16 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
     OS-essential allowlist passes by exact name.
     """
     try:
-        from terminal_backends.env_passthrough import is_env_passthrough, resolve_passthrough_value, scoped_passthrough_additions
+        from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- optional helper; lazy import avoids startup cycles
+            get_all_passthrough, resolve_passthrough_value, scoped_passthrough_additions,
+        )
     except Exception:
-        is_env_passthrough = lambda _: False
+        get_all_passthrough = lambda: frozenset()
         resolve_passthrough_value = lambda _name, _fallback: None
         scoped_passthrough_additions = lambda _present: {}
     if is_passthrough is None:
-        is_passthrough = is_env_passthrough
+        passthrough_set = get_all_passthrough()
+        is_passthrough = passthrough_set.__contains__
     if is_windows is None:
         is_windows = _IS_WINDOWS
     scrubbed = {}
@@ -96,7 +110,7 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
         # otherwise ride in as a local session's opted-in toolchain names.
         if is_secret_env_name(k) or _is_always_strip(k) or k.upper() in bootstrap:
             continue
-        if (any(k.startswith(p) for p in _SAFE_ENV_PREFIXES) or k in toolchain
+        if (k in _SAFE_ENV_EXACT or any(k.startswith(p) for p in _SAFE_ENV_PREFIXES) or k in toolchain
                 or k in _HERMES_CHILD_ALLOWED
                 or (is_windows and k.upper() in _WINDOWS_ESSENTIAL_ENV_VARS)):
             scrubbed[k] = v
@@ -133,11 +147,11 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
 def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,
                      child_python: str) -> dict[str, str]:
     """Build the scrubbed child environment both execution paths share."""
-    from hermes_constants import apply_scratch_tmp_env, apply_subprocess_home_env, get_hermes_home_override
     from agent.session_client_env import tool_env, toolchain_environ
     # A local session's client toolchain replaces the daemon's PATH / venv, then the whole scrub (secret
     # names, delegated-child restrictions) runs over the merged environment.
-    child_env = _scrub_child_env(toolchain_environ(), toolchain=frozenset(tool_env()))
+    source_env = toolchain_environ()
+    child_env = _scrub_child_env(source_env, toolchain=frozenset(tool_env()))
     if "PATH" in child_env:
         child_env["PATH"] = git_path_for_children(child_env["PATH"])
     # Its subprocesses are this turn's, like a terminal command's (agent.turn_lineage).
@@ -168,7 +182,14 @@ def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,
     _home_override = get_hermes_home_override()
     if _home_override:
         child_env["HERMES_HOME"] = _home_override
-        apply_scratch_tmp_env(child_env)  # TMPDIR follows the routed home, like HOME does
+        # Restore the scrub-dropped HERMES_SCRATCH_DIR marker so apply_scratch_tmp_env can
+        # recognize a Hermes-exported TMPDIR/TMP/TEMP and re-derive it for the routed profile
+        # (while still respecting a user/OS-set temp dir that differs from the marker).
+        _scratch_marker = source_env.get(SCRATCH_DIR_MARKER_ENV, "")
+        if _scratch_marker:
+            child_env[SCRATCH_DIR_MARKER_ENV] = _scratch_marker
+        if not apply_scratch_tmp_env(child_env) and _scratch_marker:
+            child_env.pop(SCRATCH_DIR_MARKER_ENV, None)
     # PYTHONPATH: the staging dir (hermes_tools.py) must always be importable even when project
     # mode changes CWD. Hermes's root is added ONLY when the child runs in Hermes's Python env —
     # exposing Hermes's site-packages to an external interpreter can mix incompatible compiled
@@ -214,6 +235,7 @@ def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,
 # Interpreter-probe caches: success-only dicts (FIFO-evicted at the cap) rather than lru_cache —
 # a transient probe failure (fork pressure, 5s timeout) must not stick for the process lifetime.
 _PROBE_CACHE_MAX = 32
+_probe_cache_lock = threading.Lock()
 _usable_python_cache: dict = {}
 _python_prefix_cache: dict = {}
 
@@ -223,9 +245,16 @@ _external_env_logged: set = set()
 
 def _cache_probe_result(cache: dict, key: str, value):
     """Insert into a bounded probe cache, FIFO-evicting at the cap."""
-    if len(cache) >= _PROBE_CACHE_MAX:
-        cache.pop(next(iter(cache)))
-    cache[key] = value
+    with _probe_cache_lock:
+        if key not in cache and len(cache) >= _PROBE_CACHE_MAX:
+            cache.pop(next(iter(cache)))
+        cache[key] = value
+
+
+# Combined interpreter probe: checks version >= 3.8 and resolves sys.prefix in one
+# subprocess spawn. Keeps site startup enabled so the interpreter's sitecustomize
+# runs under the kernel's scrubbed env before the kernel spawns.
+_COMBINED_PROBE_CODE = "import sys; print(sys.version_info[0], sys.version_info[1], sys.prefix)"
 
 
 def _probe_python(python_path: str, code: str, *, text: bool = False):
@@ -246,30 +275,57 @@ def _probe_python(python_path: str, code: str, *, text: bool = False):
         return None
 
 
+def _parse_combined_probe(result) -> tuple[bool, str] | None:
+    """Parse output of ``_COMBINED_PROBE_CODE`` (and legacy mock outputs)."""
+    if result is None:
+        return None
+    if result.returncode != 0:
+        return False, ""
+    raw = result.stdout
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="replace")
+    text = (raw or "").strip()
+    if not text:
+        return True, ""
+    parts = text.split(None, 2)
+    if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+        usable = (int(parts[0]), int(parts[1])) >= (3, 8)
+        prefix = os.path.realpath(parts[2].strip()) if parts[2].strip() else ""
+        return usable, prefix
+    return True, os.path.realpath(text)
+
+
+def _probe_python_info(python_path: str) -> tuple[bool, str] | None:
+    """Probe usability (Python >= 3.8) and ``sys.prefix`` in a single subprocess."""
+    result = _probe_python(python_path, _COMBINED_PROBE_CODE, text=True)
+    parsed = _parse_combined_probe(result)
+    if parsed is None:
+        return None
+    usable, prefix = parsed
+    _cache_probe_result(_usable_python_cache, python_path, usable)
+    if prefix:
+        _cache_probe_result(_python_prefix_cache, python_path, prefix)
+    return usable, prefix
+
+
 def _is_usable_python(python_path: str) -> bool:
     """Whether the interpreter is Python 3.8+ (what the RPC stubs need); success cached, failure retried."""
-    cached = _usable_python_cache.get(python_path)
+    with _probe_cache_lock:
+        cached = _usable_python_cache.get(python_path)
     if cached is not None:
         return cached
-    result = _probe_python(python_path, "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)")
-    if result is None:
-        return False
-    usable = result.returncode == 0
-    _cache_probe_result(_usable_python_cache, python_path, usable)
-    return usable
+    info = _probe_python_info(python_path)
+    return False if info is None else info[0]
 
 
 def _python_environment_prefix(python_path: str) -> str:
     """Resolved ``sys.prefix`` reported by *python_path* ("" on failure; failures are not cached)."""
-    cached = _python_prefix_cache.get(python_path)
+    with _probe_cache_lock:
+        cached = _python_prefix_cache.get(python_path)
     if cached is not None:
         return cached
-    result = _probe_python(python_path, "import sys; print(sys.prefix)", text=True)
-    if result is not None and result.returncode == 0 and result.stdout.strip():
-        prefix = os.path.realpath(result.stdout.strip())
-        _cache_probe_result(_python_prefix_cache, python_path, prefix)
-        return prefix
-    return ""
+    info = _probe_python_info(python_path)
+    return "" if info is None else info[1]
 
 
 def _uses_hermes_python_environment(python_path: str) -> bool:
@@ -300,9 +356,8 @@ def _resolve_child_python(mode: str, child_cwd: str = "") -> str:
                 continue
             if _is_usable_python(candidate):
                 return candidate
-            logger.info("execute_code: skipping %s=%s (Python version < 3.8 or broken). "
-                        "Using sys.executable instead.", var, candidate)
-            return sys.executable
+            logger.info("execute_code: skipping %s=%s (Python version < 3.8 or broken); "
+                        "checking remaining candidates.", var, candidate)
     return sys.executable
 
 

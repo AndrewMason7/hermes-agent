@@ -18,6 +18,7 @@ failure fails OPEN to the per-call path with a note.
 from __future__ import annotations
 
 import atexit
+import base64
 import contextlib
 import json
 import logging
@@ -29,14 +30,26 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from agent.delegation_context import is_delegated_child_context
+from hermes_time import get_timezone_name
+from terminal_backends import hosted_scope as _hosted_scope
+from tools import context as _tools_context
 from tools.code_execution_rpc import RpcLog, _execute_checked, _private_dirs_cmd, _remote_write, tool_errors_since
-from tools.code_kernel import RUNNER_CELL_SOURCE, KernelRegistry, lost_state_note, stale_modules_warning
+from tools.code_kernel import (
+    RUNNER_CELL_SOURCE, KernelRegistry, _resolve_owner, lost_state_note, stale_modules_warning,
+)
+
+_REAL_REMOTE_WRITE = _remote_write
 
 logger = logging.getLogger(__name__)
 
-# Host poll interval for a cell result file; each poll is one env.execute round-trip
-# (0.1-0.4s on ssh/docker), so this is a floor, not a rate.
-_CELL_POLL_INTERVAL = 0.5
+# Adaptive poll intervals for cells exceeding the inline shell wait (~1.5s).
+_CELL_POLL_BACKOFF = (0.05, 0.1, 0.2, 0.5)
+_CELL_INLINE_WAIT_ITERS = 75  # 75 * 0.02s = 1.5s
+_CELL_INLINE_WAIT_STEP = 0.02
+_CELL_DEAD_BEFORE_SEND = "__KERNEL_DEAD_BEFORE_SEND__"
+_CELL_DEAD_MARKER = "__KERNEL_DEAD__"
+_CELL_PENDING_MARKER = "__CELL_PENDING__"
 
 # The remote runner: a forever-loop that polls for cell request files, execs them in one
 # persistent namespace, writes response files. Pure files + stdlib only (transport-agnostic);
@@ -49,7 +62,6 @@ import json
 import os
 import sys
 import time
-import traceback
 
 KDIR = os.environ["HERMES_KERNEL_DIR"]
 CELLS = os.path.join(KDIR, "cells")
@@ -58,41 +70,124 @@ IDLE_EXIT_SECONDS = {idle_exit}
 
 {cell_source}
 
+def _write_cell_result(res_name, payload):
+    """Write cell result owner-only without following symlinks, then replace atomically."""
+    dst = os.path.join(CELLS, res_name)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    tmp = ""
+    fd = -1
+    for attempt in range(16):
+        candidate = os.path.join(CELLS, "%s.%d.%d.%d.tmp" % (res_name, os.getpid(), time.monotonic_ns(), attempt))
+        try:
+            fd = os.open(candidate, flags, 0o600)
+            tmp = candidate
+            break
+        except FileExistsError:
+            continue
+    if fd < 0:
+        raise OSError("Could not allocate exclusive temp file for " + res_name)
+    try:
+        try:
+            f = os.fdopen(fd, "w", encoding="utf-8", errors="replace")
+        except Exception:
+            os.close(fd)
+            raise
+        with f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, dst)
+        tmp = ""
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _quarantine_or_remove(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        try:
+            os.replace(path, path + ".bad")
+        except OSError:
+            pass
+
+
 def main():
     execution_count = 0
     last_activity = time.time()
+    bad_seen = {{}}
+    corrupt_grace = min(1.0, max(0.2, IDLE_EXIT_SECONDS * 0.5))
+    idle_backoff = (0.01, 0.02, 0.05, 0.1, 0.2)
+    idle_idx = 0
     while True:
-        pending = sorted(
-            f for f in os.listdir(CELLS)
-            if f.startswith("cell_req_") and f.endswith(".json")
-        )
-        if not pending:
-            if time.time() - last_activity > IDLE_EXIT_SECONDS:
-                return  # self-reap: nobody is talking to us anymore
-            time.sleep(0.2)
-            continue
+        try:
+            pending = sorted(
+                f for f in os.listdir(CELLS)
+                if f.startswith("cell_req_") and f.endswith(".json")
+            )
+        except FileNotFoundError:
+            return
+        pending_set = set(pending)
+        for stale in list(bad_seen):
+            if stale not in pending_set:
+                del bad_seen[stale]
+        progressed = False
         for name in pending:
             req_path = os.path.join(CELLS, name)
             try:
-                with open(req_path, "r", encoding="utf-8") as f:
-                    request = json.load(f)
-            except Exception:
-                # Partially-written request (ship in progress): retry next tick.
+                st = os.lstat(req_path)
+                sig = (st.st_size, st.st_mtime_ns)
+            except FileNotFoundError:
+                bad_seen.pop(name, None)
                 continue
-            os.remove(req_path)
+            except OSError:
+                _quarantine_or_remove(req_path)
+                bad_seen.pop(name, None)
+                continue
+            try:
+                with open(req_path, "r", encoding="utf-8", errors="replace") as f:
+                    request = json.load(f)
+            except FileNotFoundError:
+                bad_seen.pop(name, None)
+                continue
+            except (ValueError, UnicodeError, OSError):
+                # Give a non-atomic ship at most one brief retry; then drop the
+                # corrupt file so we never busy-spin or bypass IDLE_EXIT_SECONDS.
+                seen = bad_seen.get(name)
+                now = time.time()
+                if seen is None or seen[0] != sig:
+                    bad_seen[name] = (sig, now)
+                elif now - seen[1] >= corrupt_grace:
+                    _quarantine_or_remove(req_path)
+                    bad_seen.pop(name, None)
+                continue
+            bad_seen.pop(name, None)
+            try:
+                os.remove(req_path)
+            except FileNotFoundError:
+                continue
+            if not isinstance(request, dict):
+                continue
+            progressed = True
             last_activity = time.time()
             execution_count += 1
             payload, _ = run_cell(request, execution_count)
             res_name = name.replace("cell_req_", "cell_res_")
-            tmp = os.path.join(CELLS, res_name + ".tmp")
-            # Cell results carry the executed code's output: owner-only, even if
-            # the process umask is permissive.
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False)
-            os.replace(tmp, os.path.join(CELLS, res_name))
+            _write_cell_result(res_name, payload)
             if payload["status"] == "exit":
                 return
+        if not progressed:
+            if time.time() - last_activity > IDLE_EXIT_SECONDS:
+                return  # self-reap: nobody is talking to us anymore
+            time.sleep(idle_backoff[idle_idx])
+            if idle_idx < len(idle_backoff) - 1:
+                idle_idx += 1
+        else:
+            idle_idx = 0
 
 
 if __name__ == "__main__":
@@ -100,10 +195,19 @@ if __name__ == "__main__":
 '''
 
 
+def _sh_result(env, cmd: str, timeout: int = 15) -> tuple[int, str]:
+    """Run *cmd* on the remote from ``/`` and return ``(returncode, output)``."""
+    result = env.execute(cmd, cwd="/", timeout=timeout)
+    if not isinstance(result, dict):
+        return -1, ""
+    raw_rc = result.get("returncode")
+    rc = raw_rc if type(raw_rc) is int else -1
+    return rc, result.get("output", "") or ""
+
+
 def _sh(env, cmd: str, timeout: int = 15) -> str:
     """Run *cmd* on the remote from ``/`` and return its output text."""
-    result = env.execute(cmd, cwd="/", timeout=timeout)
-    return (result.get("output", "") if isinstance(result, dict) else "") or ""
+    return _sh_result(env, cmd, timeout)[1]
 
 
 @dataclass
@@ -129,6 +233,23 @@ class RemoteKernel:
     # eviction kill, session-boundary shutdown) may run on another agent's thread or none at all,
     # and its commands reach the sandbox only under the scope that owns it.
     owner_scope: Any = None
+    # Why the kernel this one replaces lost its state; reported by the cell that spawns it.
+    lost_why: str = ""
+    # True if the initial cold spawn failed (so queued waiters fail open instead of re-spawning).
+    spawn_failed: bool = False
+    # True once placed in _REMOTE_KERNELS by _acquire_remote_kernel (lets mocked tests pass
+    # standalone RemoteKernel instances while real callers detect discarded/replaced entries).
+    _registered: bool = field(default=False, repr=False, compare=False)
+    discarded: bool = field(default=False, repr=False, compare=False)
+    # Serializes cell execution (and cold spawn) on this kernel so parallel calls for the same owner
+    # cannot race on cell_seq, delete each other's rpc/req_* files, or cross-dispatch tool calls.
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    _kill_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    _killed: bool = field(default=False, repr=False, compare=False)
+
+    def sh_result(self, cmd: str, timeout: int = 15) -> tuple[int, str]:
+        with self._owning_scope():
+            return _sh_result(self.env, cmd, timeout)
 
     def sh(self, cmd: str, timeout: int = 15) -> str:
         with self._owning_scope():
@@ -156,24 +277,53 @@ class RemoteKernel:
         """Bounded liveness probe: kill -0 through the transport. Any transport
         failure counts as dead — a dropped ssh connection and a dead runner are
         indistinguishable from here, and both have the same correct answer (respawn)."""
+        if not self.pid or not self.pid.isdigit():
+            return False
         try:
-            return "ALIVE" in self.sh(f"kill -0 {shlex.quote(self.pid)} 2>/dev/null && echo ALIVE")
+            rc, out = self.sh_result(f"kill -0 {shlex.quote(self.pid)} 2>/dev/null && echo ALIVE")
+            return rc == 0 and "ALIVE" in out
         except Exception:
             return False
 
     def kill(self) -> None:
-        """Best-effort kill of the runner and its subprocesses, then rm -rf."""
-        q_pid = shlex.quote(self.pid)
-        for cmd, failure in (
-            # Kill the runner's children if the shell gave it a group, then the PID itself.
-            (f"pkill -TERM -P {q_pid} 2>/dev/null; kill {q_pid} 2>/dev/null; true",
-             "remote kernel kill failed (transport?)"),
-            (f"rm -rf {shlex.quote(self.kernel_dir)}", "remote kernel dir cleanup failed"),
-        ):
+        """Best-effort kill of the runner and its subprocesses (with PID-reuse guard
+        and SIGTERM -> grace -> SIGKILL escalation), then rm -rf."""
+        with self._kill_lock:
+            if self._killed:
+                return
+            self._killed = True
+        if self.pid and self.pid.isdigit():
+            q_pid = shlex.quote(self.pid)
+            q_dir = shlex.quote(self.kernel_dir) if self.kernel_dir else "''"
+            kill_cmd = (
+                f"pid={q_pid}; "
+                "owned=1; "
+                'if [ -r "/proc/$pid/cmdline" ]; then '
+                '  if ! tr "\\0" " " < "/proc/$pid/cmdline" 2>/dev/null | grep -q "kernel_runner.py"; then '
+                "    owned=0; "
+                f"  elif [ -n {q_dir} ] && [ -r \"/proc/$pid/environ\" ]; then "
+                f'    if ! tr "\\0" "\\n" < "/proc/$pid/environ" 2>/dev/null | grep -Fqx "HERMES_KERNEL_DIR="{q_dir}; then '
+                "      owned=0; "
+                "    fi; "
+                "  fi; "
+                "fi; "
+                'if [ "$owned" = 1 ]; then '
+                '  kill -TERM -- "-$pid" 2>/dev/null || { pkill -TERM -P "$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null; }; '
+                '  i=0; while [ "$i" -lt 10 ] && { kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; }; do sleep 0.1; i=$((i+1)); done; '
+                '  if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then '
+                '    kill -KILL -- "-$pid" 2>/dev/null || { pkill -KILL -P "$pid" 2>/dev/null; kill -KILL "$pid" 2>/dev/null; }; '
+                "  fi; "
+                "fi; true"
+            )
             try:
-                self.sh(cmd)
+                self.sh(kill_cmd, timeout=15)
             except Exception:
-                logger.debug(failure, exc_info=True)
+                logger.debug("remote kernel kill failed (transport?)", exc_info=True)
+        if self.kernel_dir:
+            try:
+                self.sh(f"rm -rf {shlex.quote(self.kernel_dir)}", timeout=15)
+            except Exception:
+                logger.debug("remote kernel dir cleanup failed", exc_info=True)
 
 
 def _kernel_key(owner: str, env_type: str, task_env_id: str, sandbox_tools: frozenset) -> tuple:
@@ -232,6 +382,68 @@ def _evict_over_cap_unlocked(keep: tuple) -> list[RemoteKernel]:
 atexit.register(shutdown_all_remote_kernels)
 
 
+def _use_coalesced_remote() -> bool:
+    """True on normal execution; False when a test monkeypatched ``_remote_write``."""
+    return _remote_write is _REAL_REMOTE_WRITE
+
+
+def has_remote_kernel(task_env_id: str, env_type: str, sandbox_tools: frozenset) -> bool:
+    """True when a live, spawned remote kernel is already registered for *task_env_id*."""
+    key = _kernel_key(_resolve_owner(task_env_id), env_type, task_env_id, sandbox_tools)
+    with _REGISTRY.lock:
+        kernel = _REMOTE_KERNELS.get(key)
+        return bool(kernel is not None and kernel.pid and not kernel.discarded and not kernel._killed)
+
+
+def _build_remote_spawn_cmd(kernel_dir: str, runner_src: str, tools_src: str,
+                            rpc_token: str) -> tuple[str, str]:
+    """Build a single-RTT spawn command and base64 stdin bundle.
+
+    ``kernel.env``, ``kernel_runner.py``, and ``hermes_tools.py`` travel strictly
+    in ``stdin_data`` (never argv) and are extracted owner-only (0600, O_NOFOLLOW)
+    inside a subshell so neither cwd nor env vars leak into the outer shell wrapper.
+    """
+    env_map = {
+        "HERMES_RPC_DIR": f"{kernel_dir}/rpc",
+        "HERMES_RPC_TOKEN": rpc_token,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HERMES_KERNEL_DIR": kernel_dir,
+        "PYTHONPATH": kernel_dir,
+    }
+    tz = get_timezone_name()
+    if tz:
+        env_map["TZ"] = tz
+    env_lines = "".join(f"{k}={shlex.quote(v)}\n" for k, v in env_map.items())
+    marker = f"__HERMES_BUNDLE_{secrets.token_hex(12)}__"
+    bundle_text = (
+        f"{env_lines}"
+        f"\n{marker}:kernel_runner.py\n{runner_src}"
+        f"\n{marker}:hermes_tools.py\n{tools_src}"
+    )
+    encoded = base64.b64encode(bundle_text.encode("utf-8", errors="replace")).decode("ascii")
+    unpacker = (
+        "import os,sys;"
+        "d=sys.stdin.buffer.read().decode('utf-8');"
+        f"p=d.split('\\n{marker}:');"
+        "assert len(p)==3;"
+        "fl=os.O_WRONLY|os.O_CREAT|os.O_TRUNC|getattr(os,'O_NOFOLLOW',0);"
+        "\nfor n,b in (('kernel.env',p[0]),('kernel_runner.py',p[1].split('\\n',1)[1]),"
+        "('hermes_tools.py',p[2].split('\\n',1)[1])):\n"
+        " with os.fdopen(os.open(n,fl,0o600),'w',encoding='utf-8') as f: f.write(b)\n"  # windows-footgun: ok
+    )
+    cmd = (
+        f"umask 077 && ( cd {shlex.quote(kernel_dir)} && "
+        f"base64 -d | python3 -c {shlex.quote(unpacker)} && "
+        "set -a && . ./kernel.env && set +a && rm -f ./kernel.env && "
+        "touch runner.log && chmod 600 runner.log && "
+        "{ if command -v setsid >/dev/null 2>&1; then "
+        "nohup setsid python3 kernel_runner.py </dev/null >runner.log 2>&1 & "
+        "else nohup python3 kernel_runner.py </dev/null >runner.log 2>&1 & fi; "
+        'pid=$!; echo "PID:$pid"; sleep 0.02; kill -s 0 "$pid" 2>/dev/null && echo ALIVE; } )'
+    )
+    return cmd, encoded
+
+
 def _spawn_remote_kernel(env, env_type: str, owner: str, task_env_id: str,
                          sandbox_tools: frozenset, *, idle_exit: int) -> Optional[RemoteKernel]:
     """Start a detached kernel runner on the remote. None on failure (dir removed)."""
@@ -251,30 +463,38 @@ def _spawn_remote_kernel(env, env_type: str, owner: str, task_env_id: str,
                                                 f"{kernel_dir}/rpc"),
                          "remote kernel dir setup", timeout=15)
         rpc_token = secrets.token_urlsafe(32)
-        _remote_write(env, f"{kernel_dir}/kernel_runner.py", REMOTE_KERNEL_RUNNER_SOURCE.format(
-            cell_source=RUNNER_CELL_SOURCE, capture_limit=MAX_STDOUT_BYTES, idle_exit=idle_exit), check=True)
-        _remote_write(env, f"{kernel_dir}/hermes_tools.py",
-                      generate_hermes_tools_module(list(sandbox_tools), transport="file"), check=True)
-        # kernel.env is removed after sourcing: the runner's env keeps the
-        # values, so the token file need not sit at rest for the kernel's
-        # lifetime. runner.log is pre-created 600 so the launch redirect never
-        # lands at the remote's default umask. The inner `&` stays inside the
-        # subshell where `$!` resolves to the runner pid.
-        launch_cmd = _ship_env_file_and_launch(
-            env, kernel_dir, "kernel.env",
-            "rm -f ./kernel.env && touch runner.log && chmod 600 runner.log && "
-            '{ nohup python3 kernel_runner.py > runner.log 2>&1 & echo "PID:$!"; }',
-            rpc_dir=f"{kernel_dir}/rpc", rpc_token=rpc_token,
-            HERMES_KERNEL_DIR=kernel_dir, PYTHONPATH=kernel_dir)
-        started = _sh(env, launch_cmd, timeout=20)
-        pid = next((line.strip()[4:].strip() for line in started.splitlines()
-                    if line.strip().startswith("PID:")), "")
+        runner_src = REMOTE_KERNEL_RUNNER_SOURCE.format(
+            cell_source=RUNNER_CELL_SOURCE, capture_limit=MAX_STDOUT_BYTES, idle_exit=idle_exit)
+        tools_src = generate_hermes_tools_module(list(sandbox_tools), transport="file")
+        if _use_coalesced_remote():
+            launch_cmd, bundle_b64 = _build_remote_spawn_cmd(kernel_dir, runner_src, tools_src, rpc_token)
+            res = env.execute(launch_cmd, cwd="/", timeout=20, stdin_data=bundle_b64)
+            rc = res.get("returncode", -1) if isinstance(res, dict) and type(res.get("returncode")) is int else -1
+            started = (res.get("output", "") or "") if isinstance(res, dict) else ""
+        else:
+            _remote_write(env, f"{kernel_dir}/kernel_runner.py", runner_src, check=True)
+            _remote_write(env, f"{kernel_dir}/hermes_tools.py", tools_src, check=True)
+            launch_cmd = _ship_env_file_and_launch(
+                env, kernel_dir, "kernel.env",
+                "rm -f ./kernel.env && touch runner.log && chmod 600 runner.log && "
+                "{ if command -v setsid >/dev/null 2>&1; then "
+                "nohup setsid python3 kernel_runner.py </dev/null >runner.log 2>&1 & "
+                "else nohup python3 kernel_runner.py </dev/null >runner.log 2>&1 & fi; "
+                'echo "PID:$!"; }',
+                rpc_dir=f"{kernel_dir}/rpc", rpc_token=rpc_token,
+                HERMES_KERNEL_DIR=kernel_dir, PYTHONPATH=kernel_dir)
+            rc, started = _sh_result(env, launch_cmd, timeout=20)
+        lines = [line.strip() for line in started.splitlines()]
+        pid = (
+            next((line[4:].strip() for line in lines if line.startswith("PID:")), "")
+            if rc == 0 else ""
+        )
         if not pid.isdigit():
-            logger.warning("remote kernel spawn returned no PID: %r", started)
+            logger.warning("remote kernel spawn returned no PID (rc=%s): %r", rc, started)
         else:
             candidate = RemoteKernel(env=env, env_type=env_type, kernel_dir=kernel_dir,
                                      pid=pid, rpc_token=rpc_token, owner=owner)
-            if candidate.is_alive():
+            if "ALIVE" in lines or candidate.is_alive():
                 kernel = candidate
             else:
                 # Died instantly (missing python3 was pre-checked by the caller,
@@ -296,142 +516,324 @@ def _spawn_remote_kernel(env, env_type: str, owner: str, task_env_id: str,
 
 def _acquire_remote_kernel(env, env_type: str, owner: str, task_env_id: str,
                            sandbox_tools: frozenset, *, reset: bool,
-                           idle_exit: int) -> tuple[Optional[RemoteKernel], bool, bool, str]:
-    """Find/respawn the owner's kernel: (kernel|None, reused, state_reset, lost_why); reaps
-    idle-expired entries on the way in. ``lost_why`` is ``""`` unless earlier state is gone
-    without a reset (the registry evicted or reaped it, or the remote process is gone)."""
-    from terminal_backends.hosted_scope import hosted_scope
-    owner_scope = hosted_scope()
+                           idle_exit: int) -> tuple[RemoteKernel, bool, bool, str]:
+    """Find or register a pending kernel placeholder for *key* and atomically bump
+    ``attached`` under ``_REGISTRY.lock`` (matching local ``code_kernel``): returns
+    ``(kernel, reused, state_reset, lost_why)``. Reaps idle-expired unattached entries
+    on entry; callers hold ``attached >= 1`` until their ``finally:`` block."""
+    owner_scope = _hosted_scope.hosted_scope()
     key = _kernel_key(owner, env_type, task_env_id, sandbox_tools)
-    state_reset = False
     with _REGISTRY.lock:
         expired = _reap_unlocked(idle_exit)
         kernel = _REMOTE_KERNELS.get(key)
         lost_why = _REGISTRY.take_lost(key)
-    if reset:
-        lost_why = ""
+        state_reset = kernel is not None and reset
+        if kernel is not None and reset:
+            dropped = _REMOTE_KERNELS.pop(key)
+            dropped.discarded = True
+            if dropped.attached == 0:
+                expired.append(dropped)
+            kernel = None
+            lost_why = ""
+        if reset:
+            lost_why = ""
+        reused = kernel is not None
+        if kernel is None:
+            kernel = RemoteKernel(
+                env=env, env_type=env_type, kernel_dir="", pid="", rpc_token="", owner=owner,
+                pinned=is_delegated_child_context(), owner_scope=owner_scope, lost_why=lost_why,
+                _registered=True,
+            )
+            _REMOTE_KERNELS[key] = kernel
+        else:
+            lost_why = ""
+        kernel.last_used = time.monotonic()
+        kernel.attached += 1
     for doomed in expired:
         doomed.kill()
-    if kernel is not None and reset:
-        _REGISTRY.discard(key, kernel)
-        kernel, state_reset = None, True
-    if kernel is not None and not kernel.is_alive():
-        # Transport drop, container restart, self-reaped on idle, OOM — all
-        # the same answer: report the loss, respawn fresh (kill is then only
-        # best-effort dir cleanup; the process is already gone).
-        _REGISTRY.discard(key, kernel)
-        kernel, lost_why = None, "gone"
-    reused = kernel is not None
-    if reused:
-        # A marker only describes the kernel a NEW one replaces; one left by a race with this
-        # live kernel already registered reports nothing.
-        lost_why = ""
-    else:
-        kernel = _spawn_remote_kernel(env, env_type, owner, task_env_id, sandbox_tools, idle_exit=idle_exit)
-        if kernel is not None:
-            from agent.delegation_context import is_delegated_child_context
-            kernel.pinned = is_delegated_child_context()
-            kernel.owner_scope = owner_scope
-        with _REGISTRY.lock:
-            if kernel is not None:
-                _REMOTE_KERNELS[key] = kernel
-            elif lost_why:
-                # Fail-open runs per-call, whose result has no kernel report: keep it for the next call.
-                _REGISTRY.mark_lost(key, lost_why)
     return kernel, reused, state_reset, lost_why
 
 
-def _run_remote_cell(kernel: RemoteKernel, code: str, timeout: int) -> tuple[str, dict[str, Any]]:
+def _parse_and_cleanup_result(kernel: RemoteKernel, q_cells: str, q_res: str,
+                              body: str, *, cleanup: bool = True) -> tuple[str, dict[str, Any]]:
+    try:
+        payload = json.loads(body)
+        if not isinstance(payload, dict):
+            payload, status = {}, "protocol-error"
+        else:
+            status = str(payload.get("status", "error"))
+    except ValueError:
+        payload, status = {}, "protocol-error"
+    if cleanup:
+        try:
+            kernel.sh(f"rm -f {q_cells}/{q_res}", timeout=10)
+        except Exception:
+            # Best-effort: the cell already ran, so raising here would send
+            # the caller to its per-call fallback and run the code twice.
+            # A leftover result file is harmless (seq is monotonic).
+            logger.debug("remote kernel: cell result cleanup failed", exc_info=True)
+    return status, payload
+
+
+def _poll_result_file(kernel: RemoteKernel, q_cells: str, q_res: str) -> tuple[int, str]:
+    try:
+        return kernel.sh_result(
+            f"test -f {q_cells}/{q_res} && {{ cat {q_cells}/{q_res}; rm -f {q_cells}/{q_res} 2>/dev/null || true; }}",
+            timeout=20)
+    except Exception:
+        # One flaky round-trip is not kernel death; liveness decides.
+        logger.debug("remote kernel: result poll failed", exc_info=True)
+        return -1, ""
+
+
+def _ship_and_wait_cell(kernel: RemoteKernel, req_path: str, res_path: str,
+                        payload_json: str, timeout: int) -> tuple[int, str]:
+    """Single-RTT clean stale RPC files + atomic cell request ship + short inline wait loop."""
+    encoded = base64.b64encode(payload_json.encode("utf-8", errors="replace")).decode("ascii")
+    q_rpc = shlex.quote(f"{kernel.kernel_dir}/rpc")
+    q_req = shlex.quote(req_path)
+    q_res = shlex.quote(res_path)
+    q_pid = shlex.quote(kernel.pid) if (kernel.pid and kernel.pid.isdigit()) else "''"
+    iters = min(_CELL_INLINE_WAIT_ITERS, max(1, int(timeout / _CELL_INLINE_WAIT_STEP))) if timeout else _CELL_INLINE_WAIT_ITERS
+    cmd = (
+        f"_p={q_pid}; _r={q_res}; "
+        f'if [ -n "$_p" ] && ! kill -s 0 "$_p" 2>/dev/null; then '
+        f"echo {_CELL_DEAD_BEFORE_SEND}; exit 0; fi; "
+        f"umask 077 && rm -f {q_rpc}/req_* {q_rpc}/res_* && "
+        f"base64 -d > {q_req}.tmp && mv -f {q_req}.tmp {q_req} || exit 42; "
+        f"_i=0; while [ \"$_i\" -lt {iters} ]; do "
+        'if test -f "$_r"; then cat "$_r"; rm -f "$_r" 2>/dev/null || true; exit 0; fi; '
+        'if [ -n "$_p" ] && ! kill -s 0 "$_p" 2>/dev/null; then '
+        'if test -f "$_r"; then cat "$_r"; rm -f "$_r" 2>/dev/null || true; exit 0; fi; '
+        f"echo {_CELL_DEAD_MARKER}; exit 0; fi; "
+        f"sleep {_CELL_INLINE_WAIT_STEP}; _i=$((_i+1)); done; "
+        f"echo {_CELL_PENDING_MARKER}"
+    )
+    with kernel._owning_scope():
+        res = kernel.env.execute(cmd, cwd="/", timeout=max(20, min(timeout, 30) if timeout else 20),
+                                 stdin_data=encoded)
+    if not isinstance(res, dict):
+        raise RuntimeError(f"remote file ship for {req_path!r} failed: {res!r}")
+    rc = res.get("returncode", 1)
+    out = res.get("output", "") or ""
+    if rc != 0:
+        raise RuntimeError(f"remote file ship for {req_path!r} failed: {out!r}")
+    return rc, out
+
+
+def _poll_until_cell_done(
+    kernel: RemoteKernel, q_cells: str, q_res: str, deadline: float,
+    alive_interval: float, interrupted_fn: Callable[[], bool],
+) -> tuple[str, dict[str, Any]]:
+    last_alive_check = time.monotonic()
+    backoff_idx = 0
+    while time.monotonic() < deadline:
+        if interrupted_fn():
+            return "interrupted", {}
+        rc, raw_body = _poll_result_file(kernel, q_cells, q_res)
+        if rc == 0:
+            body = raw_body.strip()
+            if body:
+                return _parse_and_cleanup_result(kernel, q_cells, q_res, body, cleanup=False)
+        if interrupted_fn():
+            return "interrupted", {}
+        now = time.monotonic()
+        if now - last_alive_check >= alive_interval:
+            last_alive_check = now
+            if not kernel.is_alive():
+                # Check once more in case the runner wrote the result right before exiting (e.g. sys.exit).
+                rc2, raw_body2 = _poll_result_file(kernel, q_cells, q_res)
+                if rc2 == 0 and raw_body2.strip():
+                    return _parse_and_cleanup_result(kernel, q_cells, q_res, raw_body2.strip(), cleanup=False)
+                return "dead", {}
+        time.sleep(_CELL_POLL_BACKOFF[backoff_idx])
+        if backoff_idx < len(_CELL_POLL_BACKOFF) - 1:
+            backoff_idx += 1
+    return "timeout", {}
+
+
+def _run_remote_cell(kernel: RemoteKernel, code: str, timeout: int,
+                     is_interrupted: Optional[Callable[[], bool]] = None) -> tuple[str, dict[str, Any]]:
     """Ship one cell request and poll for its result: (cell status, payload)."""
     kernel.cell_seq += 1
     seq = f"{kernel.cell_seq:06d}"
+    req_path = f"{kernel.kernel_dir}/cells/cell_req_{seq}.json"
+    res_path = f"{kernel.kernel_dir}/cells/cell_res_{seq}.json"
     q_cells, q_res = shlex.quote(f"{kernel.kernel_dir}/cells"), shlex.quote(f"cell_res_{seq}.json")
-    # One round-trip: tmp write + rename publishes the request atomically.
-    _remote_write(kernel.env, f"{kernel.kernel_dir}/cells/cell_req_{seq}.json",
-                  json.dumps({"id": seq, "code": code}, ensure_ascii=False), atomic=True, check=True)
+    # ensure_ascii=True keeps lone UTF-16 surrogates (e.g. surrogateescape filenames)
+    # representable as pure ASCII JSON so UTF-8 shipping never crashes.
+    payload_json = json.dumps({"id": seq, "code": code}, ensure_ascii=True)
+    interrupted_fn = is_interrupted if is_interrupted is not None else (lambda: False)
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            body = kernel.sh(f"cat {q_cells}/{q_res} 2>/dev/null", timeout=20).strip()
-        except Exception:
-            # One flaky round-trip is not kernel death; liveness decides.
-            body = ""
-        if body:
-            try:
-                payload = json.loads(body)
-                status = payload.get("status", "error")
-            except ValueError:
-                payload, status = {}, "protocol-error"
-            try:
-                kernel.sh(f"rm -f {q_cells}/{q_res}", timeout=10)
-            except Exception:
-                # Best-effort: the cell already ran, so raising here would send
-                # the caller to its per-call fallback and run the code twice.
-                # A leftover result file is harmless (seq is monotonic).
-                logger.debug("remote kernel: cell result cleanup failed", exc_info=True)
-            return status, payload
-        time.sleep(_CELL_POLL_INTERVAL)
-    return "timeout", {}
+    alive_interval = min(2.0, max(0.5, timeout / 4.0)) if timeout else 2.0
+    if _use_coalesced_remote():
+        if interrupted_fn():
+            return "interrupted", {}
+        _rc, raw_out = _ship_and_wait_cell(kernel, req_path, res_path, payload_json, timeout)
+        body = raw_out.strip()
+        if body == _CELL_DEAD_BEFORE_SEND:
+            return "dead-before-send", {}
+        if body == _CELL_DEAD_MARKER:
+            return "dead", {}
+        if body and body != _CELL_PENDING_MARKER:
+            return _parse_and_cleanup_result(kernel, q_cells, q_res, body, cleanup=False)
+        return _poll_until_cell_done(kernel, q_cells, q_res, deadline, alive_interval, interrupted_fn)
+    _remote_write(kernel.env, req_path, payload_json, atomic=True, check=True)
+    return _poll_until_cell_done(kernel, q_cells, q_res, deadline, alive_interval, interrupted_fn)
+
+
+def _prepare_remote_kernel_locked(
+    kernel: RemoteKernel,
+    key: tuple,
+    *,
+    env,
+    env_type: str,
+    owner: str,
+    task_env_id: str,
+    sandbox_tools: frozenset,
+    idle_exit: int,
+    reused: bool,
+    lost_why: str,
+) -> tuple[str, bool, str]:
+    """Ensure *kernel* (caller holds ``kernel.lock``) is spawned and alive.
+
+    Returns ``(state, reused, lost_why)`` where ``state`` is ``"ready"``, ``"retry"``, or ``"failed"``.
+    """
+    if kernel._registered:
+        with _REGISTRY.lock:
+            still_registered = _REMOTE_KERNELS.get(key) is kernel
+    else:
+        still_registered = not (kernel.discarded or kernel._killed)
+    if kernel.spawn_failed:
+        return "failed", reused, lost_why
+    if not still_registered or kernel.discarded or kernel._killed:
+        return "retry", reused, lost_why
+    if not kernel.pid:
+        # Cold spawn serialized under kernel.lock so concurrent callers share one daemon.
+        reused = False
+        lost_why = kernel.lost_why
+        kernel.lost_why = ""
+        spawned = _spawn_remote_kernel(
+            env, env_type, owner, task_env_id, sandbox_tools, idle_exit=idle_exit)
+        if spawned is None:
+            kernel.spawn_failed = True
+            with _REGISTRY.lock:
+                if _REMOTE_KERNELS.get(key) is kernel:
+                    _REMOTE_KERNELS.pop(key, None)
+                    if lost_why:
+                        _REGISTRY.mark_lost(key, lost_why)
+            return "failed", reused, lost_why
+        kernel.env = spawned.env
+        kernel.env_type = spawned.env_type
+        kernel.kernel_dir = spawned.kernel_dir
+        kernel.pid = spawned.pid
+        kernel.rpc_token = spawned.rpc_token
+        with _REGISTRY.lock:
+            evicted = _evict_over_cap_unlocked(keep=key)
+        for doomed in evicted:
+            doomed.kill()
+        return "ready", reused, lost_why
+    if not _use_coalesced_remote() and kernel._registered and not kernel.is_alive():
+        # Transport drop, container restart, self-reaped on idle, OOM — report loss and respawn.
+        _REGISTRY.discard(key, kernel, lost="gone")
+        return "retry", reused, lost_why
+    return "ready", reused, ""
 
 
 def execute_in_remote_kernel(
     code: str, *, env, env_type: str, task_env_id: str, sandbox_tools: frozenset,
     timeout: int, max_tool_calls: int, reset: bool, idle_exit: int = 1800,
     session_id: str | None = None, turn_id: str | None = None, conversation_id: str | None = None,
+    is_interrupted: Optional[Callable[[], bool]] = None,
 ) -> Optional[dict[str, Any]]:
     """Run one cell in the owner's remote kernel. Returns the raw cell result dict (caller
     post-processes output), or ``None`` when no kernel could be spawned (caller falls open to
     per-call). ``state_lost``/``state_reset``/``reused`` ride in the ``kernel`` sub-dict."""
     from tools.code_kernel import _resolve_owner
+    if is_interrupted is None:
+        is_interrupted = _tools_context.is_interrupted
     owner = _resolve_owner(task_env_id)
-    kernel, reused, state_reset, lost_why = _acquire_remote_kernel(
-        env, env_type, owner, task_env_id, sandbox_tools, reset=reset, idle_exit=idle_exit)
-    if kernel is None:
-        return None  # fail open to per-call
     key = _kernel_key(owner, env_type, task_env_id, sandbox_tools)
-    kernel.last_used = time.monotonic()
-    with _REGISTRY.lock:
-        kernel.attached += 1
-        evicted = _evict_over_cap_unlocked(keep=key)
-    for doomed in evicted:
-        doomed.kill()
-    try:
-        return _run_attached_cell(kernel, key, code, env=env, task_env_id=task_env_id,
-                                  sandbox_tools=sandbox_tools, timeout=timeout, max_tool_calls=max_tool_calls,
-                                  reused=reused, state_reset=state_reset, lost_why=lost_why,
-                                  session_id=session_id, turn_id=turn_id, conversation_id=conversation_id)
-    finally:
-        with _REGISTRY.lock:
-            kernel.attached -= 1
-            kernel.last_used = time.monotonic()
+    current_reset = reset
+    prior_state_reset = False
+    for _attempt in range(3):
+        kernel, reused, state_reset, lost_why = _acquire_remote_kernel(
+            env, env_type, owner, task_env_id, sandbox_tools, reset=current_reset, idle_exit=idle_exit)
+        if state_reset:
+            prior_state_reset = True
+        current_reset = False
+        try:
+            with kernel.lock:
+                state, reused, lost_why = _prepare_remote_kernel_locked(
+                    kernel, key, env=env, env_type=env_type, owner=owner,
+                    task_env_id=task_env_id, sandbox_tools=sandbox_tools,
+                    idle_exit=idle_exit, reused=reused, lost_why=lost_why,
+                )
+                if state == "failed":
+                    return None
+                if state == "ready":
+                    outcome = _run_attached_cell(
+                        kernel, key, code, env=env, task_env_id=task_env_id,
+                        sandbox_tools=sandbox_tools, timeout=timeout, max_tool_calls=max_tool_calls,
+                        reused=reused, state_reset=prior_state_reset, lost_why=lost_why,
+                        session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
+                        is_interrupted=is_interrupted)
+                    if outcome is not None:
+                        return outcome
+        finally:
+            with _REGISTRY.lock:
+                kernel.attached -= 1
+                kernel.last_used = time.monotonic()
+                orphaned = kernel._registered and kernel.attached == 0 and _REMOTE_KERNELS.get(key) is not kernel
+            if orphaned and kernel.pid:
+                kernel.kill()
+    return None
+
+
+def _start_cell_rpc_thread(
+    kernel: RemoteKernel, env, task_env_id: str, sandbox_tools: frozenset,
+    tool_call_log: RpcLog, tool_call_counter: list[int], max_tool_calls: int,
+    stop_event: threading.Event, session_id: str | None, turn_id: str | None,
+    conversation_id: str | None,
+) -> Optional[threading.Thread]:
+    """Start the per-cell RPC poll thread carrying this call's context, or None if no tools can run."""
+    if not sandbox_tools or max_tool_calls <= 0:
+        return None
+    from tools.code_execution_tool import _rpc_poll_loop  # health: allow PLC0415 -- code_execution_tool lazily imports this module
+    from tools.context import propagate_context_to_thread  # health: allow PLC0415 -- keep cold remote import surface lean
+    poll_kwargs = {"initial_delay": 0.05} if _use_coalesced_remote() else {}
+    rpc_thread = threading.Thread(
+        target=propagate_context_to_thread(_rpc_poll_loop), daemon=True,
+        args=(env, f"{kernel.kernel_dir}/rpc", task_env_id, tool_call_log, tool_call_counter,
+              max_tool_calls, sandbox_tools, stop_event, kernel.rpc_token, session_id, turn_id,
+              conversation_id),
+        kwargs=poll_kwargs)
+    rpc_thread.start()
+    return rpc_thread
 
 
 def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task_env_id: str,
                        sandbox_tools: frozenset, timeout: int, max_tool_calls: int,
                        reused: bool, state_reset: bool, lost_why: str,
                        session_id: str | None = None, turn_id: str | None = None,
-                       conversation_id: str | None = None) -> dict[str, Any]:
-    from tools.code_execution_tool import _rpc_poll_loop
-    from tools.context import propagate_context_to_thread
-    # Clean stale tool-RPC requests from a previous cell before arming this cell's poll loop, so
-    # a background thread the last cell leaked cannot smuggle a call into this authority window.
-    q_rpc = shlex.quote(kernel.kernel_dir + '/rpc')
-    try:
-        kernel.sh(f"rm -f {q_rpc}/req_* {q_rpc}/res_*", timeout=10)
-    except Exception:
-        pass
+                       conversation_id: str | None = None,
+                       is_interrupted: Optional[Callable[[], bool]] = None) -> Optional[dict[str, Any]]:
+    if not _use_coalesced_remote():
+        # Clean stale tool-RPC requests from a previous cell before arming this cell's poll loop, so
+        # a background thread the last cell leaked cannot smuggle a call into this authority window.
+        q_rpc = shlex.quote(kernel.kernel_dir + '/rpc')
+        try:
+            kernel.sh(f"rm -f {q_rpc}/req_* {q_rpc}/res_*", timeout=10)
+        except Exception:
+            pass
     tool_call_counter, tool_call_log, stop_event = [0], RpcLog(), threading.Event()
-    # Per-cell RPC thread carrying THIS call's approval/session context — the remote analogue
-    # of CellAuthority: authority lives exactly as long as the cell's poll loop.
-    rpc_thread = threading.Thread(
-        target=propagate_context_to_thread(_rpc_poll_loop), daemon=True,
-        args=(env, f"{kernel.kernel_dir}/rpc", task_env_id, tool_call_log, tool_call_counter,
-              max_tool_calls, sandbox_tools, stop_event, kernel.rpc_token, session_id, turn_id,
-              conversation_id))
-    rpc_thread.start()
+    rpc_thread = _start_cell_rpc_thread(
+        kernel, env, task_env_id, sandbox_tools, tool_call_log, tool_call_counter,
+        max_tool_calls, stop_event, session_id, turn_id, conversation_id,
+    )
     cell_status, cell_payload = "no-result", {}
     try:
-        cell_status, cell_payload = _run_remote_cell(kernel, code, timeout)
+        cell_status, cell_payload = _run_remote_cell(kernel, code, timeout, is_interrupted=is_interrupted)
     except Exception:
         # The atomic ship is the only remote call here that can raise (the poll
         # and result cleanup are best-effort), so the request never reached the runner and the
@@ -442,29 +844,63 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
         raise
     finally:
         stop_event.set()
-        rpc_thread.join(timeout=5)
+        if rpc_thread is not None:
+            rpc_thread.join(timeout=5)
+    if cell_status == "dead-before-send":
+        _REGISTRY.discard(key, kernel, lost="gone")
+        return None
+    stdout_val = str(cell_payload.get("stdout") or "")
+    stderr_val = str(cell_payload.get("stderr") or "")
+    traceback_val = str(cell_payload.get("traceback") or "")
     kernel_info: dict[str, Any] = {"reused": reused, "remote": True}
     result: dict[str, Any] = {
-        "status": "error", "stdout": cell_payload.get("stdout", ""), "stderr": cell_payload.get("stderr", ""),
-        "traceback": cell_payload.get("traceback", ""), "tool_calls_made": tool_call_counter[0], "kernel": kernel_info,
+        "status": "error", "stdout": stdout_val, "stderr": stderr_val,
+        "traceback": traceback_val, "tool_calls_made": tool_call_counter[0], "kernel": kernel_info,
         "tool_errors": tool_errors_since(tool_call_log),
     }
-    if cell_status in ("timeout", "protocol-error", "no-result"):
+    if cell_status in ("timeout", "protocol-error", "no-result", "interrupted", "dead"):
         # No safe way to interrupt one cell in place (same contract as local): kill, report, respawn.
         _REGISTRY.discard(key, kernel)
+        result["exit_code"] = -1
         if cell_status == "timeout":
             result["status"] = "timeout"
-        kernel_info.update(ended=True, state_lost=True, note=(
-            "Cell timed out; the remote session kernel was killed and its state was lost. The next call "
-            "starts a fresh kernel." if cell_status == "timeout"
-            else "Remote kernel protocol failure; kernel killed, state lost."))
+            note = ("Cell timed out; the remote session kernel was killed and its state was lost. "
+                    "The next call starts a fresh kernel.")
+        elif cell_status == "interrupted":
+            result["status"] = "interrupted"
+            note = ("Interrupted; the remote session kernel was killed and its state was lost. "
+                    "The next call starts a fresh kernel.")
+        elif cell_status == "dead":
+            note = ("Remote session kernel died while running the cell; state was lost. "
+                    "The next call starts a fresh kernel.")
+        else:
+            note = "Remote kernel protocol failure; kernel killed, state lost."
+        kernel_info.update(ended=True, state_lost=True, note=note)
         return result
     if cell_status == "exit":
         _REGISTRY.discard(key, kernel)
         kernel_info["ended"] = True
-    kernel.execution_count = kernel_info["execution_count"] = int(cell_payload.get("execution_count", 0) or 0)
-    if cell_status in ("ok", "exit"):
+    raw_count = cell_payload.get("execution_count", 0)
+    try:
+        parsed_count = int(raw_count) if type(raw_count) is not bool and raw_count is not None else 0
+    except (TypeError, ValueError, OverflowError):
+        parsed_count = kernel.execution_count
+    kernel.execution_count = kernel_info["execution_count"] = parsed_count
+    if cell_status == "ok":
         result["status"] = "success"
+        result["exit_code"] = 0
+    elif cell_status == "exit":
+        raw_exit = cell_payload.get("exit_code", 0)
+        exit_code = raw_exit if type(raw_exit) is int else (1 if raw_exit else 0)
+        result["exit_code"] = exit_code
+        if exit_code == 0:
+            result["status"] = "success"
+        else:
+            result["status"] = "error"
+            lines = traceback_val.strip().splitlines()
+            result["error"] = lines[-1] if lines else f"SystemExit: {exit_code}"
+    else:
+        result["exit_code"] = 1
     result["stdout_clipped"] = bool(cell_payload.get("stdout_clipped"))
     result["stderr_clipped"] = bool(cell_payload.get("stderr_clipped"))
     if state_reset:
@@ -474,8 +910,10 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
             "The previous remote kernel was gone (transport drop, container "
             "restart, or idle self-exit); state from earlier calls was lost and a fresh kernel was started."
             if lost_why == "gone" else lost_state_note(lost_why)))
-    if cell_status == "error" and result["traceback"]:
-        result["error"] = result["traceback"].strip().splitlines()[-1]
+    if cell_status == "error" and traceback_val:
+        lines = traceback_val.strip().splitlines()
+        if lines:
+            result["error"] = lines[-1]
     stale_warning = stale_modules_warning(cell_payload)
     if stale_warning:
         kernel_info["warning"] = stale_warning  # the caller rebuilds the result but keeps `kernel`

@@ -214,7 +214,8 @@ def contains_host_interpreter_kill(text: str) -> bool:
     kill_verb_present = bool(_KILL_VERB_RE.search(normalized))
     for segment in _iter_command_segments(normalized):
         joined = " ".join(segment)
-        stripped = _ARGV_LIST_PUNCTUATION.sub(" ", joined)
+        stripped = (_ARGV_LIST_PUNCTUATION.sub(" ", joined)
+                    if ("[" in joined or "]" in joined or "," in joined) else joined)
         # Python argv lists (`subprocess.run(["taskkill", "/IM", "python.exe"])`) re-split only when
         # list punctuation was present, so a quoted `-f 'python my_script.py'` stays one operand.
         for tokens in ([segment, stripped.split()] if stripped != joined else [segment]):
@@ -613,10 +614,17 @@ def _refuse_unreadable(budget: _LifecycleScanBudget, path: Path, reason: str) ->
 
 # --- shell tokenization -----------------------------------------------------------------------
 
+_SHLEX_FAST_FALLBACK_RE = re.compile(r"['\"\\#\v\f]")
+_SHLEX_FAST_TOKEN_RE = re.compile(r"[;&|()]+|[^ \t\r\n;&|()]+")
+
+
 def _split_logical_lines(text: str) -> list[str]:
     """Split on newlines outside quotes (a quoted newline is data, not a separator); honors
     escapes."""
-    lines: list[str] = []
+    if "'" not in text and '"' not in text and "\\" not in text:
+        lines = text.split("\n")
+        return lines[:-1] if lines and lines[-1] == "" else lines
+    lines = []
     current: list[str] = []
     in_single = in_double = escape = False
     for ch in text:
@@ -640,6 +648,8 @@ def _split_logical_lines(text: str) -> list[str]:
 
 def _shlex_tokens(line: str, punctuation_chars: str = ";&|()") -> list[str]:
     """POSIX-tokenize one shell line, honoring quotes and `#` comments; raises ValueError."""
+    if punctuation_chars == ";&|()" and line.isascii() and not _SHLEX_FAST_FALLBACK_RE.search(line):
+        return _SHLEX_FAST_TOKEN_RE.findall(line)
     lexer = shlex.shlex(line, posix=True, punctuation_chars=punctuation_chars)
     lexer.whitespace_split = True
     lexer.commenters = "#"
@@ -651,7 +661,7 @@ def _split_segments(tokens: list[str], *, keep_controls: bool = False) -> Iterat
     control token is also yielded as its own segment so the line can be rebuilt in order."""
     segment: list[str] = []
     for token in tokens:
-        if token and set(token) <= _CONTROL_CHARS:
+        if token and token[0] in _CONTROL_CHARS and set(token) <= _CONTROL_CHARS:
             if segment:
                 yield segment
                 segment = []
@@ -683,7 +693,11 @@ def _executable_name(token: str) -> str:
     """Command name of an executable token. ``Path(token).name`` is "" for ``.``, ``..`` and ``/``;
     the POSIX dot-source builtin is spelled ``.``, so fall back to the raw token or ``.
     ./helper.sh`` would escape the sourced-script scan."""
-    return Path(token).name or token
+    if "/" not in token and "\\" not in token:
+        return token
+    stripped = token.rstrip("/\\")
+    name = stripped.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] if stripped else ""
+    return name if name not in ("", ".", "..") else token
 
 
 def _peel_transparent_prefixes(segment: list[str], index: int) -> int:

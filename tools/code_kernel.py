@@ -21,6 +21,7 @@ import atexit
 import glob
 import json
 import logging
+import math
 import os
 import queue
 import secrets
@@ -40,8 +41,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict
 from agent import deadline as agent_deadline
 from agent.delegation_context import current_delegation_id, is_delegated_child_context
 from hermes_cli._subprocess_compat import agent_job_prefix
-from tools.code_execution_rpc import RpcLog, dispatch_sandbox_call
+from tools.code_execution_rpc import RpcLog, _handle_rpc_request, _rpc_token_ok, dispatch_sandbox_call
 from tools.context import prompt_callback_accessors
+from tools.registry import tool_error
 from tools.results import truncation_notice
 from tools.terminal_tool_result import _cwd_fallback_note
 
@@ -133,9 +135,54 @@ def _clip(text):
     return (text, False) if len(text) <= _CAPTURE_LIMIT else (text[:_CAPTURE_LIMIT], True)
 
 
+def _clip_trace(text):
+    limit = max(1000, min(_CAPTURE_LIMIT, 1_000_000))
+    if len(text) <= limit:
+        return text
+    marker = "\\n... [traceback truncated] ...\\n"
+    head = limit // 2
+    tail = max(0, limit - head - len(marker))
+    return text[:head] + marker + text[-tail:]
+
+
 _MODULE_RECORDS = {}
+_SKIP_MODULES = set()
 _STDLIB_PREFIX = os.path.dirname(os.__file__) + os.sep
 _INSTALLED_MARKERS = (os.sep + "site-packages" + os.sep, os.sep + "dist-packages" + os.sep)
+
+
+def _is_skippable_module(name, path, spec):
+    """True when a module belongs to stdlib/site-packages/builtins and never needs stat polling."""
+    if not isinstance(name, str):
+        return False
+    if isinstance(path, str):
+        if path.startswith(_STDLIB_PREFIX) or any(marker in path for marker in _INSTALLED_MARKERS):
+            return True
+        if path.endswith((".so", ".pyd", ".pyc")):
+            return True
+    origin = getattr(spec, "origin", None) if spec is not None else None
+    return origin in ("built-in", "frozen")
+
+
+def _record_module(name, module, report, edited):
+    try:
+        # Read the module dict directly: attribute access would trigger lazy loaders.
+        fields = object.__getattribute__(module, "__dict__")
+        path, spec = fields.get("__file__"), fields.get("__spec__")
+        if _is_skippable_module(name, path, spec):
+            _MODULE_RECORDS.pop(name, None)
+            _SKIP_MODULES.add(name)
+            return
+        if not isinstance(name, str) or not isinstance(path, str) or not path.endswith(".py"):
+            return
+        mtime = os.stat(path).st_mtime_ns
+    except Exception:  # anything may sit in sys.modules
+        return
+    seen = _MODULE_RECORDS.get(name)
+    if report and seen is not None and seen[0] != mtime and seen[1] is spec:
+        edited.append(name)
+    if report or seen is None or seen[1] is not spec:
+        _MODULE_RECORDS[name] = (mtime, spec)
 
 
 def _edited_modules(report):
@@ -143,22 +190,29 @@ def _edited_modules(report):
     *report*, name those whose file changed while the same import stayed loaded (a reload or
     re-import installs a new spec, so it is not named). Each change is named once."""
     edited = []
-    for name, module in list(sys.modules.items()):
-        try:
-            # Read the module dict directly: attribute access would trigger lazy loaders.
-            fields = object.__getattribute__(module, "__dict__")
-            path, spec = fields.get("__file__"), fields.get("__spec__")
-            if (not isinstance(name, str) or not isinstance(path, str) or not path.endswith(".py")
-                    or path.startswith(_STDLIB_PREFIX) or any(marker in path for marker in _INSTALLED_MARKERS)):
+    modules = sys.modules
+    new_keys = modules.keys() - _MODULE_RECORDS.keys() - _SKIP_MODULES
+    if report:
+        for name in list(_MODULE_RECORDS):
+            module = modules.get(name)
+            if module is not None:
+                _record_module(name, module, True, edited)
+    else:
+        for name in list(_MODULE_RECORDS):
+            module = modules.get(name)
+            seen = _MODULE_RECORDS.get(name)
+            if module is None or seen is None:
                 continue
-            mtime = os.stat(path).st_mtime_ns
-        except Exception:  # anything may sit in sys.modules
-            continue
-        seen = _MODULE_RECORDS.get(name)
-        if report and seen is not None and seen[0] != mtime and seen[1] is spec:
-            edited.append(name)
-        if report or seen is None or seen[1] is not spec:
-            _MODULE_RECORDS[name] = (mtime, spec)
+            try:
+                spec = object.__getattribute__(module, "__dict__").get("__spec__")
+            except Exception:
+                continue
+            if seen[1] is not spec:
+                _record_module(name, module, False, edited)
+    for name in new_keys:
+        module = modules.get(name)
+        if module is not None:
+            _record_module(name, module, False, edited)
     return sorted(edited)
 
 
@@ -181,8 +235,18 @@ def _starting_directory():
 def run_cell(request, execution_count):
     """Exec one cell; returns (response payload, FULL stdout text)."""
     global _LAST_TERMINAL_CWD
+    if not isinstance(request, dict) or not isinstance(request.get("code"), str):
+        return {
+            "stale_modules": [],
+            "id": request.get("id", "") if isinstance(request, dict) else "",
+            "status": "error", "exit_code": 1,
+            "stdout": "", "stderr": "",
+            "stdout_clipped": False, "stderr_clipped": False,
+            "traceback": "Invalid cell request: expected JSON object with string 'code'.",
+            "execution_count": execution_count, "cwd": _starting_directory(),
+        }, ""
     out, err = io.StringIO(), io.StringIO()
-    status, trace = "ok", ""
+    status, trace, exit_code = "ok", "", 0
     # An imported module keeps the code it was loaded with: name the ones edited on disk since
     # the last cell, so a fix that "still fails" is not mistaken for a wrong fix.
     stale_modules = _scan_edited_modules(True)
@@ -198,9 +262,24 @@ def run_cell(request, execution_count):
             started_in = _starting_directory()
             exec(compile(request["code"], "<cell>", "exec"), GLOBALS)
     except SystemExit as exc:
-        status, trace = "exit", "SystemExit: " + repr(exc.code)
+        status = "exit"
+        raw_code = exc.code
+        if raw_code is None:
+            exit_code, trace = 0, ""
+        elif isinstance(raw_code, bool):
+            exit_code, trace = (1 if raw_code else 0), ""
+        elif isinstance(raw_code, int):
+            exit_code = raw_code
+            trace = "" if exit_code == 0 else "SystemExit: " + str(exit_code)
+        else:
+            exit_code = 1
+            msg = str(raw_code)
+            err.write(msg + "\\n")
+            trace = _clip_trace("SystemExit: " + msg)
     except BaseException:
-        status, trace = "error", traceback.format_exc()
+        import traceback
+        status, exit_code = "error", 1
+        trace = _clip_trace(traceback.format_exc())
     _scan_edited_modules(False)  # modules this cell imported are watched from now on
     stdout_text, stdout_clipped = _clip(out.getvalue())
     stderr_text, stderr_clipped = _clip(err.getvalue())
@@ -208,7 +287,7 @@ def run_cell(request, execution_count):
         stderr_text += "\\n\\n... [OUTPUT TRUNCATED - %d chars of stderr omitted] ...\\n" % (len(err.getvalue()) - _CAPTURE_LIMIT)
     return {
         "stale_modules": stale_modules,
-        "id": request.get("id", ""), "status": status,
+        "id": request.get("id", ""), "status": status, "exit_code": exit_code,
         "stdout": stdout_text, "stderr": stderr_text,
         "stdout_clipped": stdout_clipped, "stderr_clipped": stderr_clipped,
         "traceback": trace, "execution_count": execution_count, "cwd": started_in,
@@ -222,10 +301,8 @@ import io
 import json
 import os
 import sys
-import threading
-import traceback
 
-_SENTINEL = os.environ["HERMES_KERNEL_SENTINEL"]
+_SENTINEL = os.environ.pop("HERMES_KERNEL_SENTINEL")
 _CAPTURE_LIMIT = {_RUNNER_CAPTURE_BYTES}
 _SPILL_DIR = os.environ.get("HERMES_KERNEL_SPILL_DIR", "")
 _SPILL_CAP = {_RUNNER_SPILL_CHARS}
@@ -279,6 +356,7 @@ def _start_parent_process_watchdog():
         if result == 0x00000000:  # WAIT_OBJECT_0: the parent exited
             os._exit(0)
 
+    import threading
     threading.Thread(target=_wait, name="hermes-parent-watchdog", daemon=True).start()
 
 
@@ -313,7 +391,7 @@ def _spill(text, spill_name):
 
 
 def _reply(payload):
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8", errors="replace")
     _real_stdout.buffer.write(("\\n" + _SENTINEL + " " + str(len(body)) + "\\n").encode("utf-8"))
     _real_stdout.buffer.write(body)
     _real_stdout.buffer.flush()
@@ -328,6 +406,8 @@ def main():
         try:
             request = json.loads(line)
         except ValueError:
+            continue
+        if not isinstance(request, dict):
             continue
         execution_count += 1
         payload, full_stdout = run_cell(request, execution_count)
@@ -364,6 +444,8 @@ class CellAuthority:
         self.conversation_id = conversation_id
         self.ctx = contextvars.copy_context()
         self.active = True
+        self.tool_call_log = RpcLog()
+        self.tool_call_counter: list[int] = [0]
         # ((getter, setter), captured value) per thread-local prompt callback (approval, sudo, vault unlock…)
         self._callbacks: list = []
         try:
@@ -461,6 +543,8 @@ class SessionKernel:
         self.tmpdir = self.rpc_token = self.sentinel = ""
         self.sock_path: Optional[str] = None
         self.server_sock: Optional[socket.socket] = None
+        self.active_rpc_conn: Optional[socket.socket] = None
+        self._reader_threads: dict[str, threading.Thread] = {}
         self.stop_event = threading.Event()
         self.tool_call_log = RpcLog()
         self.cell_log_start = 0
@@ -495,16 +579,50 @@ class SessionKernel:
         if self.proc is not None and not _IS_WINDOWS:
             from hermes_cli.process_identity import release_process_group_once_empty
             release_process_group_once_empty(self.proc.pid, proc=self.proc)
+        current = threading.current_thread()
+        readers = self._reader_threads
+        self._reader_threads = {}
+        for t in list(readers.values()):
+            if t is not current and t.is_alive():
+                t.join(timeout=0.5)
+        if self.proc is not None:
+            if self.proc.stdin is not None:
+                try:
+                    self.proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+            # Only close BufferedReader stdout/stderr once its reader thread has exited:
+            # BufferedReader.close() acquires the same lock that read1() holds across the
+            # blocking syscall, so calling close() while a surviving descendant keeps the
+            # pipe write end open would block teardown until that descendant exits.
+            for name, stream in (("stdout", self.proc.stdout), ("stderr", self.proc.stderr)):
+                reader = readers.get(name)
+                if stream is not None and (reader is None or not reader.is_alive()):
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
+        conn, self.active_rpc_conn = self.active_rpc_conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
         sock, self.server_sock = self.server_sock, None
+        sock_path, self.sock_path = self.sock_path, None
         try:
             if sock is not None:
-                sock.close()
-            if self.sock_path:
-                os.unlink(self.sock_path)
-        except OSError:
-            pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        finally:
+            if sock_path:
+                try:
+                    os.unlink(sock_path)
+                except OSError:
+                    pass
         if self.tmpdir:
-            import shutil
             shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 
@@ -593,12 +711,30 @@ def lost_state_note(why: str) -> str:
 def _lifecycle_limits() -> tuple[int, int]:
     from tools.code_execution_tool import _load_config
     config = _load_config()
+    if not isinstance(config, dict):
+        return DEFAULT_MAX_SESSION_KERNELS, DEFAULT_KERNEL_IDLE_TIMEOUT
+
     def limit(key: str, default: int) -> int:
-        try:
-            return max(1, int(config.get(key, default)))
-        except (TypeError, ValueError):
+        raw = config.get(key, default)
+        if isinstance(raw, bool):
             return default
-    return limit("max_session_kernels", DEFAULT_MAX_SESSION_KERNELS), limit("kernel_idle_timeout", DEFAULT_KERNEL_IDLE_TIMEOUT)
+        if isinstance(raw, int):
+            return raw if raw > 0 else default
+        if isinstance(raw, float):
+            if not math.isfinite(raw):
+                return default
+            value = int(raw)
+            return value if value > 0 else default
+        try:
+            value = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            return default
+        return value if value > 0 else default
+
+    return (
+        limit("max_session_kernels", DEFAULT_MAX_SESSION_KERNELS),
+        limit("kernel_idle_timeout", DEFAULT_KERNEL_IDLE_TIMEOUT),
+    )
 
 
 _CHILD_OWNER_QUALIFIER = "::child::"
@@ -685,26 +821,105 @@ def shutdown_kernels_for_delegated_child(child_session_id: str) -> None:
 atexit.register(shutdown_all_kernels)
 
 
+_MAX_FRAME_HEADER_BYTES = 64
+
+
+def _accept_rpc_connection(
+    sock: socket.socket, stop_event: threading.Event,
+) -> Optional[socket.socket]:
+    while not stop_event.is_set():
+        try:
+            conn, _ = sock.accept()
+            return conn
+        except TimeoutError:
+            continue
+        except OSError:
+            return None
+    return None
+
+
+def _dispatch_rpc_line(
+    kernel: SessionKernel, line: bytes, max_tool_calls: int, sandbox_tools: frozenset,
+) -> str:
+    call_start = time.monotonic()
+    try:
+        request = json.loads(line.decode("utf-8", errors="replace"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return tool_error(f"Invalid RPC request: {exc}")
+    if not _rpc_token_ok(request, kernel.rpc_token):
+        return tool_error("Unauthorized RPC request")
+    authority = kernel.cell_authority
+    if authority is None or not authority.active:
+        return tool_error(
+            "No active execute_code cell: the cell this kernel call "
+            "belonged to has settled, so its tool authority is retired."
+        )
+    return _handle_rpc_request(
+        request, allowed_tools=sandbox_tools,
+        tool_call_counter=authority.tool_call_counter,
+        max_tool_calls=max_tool_calls,
+        dispatch=authority.dispatch,
+        tool_call_log=authority.tool_call_log,
+        call_start=call_start, where="sandbox",
+    )
+
+
+def _serve_rpc_connection(
+    kernel: SessionKernel, conn: socket.socket, max_tool_calls: int, sandbox_tools: frozenset,
+) -> None:
+    conn.settimeout(300)
+    buf = b""
+    while not kernel.stop_event.is_set():
+        try:
+            chunk = conn.recv(65536)
+        except (TimeoutError, OSError, ValueError):
+            break
+        if not chunk:
+            break
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            line = line.strip()
+            if not line:
+                continue
+            resp = _dispatch_rpc_line(kernel, line, max_tool_calls, sandbox_tools)
+            conn.sendall((resp + "\n").encode("utf-8", errors="replace"))
+
+
 def _rpc_forever(kernel: SessionKernel, max_tool_calls: int,
                  sandbox_tools: frozenset) -> None:
-    """Serve tool RPC for the kernel's whole life: ``_rpc_server_loop`` returns on disconnect or
-    its 300s idle timeout, and a kernel idles longer between cells, so re-accept until teardown
-    (the client stub reconnects: HERMES_RPC_PERSISTENT). The serving thread carries NO frozen
-    authority — every dispatch routes through the CURRENT cell's ``CellAuthority``."""
-    from tools.code_execution_rpc import _rpc_server_loop
-    from tools.registry import tool_error
-    def _dispatch(tool_name: str, tool_args: dict) -> str:
-        authority = kernel.cell_authority
-        if authority is None:
-            return tool_error("No active execute_code cell: this kernel has no cell authority installed.")
-        return authority.dispatch(tool_name, tool_args)
+    """Serve tool RPC for the kernel's whole life: re-accept until teardown (the client stub
+    reconnects: HERMES_RPC_PERSISTENT). The serving thread carries NO frozen authority — every
+    dispatch routes through a snapshot of the CURRENT cell's ``CellAuthority`` (including its
+    own ``tool_call_counter`` and ``tool_call_log``), so a late background thread from Cell 1
+    can never pollute Cell 2's budget or error log."""
     sock = kernel.server_sock
     if sock is None:
         return
     while not kernel.stop_event.is_set():
-        _rpc_server_loop(sock, "", kernel.tool_call_log, kernel.tool_call_counter,
-                         max_tool_calls, sandbox_tools, kernel.stop_event, kernel.rpc_token,
-                         dispatch=_dispatch)
+        conn = None
+        try:
+            sock.settimeout(0.05)
+            conn = _accept_rpc_connection(sock, kernel.stop_event)
+            if conn is None:
+                return
+            kernel.active_rpc_conn = conn
+            if kernel.stop_event.is_set():
+                return
+            _serve_rpc_connection(kernel, conn, max_tool_calls, sandbox_tools)
+        except TimeoutError:
+            logger.debug("RPC listener socket timeout")
+        except (OSError, ValueError) as e:
+            if not kernel.stop_event.is_set():
+                logger.debug("RPC listener socket error: %s", e, exc_info=True)
+        finally:
+            if conn is not None:
+                if kernel.active_rpc_conn is conn:
+                    kernel.active_rpc_conn = None
+                try:
+                    conn.close()
+                except OSError as e:
+                    logger.debug("RPC conn close error: %s", e)
 
 
 def _stdout_reader(kernel: SessionKernel) -> None:
@@ -721,7 +936,10 @@ def _stdout_reader(kernel: SessionKernel) -> None:
     while True:
         # read1 returns as soon as any bytes arrive; a plain read(n) on a BufferedReader
         # blocks until n bytes or EOF and would sit on a complete small frame forever.
-        chunk = read1(4096)
+        try:
+            chunk = read1(4096)
+        except (OSError, ValueError):
+            chunk = b""
         if not chunk:
             if buf:
                 raw(buf)
@@ -742,8 +960,17 @@ def _stdout_reader(kernel: SessionKernel) -> None:
             rest = buf[index + len(marker):]
             newline = rest.find(b"\n")
             if newline < 0:
+                if len(rest) > _MAX_FRAME_HEADER_BYTES:
+                    # Too long to be a real frame header (length <= 32 MiB): flush as raw.
+                    raw(marker)
+                    buf = rest
+                    continue
                 buf = buf[index:]
                 break
+            if newline > _MAX_FRAME_HEADER_BYTES:
+                raw(marker)
+                buf = rest
+                continue
             try:
                 length = int(rest[:newline])
             except ValueError:
@@ -751,15 +978,23 @@ def _stdout_reader(kernel: SessionKernel) -> None:
                 raw(marker)
                 buf = rest
                 continue
+            if length < 0 or length > 32 * 1024 * 1024:
+                raw(marker)
+                buf = rest
+                continue
             body = rest[newline + 1:]
             while len(body) < length:
-                more = read1(length - len(body))
+                try:
+                    more = read1(length - len(body))
+                except (OSError, ValueError):
+                    more = b""
                 if not more:
                     kernel.response_q.put({"status": "kernel-eof"})
                     return
                 body += more
             try:
-                kernel.response_q.put(json.loads(body[:length].decode("utf-8", errors="replace")))
+                parsed = json.loads(body[:length].decode("utf-8", errors="replace"))
+                kernel.response_q.put(parsed if isinstance(parsed, dict) else {"status": "protocol-error"})
             except ValueError:
                 kernel.response_q.put({"status": "protocol-error"})
             buf = body[length:]
@@ -769,7 +1004,13 @@ def _stderr_reader(kernel: SessionKernel) -> None:
     from tools.code_execution_tool import MAX_STDERR_BYTES
     assert kernel.proc is not None and kernel.proc.stderr is not None
     read1 = getattr(kernel.proc.stderr, "read1", kernel.proc.stderr.read)
-    while chunk := read1(4096):
+    while True:
+        try:
+            chunk = read1(4096)
+        except (OSError, ValueError):
+            return
+        if not chunk:
+            return
         kernel.stderr.append(chunk, MAX_STDERR_BYTES)
 
 
@@ -862,9 +1103,16 @@ def _spawn(kernel: SessionKernel, *, child_python: str, child_cwd: str,
             close_handle(parent_handle)
     # Deliberately NOT propagate_context_to_thread: that would freeze the spawning cell's
     # context/callbacks into the server thread for life. Authority is rebound per cell.
-    for target, args in ((_rpc_forever, (kernel, max_tool_calls, sandbox_tools)),
-                         (_stdout_reader, (kernel,)), (_stderr_reader, (kernel,))):
-        threading.Thread(target=target, args=args, daemon=True).start()
+    kernel._reader_threads = {}
+    for name, target, args in (
+        ("rpc", _rpc_forever, (kernel, max_tool_calls, sandbox_tools)),
+        ("stdout", _stdout_reader, (kernel,)),
+        ("stderr", _stderr_reader, (kernel,)),
+    ):
+        t = threading.Thread(target=target, args=args, daemon=True)
+        t.start()
+        if name in ("stdout", "stderr"):
+            kernel._reader_threads[name] = t
     _ensure_background_reaper()
 
 
@@ -965,16 +1213,22 @@ def _ensure_background_reaper() -> None:
 
 def _background_reaper() -> None:
     while True:
-        _, idle_timeout = _lifecycle_limits()
-        time.sleep(min(_REAPER_INTERVAL_CEIL,
-                       max(_REAPER_INTERVAL_FLOOR, idle_timeout / 6.0)))
+        try:
+            _, idle_timeout = _lifecycle_limits()
+            interval = min(_REAPER_INTERVAL_CEIL,
+                           max(_REAPER_INTERVAL_FLOOR, idle_timeout / 6.0))
+        except Exception:
+            logger.exception("kernel idle reaper config load failed; using default interval")
+            interval = _REAPER_INTERVAL_CEIL
+        time.sleep(interval)
         try:
             _reap_once()
         except Exception:
             logger.exception("kernel idle reaper pass failed; retrying next interval")
 
 
-def _await_cell(kernel: SessionKernel, timeout: int, is_interrupted) -> tuple[str, dict[str, Any]]:
+def _await_cell(kernel: SessionKernel, timeout: int, is_interrupted,
+                req_id: Optional[str] = None) -> tuple[str, dict[str, Any]]:
     """Wait for the cell's reply; returns (host status, payload)."""
     deadline = time.monotonic() + timeout if timeout else None
     while True:
@@ -988,6 +1242,9 @@ def _await_cell(kernel: SessionKernel, timeout: int, is_interrupted) -> tuple[st
             continue
         if payload.get("status") in ("kernel-eof", "protocol-error"):
             return "error", payload
+        if req_id is not None and payload.get("id") != req_id:
+            logger.debug("ignoring mismatched kernel response id=%r expected=%r", payload.get("id"), req_id)
+            continue
         return "success", payload
 
 
@@ -1073,9 +1330,55 @@ def _sanitize_cell_spill(kernel: SessionKernel, cell_spill: str) -> str:
         return ""
 
 
+def _update_execution_count(kernel: SessionKernel, payload: dict[str, Any]) -> None:
+    raw_count = payload.get("execution_count")
+    if type(raw_count) is int and raw_count >= 0:
+        kernel.execution_count = raw_count
+    elif raw_count is not None and type(raw_count) is not bool:
+        try:
+            parsed_count = int(raw_count)
+            if parsed_count >= 0:
+                kernel.execution_count = parsed_count
+            elif "execution_count" not in payload:
+                kernel.execution_count += 1
+        except (TypeError, ValueError, OverflowError):
+            pass
+    elif "execution_count" not in payload:
+        kernel.execution_count += 1
+
+
+def _apply_cell_exit(
+    kernel: SessionKernel,
+    key: tuple,
+    payload: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    stdout_text: str,
+    cell_stderr: str,
+    clean: Callable[[str], str],
+) -> None:
+    """Apply ``sys.exit()`` end-of-kernel state to *result* and discard *kernel*."""
+    _REGISTRY.discard(key, kernel)
+    result["kernel"]["ended"] = True
+    raw_exit = payload.get("exit_code", 0)
+    exit_code = raw_exit if type(raw_exit) is int else (1 if raw_exit else 0)
+    result["exit_code"] = exit_code
+    if exit_code != 0:
+        trace = clean(str(payload.get("traceback", "") or ""))
+        result["status"] = "error"
+        result["error"] = trace or f"SystemExit: {exit_code}"
+        if cell_stderr or trace:
+            raw_msg = trace.removeprefix("SystemExit: ").strip() if trace else ""
+            combined = cell_stderr if (raw_msg and raw_msg in cell_stderr) else (cell_stderr + trace)
+            result["output"] = _with_stderr(stdout_text, combined)
+    elif cell_stderr:
+        result["output"] = _with_stderr(stdout_text, cell_stderr)
+
+
 def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[str, Any], *,
                  timeout: int, sandbox_tools: frozenset, reused: bool,
-                 state_reset: bool, exec_start: float, lost_why: str = "") -> dict[str, Any]:
+                 state_reset: bool, exec_start: float, lost_why: str = "",
+                 authority: Optional[CellAuthority] = None) -> dict[str, Any]:
     """Assemble the tool result for one settled cell (disposing the kernel where the contract says so)."""
     from tools.code_execution_tool import (
         _sandbox_failure_hint, _sanitize_output_text, _truncate_stdout_text,
@@ -1086,14 +1389,20 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
         # No safe way to interrupt one cell in place: kill the kernel, report the loss, respawn next call.
         _REGISTRY.discard(key, kernel)
     duration = round(time.monotonic() - exec_start, 2)
-    kernel.execution_count = int(payload.get("execution_count", kernel.execution_count + 1))
+    _update_execution_count(kernel, payload)
     stderr_raw = kernel.stderr.drain()
-    stdout_text, stdout_metadata = _truncate_stdout_text(clean(str(payload.get("stdout", "")) + kernel.raw.drain()))
-    cell_stderr = clean(str(payload.get("stderr", "")) + stderr_raw)
+    stdout_text, stdout_metadata = _truncate_stdout_text(
+        clean(str(payload.get("stdout", "") or "") + kernel.raw.drain()),
+        already_sanitized=True,
+    )
+    cell_stderr = clean(str(payload.get("stderr", "") or "") + stderr_raw)
     cell_status = payload.get("status", "")
+    call_counter = authority.tool_call_counter if authority is not None else kernel.tool_call_counter
+    call_log = authority.tool_call_log if authority is not None else kernel.tool_call_log
+    log_start = 0 if authority is not None else kernel.cell_log_start
     result: dict[str, Any] = {
         "status": status, "output": stdout_text, "exit_code": 0,
-        "tool_calls_made": kernel.tool_call_counter[0], "duration_seconds": duration,
+        "tool_calls_made": call_counter[0], "duration_seconds": duration,
         "kernel": {"mode": "session", "reused": reused,
                    "execution_count": kernel.execution_count, "state_reset": state_reset},
     }
@@ -1101,7 +1410,7 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
         result["kernel"].update(state_lost=True, note=lost_state_note(lost_why))
     result.update(stdout_metadata)
     from tools.code_execution_rpc import tool_errors_since
-    tool_errors = tool_errors_since(kernel.tool_call_log, kernel.cell_log_start)
+    tool_errors = tool_errors_since(call_log, log_start)
     if tool_errors:
         result["tool_errors"] = tool_errors
     # Cell-side spill (runner clipped before replying): the runner writes raw stdout, so
@@ -1153,10 +1462,10 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
             result["hint"] = hint
     elif cell_status == "exit":
         # The cell called sys.exit(): honor it as end-of-kernel.
-        _REGISTRY.discard(key, kernel)
-        result["kernel"]["ended"] = True
-        if cell_stderr:
-            result["output"] = _with_stderr(stdout_text, cell_stderr)
+        _apply_cell_exit(
+            kernel, key, payload, result,
+            stdout_text=stdout_text, cell_stderr=cell_stderr, clean=clean,
+        )
     elif status == "error":
         _REGISTRY.discard(key, kernel)
         result.update(exit_code=-1, error="The session kernel died while running the cell"
@@ -1196,35 +1505,69 @@ def execute_in_session_kernel(
         child_python = os.path.join(child_cwd or os.getcwd(), child_python)
     key = (_resolve_owner(task_id) or "", mode, child_python, tuple(sorted(sandbox_tools)))
     exec_start = time.monotonic()
-    kernel, state_reset = _acquire_kernel(key, reset, pinned=is_delegated_child_context())
-    try:
-        return _run_cell(kernel, key, code, task_id=task_id, child_python=child_python, child_cwd=child_cwd,
-                         sandbox_tools=sandbox_tools, timeout=timeout, max_tool_calls=max_tool_calls,
-                         is_interrupted=is_interrupted, exec_start=exec_start, state_reset=state_reset,
-                         session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
-                         missing_cwd=missing_cwd)
-    finally:
-        with _REGISTRY.lock:
-            kernel.attached -= 1
-            kernel.last_used = time.monotonic()
-            # Dropped from the registry (reset/dead/reaped) while cells were still attached:
-            # the last one out owns the teardown.
-            orphaned = kernel.attached == 0 and _KERNELS.get(key) is not kernel
-        if orphaned:
-            kernel.teardown()
+    current_reset = reset
+    prior_state_reset = False
+    for _attempt in range(4):
+        kernel, state_reset = _acquire_kernel(key, current_reset, pinned=is_delegated_child_context())
+        if state_reset:
+            prior_state_reset = True
+        current_reset = False
+        try:
+            rendered = _run_cell(
+                kernel, key, code, task_id=task_id, child_python=child_python, child_cwd=child_cwd,
+                sandbox_tools=sandbox_tools, timeout=timeout, max_tool_calls=max_tool_calls,
+                is_interrupted=is_interrupted, exec_start=exec_start, state_reset=prior_state_reset,
+                session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
+                missing_cwd=missing_cwd,
+            )
+            if rendered is not None:
+                return rendered
+        finally:
+            with _REGISTRY.lock:
+                kernel.attached -= 1
+                kernel.last_used = time.monotonic()
+                # Dropped from the registry (reset/dead/reaped) while cells were still attached:
+                # the last one out owns the teardown.
+                orphaned = kernel.attached == 0 and _KERNELS.get(key) is not kernel
+            if orphaned:
+                kernel.teardown()
+    from tools.code_execution_tool import _error_result  # health: allow PLC0415 -- code_execution_tool registers tools at import and lazily imports code_kernel
+    return _error_result(
+        "Session kernel exited repeatedly before the cell could run.",
+        tool_calls_made=0, duration=round(time.monotonic() - exec_start, 2),
+    )
+
+
+def _drain_stale_responses(response_q: queue.Queue[dict]) -> None:
+    """Drop stale replies left in ``response_q`` before sending the next cell request.
+    Preserve ``kernel-eof`` so ``_await_cell`` fails immediately instead of waiting for timeout."""
+    while True:
+        try:
+            stale = response_q.get_nowait()
+        except queue.Empty:
+            return
+        if isinstance(stale, dict) and stale.get("status") == "kernel-eof":
+            response_q.put(stale)
+            return
 
 
 def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, child_python: str,
               child_cwd: str, sandbox_tools: frozenset, timeout: int, max_tool_calls: int,
               is_interrupted, exec_start: float, state_reset: bool,
               session_id: str | None = None, turn_id: str | None = None,
-              conversation_id: str | None = None, missing_cwd: str = "") -> str:
+              conversation_id: str | None = None, missing_cwd: str = "") -> Optional[str]:
     reused, lost_why = True, ""
     # Captured on the calling thread BEFORE the cell runs (the snapshot a per-call RPC thread
     # would get) and installed on the kernel so RPC dispatches under THIS cell's identity.
     authority = CellAuthority(task_id, session_id, turn_id, conversation_id)
     with kernel.lock:
         try:
+            with _REGISTRY.lock:
+                still_registered = _KERNELS.get(key) is kernel
+            if not still_registered or kernel.dead():
+                if still_registered and kernel.dead():
+                    _REGISTRY.discard(key, kernel, lost="died")
+                return None
             if kernel.proc is None:
                 # The spawning cell owns the report, so it always rides on a reused=false result.
                 reused, lost_why, kernel.lost_why = False, kernel.lost_why, ""
@@ -1232,22 +1575,27 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
                        sandbox_tools=sandbox_tools, max_tool_calls=max_tool_calls)
             assert kernel.proc is not None and kernel.proc.stdin is not None
             staging_dir = kernel.tmpdir  # read before the result is assembled: a timeout tears the kernel down
-            # Per-cell tool budget: the RPC loop enforces counter < max; reset without restarting.
-            kernel.tool_call_counter[0] = 0
-            kernel.tool_call_log.limit_error = None
-            kernel.cell_log_start = len(kernel.tool_call_log)
+            # Fresh per-cell budget and error log live on CellAuthority so a late background
+            # thread from Cell 1 cannot pollute Cell 2.
+            kernel.tool_call_counter = authority.tool_call_counter
+            kernel.tool_call_log = authority.tool_call_log
+            kernel.cell_log_start = 0
             kernel.raw.drain(), kernel.stderr.drain()  # raw output leaked between cells belongs to no cell
+            _drain_stale_responses(kernel.response_q)
             kernel.cell_authority = authority
             # Absolute, and never empty: a relative TERMINAL_CWD must not re-apply inside the kernel,
             # and with no usable rung the cell moves back to the staging dir the kernel launched in.
             cell_cwd = child_cwd or kernel.tmpdir  # already physical and absolute
-            kernel.proc.stdin.write((json.dumps({"id": uuid.uuid4().hex, "code": code, "cwd": cell_cwd}) + "\n").encode("utf-8"))
+            req_id = uuid.uuid4().hex
+            req_line = json.dumps({"id": req_id, "code": code, "cwd": cell_cwd}, ensure_ascii=True) + "\n"
+            kernel.proc.stdin.write(req_line.encode("utf-8"))
             kernel.proc.stdin.flush()
-            status, payload = _await_cell(kernel, timeout, is_interrupted)
+            status, payload = _await_cell(kernel, timeout, is_interrupted, req_id=req_id)
             result = _cell_result(
                 kernel, key, status, payload,
                 timeout=timeout, sandbox_tools=sandbox_tools, reused=reused,
                 state_reset=state_reset, lost_why=lost_why, exec_start=exec_start,
+                authority=authority,
             )
             result.update(_cwd_fallback_fields(missing_cwd, payload.get("cwd"), child_cwd, staging_dir))
             return json.dumps(result, ensure_ascii=False)
@@ -1256,9 +1604,11 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
             logger.error("session kernel failed: %s: %s", type(exc).__name__, exc, exc_info=True)
             # The error result carries no kernel report: leave it for this key's next call.
             _REGISTRY.discard(key, kernel, lost=(lost_why or "failed") if (lost_why or reused) else "")
-            return _error_result(str(exc), tool_calls_made=kernel.tool_call_counter[0],
+            return _error_result(str(exc), tool_calls_made=authority.tool_call_counter[0],
                                  duration=round(time.monotonic() - exec_start, 2))
         finally:
             # The cell has settled on every path: its tool authority retires with it, so
             # nothing the cell left running can dispatch under it.
             authority.retire()
+            if kernel.cell_authority is authority:
+                kernel.cell_authority = None

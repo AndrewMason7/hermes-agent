@@ -25,10 +25,13 @@ import uuid
 from collections.abc import Set as AbstractSet
 from typing import Any, Dict, List, Optional, Tuple
 
+from terminal_backends.backends import task_env_type
 from terminal_backends.credential_files import to_agent_visible_cache_path
+from tools import terminal_tool as _terminal_tool
 from tools.context import propagate_context_to_thread
 from tools.registry import registry, tool_error
 
+from agent import deadline as _agent_deadline
 from hermes_time import get_timezone_name
 from tools.code_execution_env import _child_cwd_ladder, _resolve_child_cwd, _resolve_child_python
 from tools.code_execution_rpc import (
@@ -52,7 +55,28 @@ MAX_STDERR_BYTES = 10_000    # 10 KB
 MAX_SPILLED_STDOUT_BYTES = 5_000_000
 
 
-def _truncate_stdout_text(stdout_text: str, env: Any = None) -> tuple[str, dict[str, Any]]:
+def _positive_int(value: Any, default: int) -> int:
+    """Return *value* when it is a strictly positive int (not bool), else *default*."""
+    return value if type(value) is int and value > 0 else default
+
+
+def _parse_bool_flag(value: Any) -> Optional[bool]:
+    """Parse a boolean flag strictly; returns None for unrecognized non-boolean values."""
+    if type(value) is bool:
+        return value
+    if value is None:
+        return False
+    if isinstance(value, str):
+        folded = value.strip().lower()
+        if folded in ("true", "1", "yes", "on"):
+            return True
+        if folded in ("false", "0", "no", "off", ""):
+            return False
+    return None
+
+
+def _truncate_stdout_text(stdout_text: str, env: Any = None, *,
+                          already_sanitized: bool = False) -> tuple[str, dict[str, Any]]:
     """Cap stdout by bytes (40% head / 60% tail) with explicit truncation metadata: byte counts
     ride alongside the textual marker because a client layer can miss or re-truncate it. The
     omitted middle is spilled to cache/exec and the result carries the path (recover-don't-rerun);
@@ -71,7 +95,7 @@ def _truncate_stdout_text(stdout_text: str, env: Any = None) -> tuple[str, dict[
     metadata["warning"] = ("execute_code stdout was truncated; the script did run, but only "
                            "the captured head/tail output is included. Re-run only with "
                            "narrower output if the omitted data is required.")
-    spill_path = _spill_full_stdout(stdout_text, env)
+    spill_path = _spill_full_stdout(stdout_text, env, already_sanitized=already_sanitized)
     if spill_path:
         metadata["stdout_spill_path"] = spill_path
         metadata["warning"] = ("execute_code stdout was truncated (head/tail shown); the "
@@ -80,7 +104,7 @@ def _truncate_stdout_text(stdout_text: str, env: Any = None) -> tuple[str, dict[
     return text, metadata
 
 
-def _spill_full_stdout(stdout_text: str, env: Any = None) -> Optional[str]:
+def _spill_full_stdout(stdout_text: str, env: Any = None, *, already_sanitized: bool = False) -> Optional[str]:
     """Write full stdout to cache/exec; return its path (None on failure — best-effort,
     the truncated inline output is still returned). Keyed by content digest so identical
     reruns coalesce. The spill is a second emitter of the output the warning tells the
@@ -94,16 +118,22 @@ def _spill_full_stdout(stdout_text: str, env: Any = None) -> Optional[str]:
         from hermes_constants import get_hermes_dir
         from utils.spill_safety import ensure_spill_dir, write_text_exclusive
         from tools.results import _persist_hosted
+        if not already_sanitized:
+            stdout_text = _sanitize_output_text(stdout_text)
+        # Replace lone surrogates before hashing/spilling so oversized output containing
+        # invalid UTF-8 code points never raises UnicodeEncodeError and drops the spill path.
+        stdout_text = stdout_text.encode("utf-8", errors="replace").decode("utf-8")
+        # Keep the cap in characters (parity with the runner's _RUNNER_SPILL_CHARS
+        # and TestCellStdoutSpill.test_cell_spill_keeps_full_non_ascii_output).
         if len(stdout_text) > MAX_SPILLED_STDOUT_BYTES:
             stdout_text = (stdout_text[:MAX_SPILLED_STDOUT_BYTES]
-                           + f"\n\n[... spill capped at {MAX_SPILLED_STDOUT_BYTES:,} bytes ...]")
-        stdout_text = _sanitize_output_text(stdout_text)
+                           + f"\n\n[... spill capped at {MAX_SPILLED_STDOUT_BYTES:,} chars ...]")
         digest = hashlib.sha256(stdout_text.encode("utf-8", errors="replace")).hexdigest()[:12]
         if (hosted_path := _persist_hosted(stdout_text, f"exec-stdout-{digest}", env)) is not None:
             return hosted_path or None
         cache_dir = ensure_spill_dir(get_hermes_dir("cache/exec", "exec_spill"), keep_group=True)
         path = cache_dir / f"stdout-{digest}.txt"
-        write_text_exclusive(path, stdout_text, overwrite=True)
+        write_text_exclusive(path, stdout_text, overwrite=True, errors="replace")
         return to_agent_visible_cache_path(str(path), host_spill=True)
     except Exception as exc:
         logger.debug("Failed to spill execute_code stdout: %s", exc)
@@ -240,6 +270,8 @@ def retry(fn, max_attempts=3, delay=2):
     Use for transient failures (network errors, API rate limits):
         result = retry(lambda: terminal("gh issue list ..."))
     """
+    if not isinstance(max_attempts, int) or isinstance(max_attempts, bool) or max_attempts < 1:
+        raise ValueError(f"max_attempts must be an integer >= 1 (got {max_attempts!r})")
     last_err = None
     for attempt in range(max_attempts):
         try:
@@ -344,6 +376,7 @@ _FILE_TRANSPORT_HEADER = '''\
 import json, os, shlex, tempfile, threading, time
 
 _RPC_DIR = os.environ.get("HERMES_RPC_DIR") or os.path.join(tempfile.gettempdir(), "hermes_rpc")
+_CLIENT_NONCE = os.urandom(4).hex()
 _seq = 0
 # `_seq += 1` is not atomic (read-modify-write), so concurrent _call()
 # invocations from multiple threads could allocate the same sequence number
@@ -358,8 +391,11 @@ def _call(tool_name, args):
         _seq += 1
         seq = _seq
     seq_str = f"{seq:06d}"
-    req_file = os.path.join(_RPC_DIR, f"req_{seq_str}")
-    res_file = os.path.join(_RPC_DIR, f"res_{seq_str}")
+    # Include os.getpid() and per-module nonce so forked children, subprocesses,
+    # and freshly exec'd stub modules never collide on req_/res_ filenames.
+    req_tag = f"{os.getpid()}_{_CLIENT_NONCE}_{seq_str}"
+    req_file = os.path.join(_RPC_DIR, f"req_{req_tag}")
+    res_file = os.path.join(_RPC_DIR, f"res_{req_tag}")
 
     # Write request atomically (write to .tmp, then rename).
     # encoding="utf-8" is critical: on Windows-hosted remote backends
@@ -367,25 +403,42 @@ def _call(tool_name, args):
     # non-ASCII chars in tool args when encoding them as JSON.
     tmp = req_file + ".tmp"
     # The request carries the RPC token and tool args: owner-only even under a
-    # permissive process umask.
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({
-            "tool": tool_name,
-            "args": args,
-            "seq": seq,
-            "token": os.environ.get("HERMES_RPC_TOKEN", ""),
-        }, f)
-    os.rename(tmp, req_file)
+    # permissive process umask, and never follow a pre-planted symlink.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        f = os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        with f:
+            json.dump({
+                "tool": tool_name,
+                "args": args,
+                "seq": seq,
+                "token": os.environ.get("HERMES_RPC_TOKEN", ""),
+            }, f)
+        os.rename(tmp, req_file)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
     # Wait for response with adaptive polling
     deadline = time.monotonic() + 300  # 5-minute timeout per tool call
-    poll_interval = 0.05  # Start at 50ms
+    poll_interval = 0.01  # Start at 10ms
     while not os.path.exists(res_file):
         if time.monotonic() > deadline:
             raise RuntimeError(f"RPC timeout: no response for {tool_name} after 300s")
         time.sleep(poll_interval)
-        poll_interval = min(poll_interval * 1.2, 0.25)  # Back off to 250ms
+        poll_interval = min(poll_interval * 1.3, 0.2)  # Back off to 200ms
 
     with open(res_file, encoding="utf-8") as f:
         raw = f.read()
@@ -527,7 +580,7 @@ def _sanitize_output_text(text: str) -> str:
 def _clean_output(stdout_text: str, env: Any = None) -> tuple[str, dict[str, Any]]:
     """Shared output pipeline: ANSI strip, secret redaction, then byte-cap (with spill).
     Redact before the cap, as the local kernel does: a cut can separate ``DB_PASSWORD=`` from its value."""
-    return _truncate_stdout_text(_sanitize_output_text(stdout_text), env)
+    return _truncate_stdout_text(_sanitize_output_text(stdout_text), env, already_sanitized=True)
 
 
 def _with_timeout_notice(stdout_text: str, timeout_msg: str) -> str:
@@ -583,9 +636,30 @@ def _finish_remote_kernel_result(kernel_result: dict[str, Any], *,
         # Same joining shape as the local kernel: stderr and traceback ride in
         # the output under one marker so the model sees the failure inline.
         stdout_text = stdout_text + "\n--- stderr ---\n" + stderr_text + traceback_text
-    result = _remote_result(kernel_result.get("status", "error"), stdout_text, exec_start,
-                            {"tool_calls_made": kernel_result.get("tool_calls_made", 0)},
+    status = kernel_result.get("status", "error")
+    raw_exit_code = kernel_result.get("exit_code")
+    if isinstance(raw_exit_code, int) and not isinstance(raw_exit_code, bool):
+        exit_code = raw_exit_code
+    else:
+        exit_code = 0 if status == "success" else (-1 if status == "timeout" else 1)
+    result = _remote_result(status, stdout_text, exec_start,
+                            {"exit_code": exit_code, "tool_calls_made": kernel_result.get("tool_calls_made", 0)},
                             kernel=kernel_result.get("kernel", {"remote": True}), env=env)
+    stdout_clipped = bool(kernel_result.get("stdout_clipped"))
+    stderr_clipped = bool(kernel_result.get("stderr_clipped"))
+    if stdout_clipped or stderr_clipped:
+        clipped_streams = [name for name, flag in (("stdout", stdout_clipped), ("stderr", stderr_clipped)) if flag]
+        streams_label = " and ".join(clipped_streams)
+        if stdout_clipped and not result.get("stdout_truncated"):
+            result["stdout_truncated"] = True
+        if stderr_clipped:
+            result["stderr_truncated"] = True
+        clip_warning = (
+            f"Remote kernel {streams_label} was clipped at the runner capture limit; "
+            "the script did run, but some output was omitted."
+        )
+        existing_warning = result.get("warning")
+        result["warning"] = f"{existing_warning} {clip_warning}" if existing_warning else clip_warning
     if kernel_result.get("tool_errors"):
         result["tool_errors"] = kernel_result["tool_errors"]
     if result["status"] == "timeout":
@@ -675,36 +749,38 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
 
 def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[list[str]],
                     reset: bool = False, session_id: Optional[str] = None,
-                    turn_id: Optional[str] = None, conversation_id: Optional[str] = None) -> str:
+                    turn_id: Optional[str] = None, conversation_id: Optional[str] = None,
+                    *, _cfg: Optional[dict] = None) -> str:
     """Run code on the remote terminal backend: the owner's persistent remote session kernel
     (tools/code_kernel_remote.py) first, else the per-call script ship — the fail-open route when
     a kernel cannot be spawned and the only route for hosts that cannot sustain a background process."""
     from tools.terminal_tool import _resolve_container_task_id
     from terminal_backends.lifecycle import _call_in_flight
-    _cfg = _load_config()
-    timeout, max_tool_calls = _cfg.get("timeout", DEFAULT_TIMEOUT), _cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS)
+    from tools.code_kernel_remote import execute_in_remote_kernel, has_remote_kernel  # health: allow PLC0415 -- code_kernel_remote lazily imports helpers from this module
+    cfg = _load_config() if _cfg is None else _cfg
+    timeout = _positive_int(cfg.get("timeout"), DEFAULT_TIMEOUT)
+    max_tool_calls = _positive_int(cfg.get("max_tool_calls"), DEFAULT_MAX_TOOL_CALLS)
     sandbox_tools, effective_task_id = _sandbox_tools_for(enabled_tools), task_id or "default"
     env, env_type = _get_or_create_env(effective_task_id)
     with _call_in_flight(_resolve_container_task_id(effective_task_id)):
         exec_start = time.monotonic()
         try:
-            py_check = env.execute("command -v python3 >/dev/null 2>&1 && echo OK", cwd="/", timeout=15)
-            if "OK" not in py_check.get("output", ""):
-                return _error_result(f"Python 3 is not available in the {env_type} terminal "
-                                     "environment. Install Python to use execute_code with remote backends.")
+            py_checked = False
+            if reset or not has_remote_kernel(effective_task_id, env_type, frozenset(sandbox_tools)):
+                py_checked = True
+                py_check = env.execute("command -v python3 >/dev/null 2>&1 && echo OK", cwd="/", timeout=15)
+                if "OK" not in py_check.get("output", ""):
+                    return _error_result(f"Python 3 is not available in the {env_type} terminal "
+                                         "environment. Install Python to use execute_code with remote backends.")
             # Session-kernel path: one persistent kernel per owner on the
             # run-to-completion transport. Spawn failure falls OPEN to the per-call
             # path below so a degraded remote host never blocks execution.
             try:
-                # --- Session-kernel path (hermes-agent#96873) ------------------- Same always-on model as
-                # local: one persistent kernel per owner, rebuilt on the run-to-completion transport (detached
-                # runner + file cell protocol).
-                from tools.code_kernel_remote import execute_in_remote_kernel
                 kernel_result = execute_in_remote_kernel(
                     code, env=env, env_type=env_type, task_env_id=effective_task_id,
                     sandbox_tools=frozenset(sandbox_tools), timeout=timeout,
                     max_tool_calls=max_tool_calls, reset=bool(reset),
-                    idle_exit=int(_cfg.get("kernel_idle_timeout", 1800)),
+                    idle_exit=_positive_int(cfg.get("kernel_idle_timeout"), 1800),
                     session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
                 )
             except Exception:
@@ -712,6 +788,11 @@ def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[l
                 kernel_result = None
             if kernel_result is not None:
                 return _finish_remote_kernel_result(kernel_result, timeout=timeout, exec_start=exec_start, env=env)
+            if not py_checked:
+                py_check = env.execute("command -v python3 >/dev/null 2>&1 && echo OK", cwd="/", timeout=15)
+                if "OK" not in py_check.get("output", ""):
+                    return _error_result(f"Python 3 is not available in the {env_type} terminal "
+                                         "environment. Install Python to use execute_code with remote backends.")
             logger.info("remote session kernel unavailable on %s; using per-call path", env_type)
         except Exception as exc:
             return _remote_failure(exc, exec_start, 0)
@@ -721,6 +802,36 @@ def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[l
 
 
 # ---- Main entry point ----
+
+_gateway_probe_cache: Optional[tuple[tuple[Any, int, Optional[str], Optional[int]], bool]] = None
+
+
+def _gateway_pid_file_mtime_ns() -> Optional[int]:
+    try:
+        from gateway.status import _get_pid_path  # health: allow PLC0415 -- avoid circular import and startup cost during tool discovery
+        return os.stat(_get_pid_path()).st_mtime_ns
+    except (OSError, ImportError, RuntimeError):
+        return None
+
+
+def _check_supervised_gateway_cached(probe_fn, probe_timeout: float) -> tuple[bool, bool]:
+    """Return ``(timed_out, is_supervised_gateway)`` with caching across warm calls.
+
+    Keyed on ``(probe_fn, pid, _HERMES_GATEWAY, pid_file_mtime_ns)`` so warm cells
+    skip spawning a thread via ``run_bounded_sync()`` while PID-file changes, forks,
+    env changes, and monkeypatched probes re-probe cleanly and fail closed on timeout.
+    """
+    global _gateway_probe_cache
+    key = (probe_fn, os.getpid(), os.environ.get("_HERMES_GATEWAY"), _gateway_pid_file_mtime_ns())
+    cached = _gateway_probe_cache
+    if cached is not None and cached[0] == key:
+        return False, cached[1]
+    probe = _agent_deadline.run_bounded_sync(probe_fn, probe_timeout, label="execute_code.lifecycle-guard")
+    if probe.timed_out:
+        return True, False
+    verdict = bool(probe.value)
+    _gateway_probe_cache = (key, verdict)
+    return False, verdict
 
 
 def execute_code(
@@ -756,31 +867,31 @@ def execute_code(
     # SIGTERM'd the gateway mid-task.
     # The identity probe ends in a kernel process query that has wedged on macOS
     # (#111922); share the cell's own deadline and fail CLOSED when it renders no verdict.
-    from agent.deadline import run_bounded_sync
     from gateway.systemd_scope import _is_supervised_gateway_process
     from tools.terminal_tool import _PRE_EXEC_GUARD_MIN_TIMEOUT_S
-    _probe_timeout = max(_load_config().get("timeout", DEFAULT_TIMEOUT), _PRE_EXEC_GUARD_MIN_TIMEOUT_S)
-    _probe = run_bounded_sync(
-        _is_supervised_gateway_process, _probe_timeout, label="execute_code.lifecycle-guard",
-    )
-    if _probe.timed_out:
+    _cfg = _load_config()
+    _probe_timeout = max(_positive_int(_cfg.get("timeout"), DEFAULT_TIMEOUT), _PRE_EXEC_GUARD_MIN_TIMEOUT_S)
+    _timed_out, _is_gateway = _check_supervised_gateway_cached(_is_supervised_gateway_process, _probe_timeout)
+    if _timed_out:
         return tool_error(
             f"execute_code lifecycle guard did not finish within {_probe_timeout}s "
             "(process-identity probe wedged); the code was not run. Retry the call."
         )
-    if _probe.value:
+    if _is_gateway:
         from tools.code_execution_lifecycle import lifecycle_guard_rejection
         if (_rejection := lifecycle_guard_rejection(code)) is not None:
             return tool_error(_rejection)
-    from tools.terminal_tool import _get_env_config, _docker_has_host_access
-    _env_config = _get_env_config()
-    env_type = _env_config["env_type"]
+    _env_config = _terminal_tool._get_env_config()
+    env_type = task_env_type(_env_config, _terminal_tool.resolve_task_overrides(task_id))
     # Arbitrary Python never passes through terminal()/DANGEROUS_PATTERNS, so guard the whole
     # script before either dispatch path spawns it — in this (tool-executor) thread, which holds
     # the session context. A Docker sandbox with host bind mounts gets no container fast-path.
     # See #30882.
     from approval.gate import check_execute_code_guard
-    _guard = check_execute_code_guard(code, env_type, has_host_access=_docker_has_host_access(_env_config))
+    _guard = check_execute_code_guard(
+        code, env_type,
+        has_host_access=_terminal_tool._docker_has_host_access(_env_config) if env_type == "docker" else False,
+    )
     if not _guard.get("approved", False):
         return _error_result(_guard.get("message") or "execute_code blocked by approval guard.",
                              user_summary=_guard.get("user_summary"))
@@ -795,20 +906,19 @@ def execute_code(
     if env_type != "local" or hosted_scope() is not None:
         return record_execution_backend("code", "remote", _execute_remote(
             code, task_id, enabled_tools, reset=bool(reset), session_id=session_id, turn_id=turn_id,
-            conversation_id=conversation_id))
+            conversation_id=conversation_id, _cfg=_cfg))
     from tools.context import is_interrupted as _is_interrupted
     # Session kernels are always on locally (one interpreter per conversation); the guards above
     # already ran for this cell, and the kernel path shares env builder, RPC server and redaction.
     from tools.code_kernel import execute_in_session_kernel
-    _cfg = _load_config()
-    _mode = _get_execution_mode()
+    _mode = _get_execution_mode(_cfg)
     _child_cwd, _missing_cwd = _child_cwd_ladder(_mode, "", task_id=task_id or "")
     return record_execution_backend("code", "local", execute_in_session_kernel(
         code, task_id=task_id or "", mode=_mode, child_python=_resolve_child_python(_mode, _child_cwd),
         child_cwd=_child_cwd, missing_cwd=_missing_cwd,
         sandbox_tools=frozenset(_sandbox_tools_for(enabled_tools)),
-        timeout=_cfg.get("timeout", DEFAULT_TIMEOUT),
-        max_tool_calls=_cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS),
+        timeout=_positive_int(_cfg.get("timeout"), DEFAULT_TIMEOUT),
+        max_tool_calls=_positive_int(_cfg.get("max_tool_calls"), DEFAULT_MAX_TOOL_CALLS),
         reset=bool(reset), is_interrupted=_is_interrupted,
         session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
     ))
@@ -833,10 +943,11 @@ EXECUTION_MODES = ("project", "strict")
 DEFAULT_EXECUTION_MODE = "project"
 
 
-def _get_execution_mode() -> str:
+def _get_execution_mode(cfg: Optional[dict] = None) -> str:
     """``code_execution.mode`` (invalid → default with a warning). ``project``: session cwd + active
     venv python; ``strict``: isolated temp dir + ``sys.executable``. Scrubbing/whitelist apply to both."""
-    cfg_value = str(_load_config().get("mode", DEFAULT_EXECUTION_MODE)).strip().lower()
+    resolved = _load_config() if cfg is None else cfg
+    cfg_value = str(resolved.get("mode", DEFAULT_EXECUTION_MODE)).strip().lower()
     if cfg_value in EXECUTION_MODES:
         return cfg_value
     logger.warning(
@@ -956,8 +1067,11 @@ def _execute_code_handler(args: dict, **kwargs) -> str:
     if code is not None and not isinstance(code, str):
         return tool_error(f"execute_code received a {type(code).__name__} in 'code', but it "
                           "requires Python source as a string. Retry as execute_code(code=\"...\").")
+    parsed_reset = _parse_bool_flag(args.get("reset", False))
+    if parsed_reset is None:
+        return tool_error("execute_code 'reset' must be a boolean.")
     return execute_code(code=code or "", task_id=kwargs.get("task_id"),
-                        enabled_tools=kwargs.get("enabled_tools"), reset=bool(args.get("reset", False)),
+                        enabled_tools=kwargs.get("enabled_tools"), reset=parsed_reset,
                         session_id=kwargs.get("session_id"), turn_id=kwargs.get("turn_id"),
                         conversation_id=kwargs.get("conversation_id"))
 

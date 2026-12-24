@@ -87,7 +87,14 @@ def _node_may_reach_process(node: ast.AST, bound: set[str]) -> bool:
     if isinstance(node, ast.Import):
         return any(alias.name.split(".")[0] not in _INERT_IMPORTS for alias in node.names)
     if isinstance(node, ast.ImportFrom):
-        return bool(node.level) or (node.module or "").split(".")[0] not in _INERT_IMPORTS
+        if bool(node.level) or (node.module or "").split(".")[0] not in _INERT_IMPORTS:
+            return True
+        return any(
+            alias.name in _SINK_ATTRS
+            or alias.name in _INTROSPECTION_ATTRS
+            or alias.name.startswith(_SINK_ATTR_PREFIXES + _INTROSPECTION_PREFIXES)
+            for alias in node.names
+        )
     if isinstance(node, ast.Name):
         return isinstance(node.ctx, ast.Load) and node.id not in _SAFE_BUILTINS and node.id not in bound
     if isinstance(node, ast.Attribute):
