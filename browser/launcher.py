@@ -45,10 +45,12 @@ CHROMIUM_SANDBOX_BYPASS_ARGS: tuple[str, ...] = ("--no-sandbox", "--disable-dev-
 #   --disable-background-networking               no field-trial / safe-browsing / update pings per launch
 #   --disable-component-update                    no component downloads into a throwaway profile
 #   --disable-default-apps / --disable-sync       nothing installed or signed in behind the agent's back
-#   --disable-features=Translate                  no translate bubble covering the page
+#   --disable-features=Translate,OptimizationGuideModelDownloading
+#       no translate bubble covering the page, and no silent multi-GB on-device AI model download
 _BASE_FLAGS: tuple[str, ...] = (
     "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
-    "--disable-component-update", "--disable-default-apps", "--disable-sync", "--disable-features=Translate",
+    "--disable-component-update", "--disable-default-apps", "--disable-sync",
+    "--disable-features=Translate,OptimizationGuideModelDownloading",
 )
 # Only for the launcher-resolved packaged Chromium: a keyring unlock prompt (Linux desktops) or the macOS
 # keychain dialog would block an unattended launch. Never for a real or shared profile, whose cookies are

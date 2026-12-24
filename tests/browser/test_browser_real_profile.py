@@ -293,7 +293,7 @@ class TestRealProfileCdpLaunch:
         # Chrome honours only the LAST --disable-features, so there is one and it keeps Translate.
         features = [a for a in argv if a.startswith("--disable-features=")]
         assert [f.split("=", 1)[1].split(",") for f in features] == [
-            ["Translate", "KeychainKeyProviderUserDataDirProtection"]]
+            ["Translate", "OptimizationGuideModelDownloading", "KeychainKeyProviderUserDataDirProtection"]]
         assert not set(launcher.CHROMIUM_SANDBOX_BYPASS_ARGS) & set(argv)
         assert (copy_dir / "Default" / "Cookies").read_text(encoding="utf-8") == "copied-cookies"
         running = launcher.get_browser(rp.real_profile_key())
@@ -1216,5 +1216,6 @@ def test_a_configured_disable_features_switch_keeps_the_real_profile_keychain_fi
     features = [a for a in argv if a.startswith("--disable-features=")]
     assert len(features) == 1
     assert set(features[0].split("=", 1)[1].split(",")) == {
-        "Translate", "KeychainKeyProviderUserDataDirProtection", "AutofillServerCommunication"}
+        "Translate", "OptimizationGuideModelDownloading",
+        "KeychainKeyProviderUserDataDirProtection", "AutofillServerCommunication"}
     assert argv[-1] == "about:blank"
