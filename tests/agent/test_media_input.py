@@ -180,3 +180,32 @@ def test_video_goes_to_a_seeing_main_model_even_with_an_auxiliary_vision_backend
     cfg = {"auxiliary": {"vision": {"provider": "nous", "model": "google/gemini-3.8-flash"}}}
     assert image_routing.decide_image_input_mode("openai-api", "gpt-6.3-astra", cfg) == "text"
     assert decide_media_input_mode("video", "openai-api", "gpt-6.3-astra", cfg, api_mode="codex_responses") == "native"
+
+
+def test_auxiliary_mode_aliases_text_for_audio_and_video(monkeypatch):
+    """Desktop Settings writes ``auxiliary`` for audio/video_input_mode; media_input treats it as ``text``."""
+    from agent import image_routing
+    from agent.media_input import decide_media_input_mode
+
+    monkeypatch.setattr(image_routing, "_lookup_supports_vision", lambda *a, **k: True)
+    cfg = {
+        "model": {"default": "gpt-6.3-astra", "provider": "openai-codex", "supports_audio": True},
+        "agent": {"audio_input_mode": "auxiliary", "video_input_mode": "auxiliary"},
+    }
+    assert decide_media_input_mode("audio", "openai-codex", "gpt-6.3-astra", cfg, api_mode="codex_responses") == "text"
+    assert decide_media_input_mode("video", "openai-codex", "gpt-6.3-astra", cfg, api_mode="codex_responses") == "text"
+
+
+def test_audio_plus_document_prices_both_without_inflating_short_audio():
+    """Duration-priced audio keeps its exact duration cost even when paired with a PDF in the same message."""
+    import base64
+
+    text_part = {"type": "text", "text": "check both\n\n[Audio attached at: /c/short.mp3 | 3.0s]"}
+    audio_part = {"type": "input_audio", "input_audio": {"data": base64.b64encode(b"\x01" * 4000).decode("ascii"), "format": "mp3"}}
+    pdf_part = {"type": "document", "mime_type": "application/pdf", "data": base64.b64encode(b"%PDF-1.4\n" + b"x" * 2000).decode("ascii")}
+    text_only_est = estimate_messages_tokens_rough([{"role": "user", "content": [text_part]}])
+    audio_est = estimate_messages_tokens_rough([{"role": "user", "content": [text_part, audio_part]}])
+    both_est = estimate_messages_tokens_rough([{"role": "user", "content": [text_part, audio_part, pdf_part]}])
+    # 3.0s audio contributes ~30 tokens over text-only (not 0 and not 1000); PDF adds ~1500 without double-counting audio
+    assert audio_est - text_only_est >= 25 and audio_est < 200
+    assert 1500 <= (both_est - audio_est) < 1700

@@ -208,10 +208,12 @@ class PdfAttachResult(Result):
     pages: list[PdfPage]
     count: int
     text: str
+    native_document: bool | None = None
+    path: str | None = None
 
 
 method("pdf.attach", params=PdfAttachParams, result=PdfAttachResult,
-       doc="Render a PDF's pages to PNG and queue them as images for the next turn.")
+       doc="Attach a PDF natively when supported by the active model, or render its pages to PNG.")
 
 
 class StagedFileUpload(Params):
