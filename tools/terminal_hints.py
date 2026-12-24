@@ -76,8 +76,35 @@ _OUTPUT_HINTS: list[Callable[[str, str], Optional[str]]] = [
 # cover per-command. Checked after output patterns.
 _EXIT_CODE_HINTS: dict[int, str] = {
     126: "Exit 126: the file was found but is not executable — `chmod +x` it or invoke it via its interpreter (e.g. `bash script.sh`).",
-    124: "Exit 124: the command hit its timeout. Raise timeout= (foreground max 600s) or run it with background=true and notify_on_complete=true.",
+    124: "Exit 124: the command hit its timeout while producing output. Use `background=true` and `notify=true` for long jobs, or raise `timeout=` (foreground max 600s).",
 }
+
+_TIMEOUT_MARKER_RE = re.compile(r"\[Command timed out after [^\]]+\]")
+_IDLE_TIMEOUT_MARKERS = (
+    "[Command produced no output for ",
+    "[Command stalled (no new output for ",
+)
+
+
+def _timeout_hint(output: str) -> str:
+    """Distinguish silent/stalled hangs from commands actively making progress."""
+    text = output or ""
+    if any(marker in text for marker in _IDLE_TIMEOUT_MARKERS):
+        return (
+            "Exit 124 (timeout: no new output / stalled): do NOT simply raise timeout=. "
+            "Check if the command is waiting on stdin/a prompt, a dead network socket, a lock, "
+            "or a stray child/thread blocking exit; add fast-fail flags (`timeout -k 3s 15s`, "
+            "`--connect-timeout`, `BatchMode=yes`) or run it with `background=true` and `notify=[...]`."
+        )
+    stripped = _TIMEOUT_MARKER_RE.sub("", text).strip()
+    if not stripped:
+        return (
+            "Exit 124 (timeout with no output): do NOT simply raise timeout=. "
+            "Check if the command is waiting on stdin/a prompt, a dead network socket, or a lock; "
+            "wrap it with fast-fail flags (`timeout -k 3s 15s`, `--connect-timeout`, `BatchMode=yes`) "
+            "or confirm it actually runs."
+        )
+    return _EXIT_CODE_HINTS[124]
 
 # The per-command wrapper runs ``builtin cd -- <cwd> || exit 126`` before the command when it
 # may not fall back (an explicit workdir; terminal_backends/environment_session_env.py), so a 126 whose last line is bash's error
@@ -192,4 +219,6 @@ def annotate_failure(command: str, exit_code: int, output: str) -> Optional[str]
                 return hint
         except Exception:
             continue
+    if exit_code == 124:
+        return _timeout_hint(output)
     return _EXIT_CODE_HINTS.get(exit_code)

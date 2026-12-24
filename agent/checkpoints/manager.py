@@ -1529,7 +1529,12 @@ class CheckpointManager:
 
         # An explicitly checkpointed root owns its ledger even when an
         # ancestor carries a project marker. Prefer the nearest owner.
+        # Ignore HERMES_HOME as an ancestor owner for ephemeral scratch files
+        # under cache/scratch so temp writes never snapshot all of ~/.hermes.
         roots = [Path(meta["workdir"]) for meta in _list_projects(_store_path()) if meta.get("workdir")]
+        hermes_home = get_hermes_home().resolve()
+        if candidate.is_relative_to(hermes_home / "cache" / "scratch"):
+            roots = [root for root in roots if root.resolve() != hermes_home]
         owners = [root for root in roots if candidate.is_relative_to(root)]
         if owners:
             return str(max(owners, key=lambda root: len(root.parts)))

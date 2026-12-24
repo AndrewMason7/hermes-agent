@@ -244,10 +244,28 @@ def _python_stub_dir(directory: str) -> bool:
         return True
 
 
-def _python_dirs() -> list[str]:
-    from pm.install import env_for
+_PYTHON_DIRS_CACHE: dict[tuple, list[str]] = {}
+_USER_FACING_CACHE: dict[tuple, tuple[frozenset[str], list[str], list[str]]] = {}
 
-    return [d for d in env_for("python", base_env={"PATH": ""}).get("PATH", "").split(os.pathsep) if d]
+
+def _python_dirs() -> list[str]:
+    from pm.install import _ORIG_ENV_FOR, _pm_cache_key, env_for
+
+    key = _pm_cache_key() if env_for is _ORIG_ENV_FOR else None
+    if key is not None:
+        cached = _PYTHON_DIRS_CACHE.get(key)
+        if cached is not None:
+            return list(cached)
+    dirs = [d for d in env_for("python", base_env={"PATH": ""}).get("PATH", "").split(os.pathsep) if d]
+    if key is not None:
+        if len(_PYTHON_DIRS_CACHE) >= 64:
+            _PYTHON_DIRS_CACHE.clear()
+        _PYTHON_DIRS_CACHE[key] = list(dirs)
+    return dirs
+
+
+_ORIG_PYTHON_DIRS = _python_dirs
+_ORIG_APPLIES = applies
 
 
 def user_cli_path(path: str) -> str:
@@ -263,6 +281,37 @@ def user_cli_path(path: str) -> str:
     return os.pathsep.join(c for d in dirs for c in swap.get(os.path.normcase(d), [d]))
 
 
+def _user_facing_parts() -> tuple[frozenset[str], list[str], list[str]]:
+    from pm.install import _ORIG_STORE_PATH_DIRS, _pm_cache_key, _store_path_dirs
+
+    cacheable = (
+        applies is _ORIG_APPLIES
+        and not applies()
+        and _python_dirs is _ORIG_PYTHON_DIRS
+        and _store_path_dirs is _ORIG_STORE_PATH_DIRS
+    )
+    key = _pm_cache_key() if cacheable else None
+    if key is not None:
+        cached = _USER_FACING_CACHE.get(key)
+        if cached is not None:
+            return cached
+    store = _store_path_dirs()
+    if not store:
+        result = (frozenset(), [], [])
+    else:
+        ours = copies(store)
+        keys = frozenset(os.path.normcase(d) for d in (*store, *ours))
+        python = {os.path.normcase(d) for d in copies(_python_dirs())}
+        early = [d for d in ours if os.path.normcase(d) in python]
+        late = [d for d in ours if os.path.normcase(d) not in python]
+        result = (keys, early, late)
+    if key is not None:
+        if len(_USER_FACING_CACHE) >= 64:
+            _USER_FACING_CACHE.clear()
+        _USER_FACING_CACHE[key] = result
+    return result
+
+
 def user_facing_path(path: str) -> str:
     """*path* with Hermes's store tool dirs (their writable copies, see :func:`copies`) moved
     behind the user's own entries.
@@ -270,16 +319,9 @@ def user_facing_path(path: str) -> str:
     Hermes's Python stops just before the app-alias dir that holds the Store stub, so a
     machine without Python still runs a real one.
     """
-    from pm.install import _store_path_dirs
-
-    store = _store_path_dirs()
-    if not store:
+    keys, early, late = _user_facing_parts()
+    if not keys:
         return path
-    ours = copies(store)
-    keys = {os.path.normcase(d) for d in (*store, *ours)}
     kept = [p for p in path.split(os.pathsep) if p and os.path.normcase(p) not in keys]
-    python = {os.path.normcase(d) for d in copies(_python_dirs())}
     cut = next((i for i, p in enumerate(kept) if _python_stub_dir(p)), len(kept))
-    early = [d for d in ours if os.path.normcase(d) in python]
-    late = [d for d in ours if os.path.normcase(d) not in python]
     return os.pathsep.join(dict.fromkeys([*kept[:cut], *early, *kept[cut:], *late]))

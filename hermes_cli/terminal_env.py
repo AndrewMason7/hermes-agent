@@ -24,7 +24,7 @@ TERMINAL_CONFIG_ENV_MAP: dict[str, str] = {
     **{
         key: f"TERMINAL_{key.upper()}"
         for key in (
-            "modal_mode", "degraded_mode", "cwd", "temp_dir", "timeout", "lifetime_seconds",
+            "modal_mode", "degraded_mode", "cwd", "temp_dir", "timeout", "idle_timeout", "lifetime_seconds",
             "docker_image", "docker_forward_env", "modal_image",
             "daytona_image", "vercel_runtime", "vercel_image", "ssh_host", "ssh_user", "ssh_port", "ssh_key",
             "ssh_sync_files", "ssh_passthrough_env",

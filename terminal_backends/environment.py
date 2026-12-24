@@ -48,6 +48,24 @@ logger = logging.getLogger(__name__)
 # sudo's own diagnostics, read from the raw stream before the capture masks a password (sudo.py).
 _SUDO_WATCH = RawTextWatch(SUDO_DIAGNOSTIC_RE, SUDO_DIAGNOSTIC_CUES)
 
+
+def _resolve_idle_timeout(explicit: float | None = None) -> float:
+    """Resolve foreground silence timeout (seconds). ``0`` disables.
+
+    Prefers an explicit caller value; otherwise reads ``TERMINAL_IDLE_TIMEOUT``
+    (bridged from ``terminal.idle_timeout``). Invalid or non-positive values
+    disable idle killing rather than aborting command execution.
+    """
+    raw: Any = os.environ.get("TERMINAL_IDLE_TIMEOUT", "") if explicit is None else explicit
+    if raw in (None, ""):
+        return 0.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        logger.debug("Ignoring invalid TERMINAL_IDLE_TIMEOUT=%r", raw)
+        return 0.0
+    return value if value > 0 else 0.0
+
 # Opt-in debug tracing for the interrupt/activity/poll machinery
 # (HERMES_DEBUG_INTERRUPT=1). Off by default to avoid flooding gateway logs.
 _DEBUG_INTERRUPT = env_var_enabled("HERMES_DEBUG_INTERRUPT")
@@ -208,9 +226,24 @@ def env_uses_host_filesystem(env: object) -> bool:
 # ---------------------------------------------------------------------------
 
 
+_CWD_FALLBACK_ACCEPTS_CACHE: dict[object, bool] = {}
+
+
 def _accepts_cwd_fallback(wrap_command: Callable[..., str]) -> bool:
+    key = getattr(wrap_command, "__func__", wrap_command)
+    try:
+        cached = _CWD_FALLBACK_ACCEPTS_CACHE.get(key)
+    except TypeError:
+        params = inspect.signature(wrap_command).parameters
+        return "cwd_fallback" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+    if cached is not None:
+        return cached
     params = inspect.signature(wrap_command).parameters
-    return "cwd_fallback" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+    accepts = "cwd_fallback" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+    if len(_CWD_FALLBACK_ACCEPTS_CACHE) >= 128:
+        _CWD_FALLBACK_ACCEPTS_CACHE.clear()
+    _CWD_FALLBACK_ACCEPTS_CACHE[key] = accepts
+    return accepts
 
 
 class BaseEnvironment(LongLivedProcessMixin, ABC):
@@ -520,7 +553,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
     def _wait_for_process(
         self, proc: ProcessHandle, timeout: int = 120, *,
         bounded_capture: bool = False, watch_interrupt_tid: int | None = None,
-        output=None, yield_handler: Callable[[ProcessHandle, str, str], dict] | None = None) -> dict:
+        output=None, yield_handler: Callable[[ProcessHandle, str, str], dict] | None = None,
+        idle_timeout: float | None = None) -> dict:
         """Poll-based wait with interrupt checking and stdout draining (shared, not overridden).
         ``yield_handler(proc, output_so_far, held_back)``: when the tool thread is asked to yield
         (``tools.context.request_yield`` — a user message arrived mid-command), the drain
@@ -544,9 +578,17 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         if output is None:
             output = _new_output_collector(proc, bounded_capture)
         drain_stop = threading.Event() if yield_handler is not None else None
-        drain_thread = _start_drain_thread(proc, output, drain_stop)
+        drain_done = threading.Event()
+        drain_thread = _start_drain_thread(proc, output, drain_stop, drain_done)
         _now = time.monotonic()
         deadline = _now + timeout
+        effective_idle_timeout = (
+            _resolve_idle_timeout(idle_timeout)
+            if idle_timeout is not None or bounded_capture
+            else 0.0
+        )
+        _last_output_chars = getattr(output, "total_chars", None)
+        _last_output_change = _now
         _activity_state = {"last_touch": _now, "start": _now}
         trace = _WaitTrace(proc, timeout, enabled=_DEBUG_INTERRUPT, logger=logger)
         trace.enter()
@@ -556,9 +598,9 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             drain_thread.join(timeout=2)
 
         try:
-            # Poll every 2 ms for the first 50 ms, then back off toward 200 ms: an exponential
-            # schedule from the start finds a 14 ms command at its 21 ms tick, and the early polls
-            # cost ~25 cheap waitpid calls, while long builds still pay almost no poll CPU.
+            # Wait on drain_done (fires immediately on stdout EOF) capped by _poll_sleep
+            # (2 ms for the first 50 ms, backing off toward 200 ms) so natural exits wake
+            # immediately while interrupts, yields, and timeouts stay responsive.
             _poll_sleep = 0.002
             _fast_until = time.monotonic() + 0.05
             while proc.poll() is None:
@@ -580,8 +622,10 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                         output.close_spill()
                         return handed
                     drain_stop.clear()
-                    drain_thread = _start_drain_thread(proc, output, drain_stop)
-                if time.monotonic() > deadline:
+                    drain_done = threading.Event()
+                    drain_thread = _start_drain_thread(proc, output, drain_stop, drain_done)
+                _poll_now = time.monotonic()
+                if _poll_now > deadline:
                     trace.timed_out()
                     _kill_and_join()
                     rendered = output.render(suffix=f"\n[Command timed out after {timeout}s]")
@@ -589,9 +633,33 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                         rendered = rendered.lstrip()
                     # The flag tells Hermes' own deadline apart from a command's own ``exit 124``.
                     return {**self._finalize_wait_result(output, rendered, 124), "hermes_timed_out": True}
+                if effective_idle_timeout > 0 and _last_output_chars is not None:
+                    _cur_output_chars = getattr(output, "total_chars", None)
+                    if _cur_output_chars is not None:
+                        if _cur_output_chars != _last_output_chars:
+                            _last_output_chars = _cur_output_chars
+                            _last_output_change = _poll_now
+                        elif (_poll_now - _last_output_change) > effective_idle_timeout:
+                            trace.timed_out()
+                            _kill_and_join()
+                            if _cur_output_chars == 0:
+                                suffix = f"\n[Command produced no output for {effective_idle_timeout:g}s and was killed]"
+                            else:
+                                suffix = f"\n[Command stalled (no new output for {effective_idle_timeout:g}s) and was killed]"
+                            rendered = output.render(suffix=suffix)
+                            if _cur_output_chars == 0:
+                                rendered = rendered.lstrip()
+                            return {
+                                **self._finalize_wait_result(output, rendered, 124),
+                                "hermes_timed_out": True,
+                                "hermes_idle_timed_out": True,
+                            }
                 touch_activity_if_due(_activity_state, "terminal command running")
                 trace.heartbeat()
-                time.sleep(_poll_sleep)
+                if drain_done.is_set():
+                    time.sleep(_poll_sleep)
+                else:
+                    drain_done.wait(timeout=_poll_sleep)
                 if _poll_sleep < 0.2 and time.monotonic() >= _fast_until:
                     _poll_sleep = min(_poll_sleep * 1.5, 0.2)
         except (KeyboardInterrupt, SystemExit):

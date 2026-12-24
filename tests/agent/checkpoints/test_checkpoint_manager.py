@@ -635,6 +635,22 @@ class TestWorkingDirResolution:
         (fake_home / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
         assert m.get_working_dir_for_path(str(filepath)) == str(filepath.parent)
 
+    def test_scratch_ignores_hermes_home_as_registered_owner(self, fake_home):
+        m = CheckpointManager(enabled=True)
+        hermes_home = get_hermes_home().resolve()
+        hermes_home.mkdir(parents=True, exist_ok=True)
+        (hermes_home / "config.yaml").write_text("checkpoints:\n  enabled: true\n", encoding="utf-8")
+        assert m.ensure_checkpoint(str(hermes_home), "register home") is True
+
+        scratch_file = hermes_home / "cache" / "scratch" / "probe.py"
+        scratch_file.parent.mkdir(parents=True, exist_ok=True)
+        scratch_file.write_text("x = 1\n", encoding="utf-8")
+        assert m.get_working_dir_for_path(str(scratch_file)) == str(scratch_file.parent)
+
+        normal_file = hermes_home / "notes.md"
+        normal_file.write_text("hi\n", encoding="utf-8")
+        assert m.get_working_dir_for_path(str(normal_file)) == str(hermes_home)
+
 
 # =========================================================================
 # Git env isolation

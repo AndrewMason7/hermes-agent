@@ -16,6 +16,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger("terminal_backends.process_registry")
 
 
+_POLL_BACKOFF_STEPS = (0.002, 0.005, 0.01, 0.02, 0.05)
+
+
+def _sleep_backoff(attempt: int, deadline: float) -> bool:
+    """Sleep with short adaptive backoff capped at the remaining deadline.
+    Returns False when the deadline has already elapsed."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    delay = _POLL_BACKOFF_STEPS[min(attempt, len(_POLL_BACKOFF_STEPS) - 1)]
+    time.sleep(min(delay, remaining))
+    return True
+
+
 class ProcessTerminationMixin:
     """The subclass supplies ``_host_pid_is_ours``, ``_is_host_pid_alive``,
     ``_detached_host_fate`` and ``_daemon_term_grace_seconds``. See ProcessRegistry."""
@@ -88,8 +102,11 @@ class ProcessTerminationMixin:
             if grace <= 0:
                 return
             deadline = time.monotonic() + grace
+            attempt = 0
             while time.monotonic() < deadline and any(cls._proc_alive(p) for p in targets):
-                time.sleep(0.05)
+                if not _sleep_backoff(attempt, deadline):
+                    return
+                attempt += 1
 
         # Preserve descendants during the parent's configured shutdown window.
         _wait_for_exit([parent])
@@ -154,11 +171,12 @@ class ProcessTerminationMixin:
         (env) sessions have no host-visible tree and are unverifiable by
         design — they return no survivors, preserving existing behavior."""
         deadline = time.monotonic() + self._KILL_SETTLE_SECONDS
+        attempt = 0
         while True:
             survivors = self._probe_survivors(session)
-            if not survivors or time.monotonic() >= deadline:
+            if not survivors or not _sleep_backoff(attempt, deadline):
                 return survivors
-            time.sleep(0.05)
+            attempt += 1
 
     def _probe_survivors(self, session: "ProcessSession") -> list[int]:
         survivors: list[int] = []

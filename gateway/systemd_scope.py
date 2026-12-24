@@ -283,6 +283,21 @@ def _systemd_run_user_scope_available() -> bool:
         return available
 
 
+_SUPERVISED_GATEWAY_CACHE: tuple[tuple, bool] | None = None
+_SUPERVISED_GATEWAY_CACHE_LOCK = threading.Lock()
+_SUPERVISED_UNSTATABLE = (-1, -1, -1, -1)
+
+
+def _gateway_file_sig(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _SUPERVISED_UNSTATABLE
+
+
 def _is_supervised_gateway_process() -> bool:
     """Whether this process is the live, supervised Hermes gateway itself.
     Supervisor markers and ``_HERMES_GATEWAY`` are inherited by every descendant (and
@@ -291,13 +306,45 @@ def _is_supervised_gateway_process() -> bool:
     Reads the launch marker (``HERMES_SUPERVISED_CHILD`` included), not the restart-route
     probe: a Windows Scheduled-Task gateway sets only that marker, and the self-kill guards
     gated here must protect it too (#113667)."""
-    if os.environ.get("_HERMES_GATEWAY") != "1":
+    global _SUPERVISED_GATEWAY_CACHE
+    gw_env = os.environ.get("_HERMES_GATEWAY")
+    if gw_env != "1":
         return False
     try:
         from gateway.restart import is_supervised_gateway_launch
-        from gateway.status import get_running_pid
+        from gateway.status import _get_gateway_lock_path, _get_pid_path, _get_runtime_status_path, get_running_pid
 
-        return is_supervised_gateway_launch() and get_running_pid(cleanup_stale=False) == os.getpid()
+        launched = is_supervised_gateway_launch()
+        if not launched:
+            return False
+        pid = os.getpid()
+        pid_path = _get_pid_path()
+        lock_path = _get_gateway_lock_path(pid_path)
+        status_path = _get_runtime_status_path()
+        pid_sig = _gateway_file_sig(pid_path)
+        lock_sig = _gateway_file_sig(lock_path)
+        status_sig = _gateway_file_sig(status_path)
+        cacheable = _SUPERVISED_UNSTATABLE not in (pid_sig, lock_sig, status_sig)
+        key = (
+            pid,
+            gw_env,
+            is_supervised_gateway_launch,
+            get_running_pid,
+            str(pid_path),
+            pid_sig,
+            lock_sig,
+            status_sig,
+        )
+        if cacheable:
+            with _SUPERVISED_GATEWAY_CACHE_LOCK:
+                cached = _SUPERVISED_GATEWAY_CACHE
+            if cached is not None and cached[0] == key:
+                return cached[1]
+        verdict = get_running_pid(cleanup_stale=False) == pid
+        if cacheable:
+            with _SUPERVISED_GATEWAY_CACHE_LOCK:
+                _SUPERVISED_GATEWAY_CACHE = (key, verdict)
+        return verdict
     except Exception as exc:
         logger.debug("Could not verify supervised gateway process identity: %s", exc)
         return False

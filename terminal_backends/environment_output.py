@@ -30,6 +30,22 @@ from utils import unlink_files_older_than
 _UNBOUNDED_CAPTURE_CHARS = 2**63 - 1
 
 _SPILL_MAX_AGE_S = 7 * 86400
+_SPILL_PRUNE_INTERVAL_S = 300.0
+_READ_CHUNK_BYTES = 65536
+_spill_prune_lock = threading.Lock()
+_spill_last_pruned: dict[str, float] = {}
+
+
+def _maybe_prune_spill_dir(spill_dir: Path) -> None:
+    """Prune stale spill files at most once per ``_SPILL_PRUNE_INTERVAL_S`` per directory."""
+    key = str(spill_dir)
+    now = time.monotonic()
+    with _spill_prune_lock:
+        last = _spill_last_pruned.get(key)
+        if last is not None and now - last < _SPILL_PRUNE_INTERVAL_S:
+            return
+        _spill_last_pruned[key] = now
+    unlink_files_older_than(spill_dir, "out-*.log", _SPILL_MAX_AGE_S)
 
 
 @dataclass(frozen=True)
@@ -378,7 +394,7 @@ def _new_output_collector(proc, bounded_capture: bool, control_marker: str = "",
     try:
         spill_dir = get_hermes_home() / "cache" / "terminal-output"
         spill_path = spill_dir / f"out-{int(time.time())}-{os.getpid()}-{id(proc) & 0xffff:x}.log"
-        unlink_files_older_than(spill_dir, "out-*.log", _SPILL_MAX_AGE_S)
+        _maybe_prune_spill_dir(spill_dir)
     except Exception:
         spill_path = None
     return _BoundedOutputCollector(capture_limit, spill_path=spill_path, control_marker=control_marker,
@@ -516,20 +532,28 @@ class _ThreadedProcessHandle:
 
 
 # --- Stdout drain thread ---
-def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: threading.Event | None = None) -> None:
+def _drain_stdout(
+    proc: ProcessHandle,
+    output: _BoundedOutputCollector,
+    stop: threading.Event | None = None,
+    done: threading.Event | None = None,
+) -> None:
     """Drain ``proc.stdout`` into *output* until EOF or shortly after exit.
     ``for line in proc.stdout`` would block on ``readline()`` until EOF, and a backgrounded
     grandchild (``cmd &``, ``setsid cmd & disown``) inherits the pipe's write end — so the
     tool would hang for the grandchild's lifetime. Instead we ``select()`` with a short poll
-    and stop ~300ms after bash exits even if the pipe has not EOF'd. Raw 4096-byte ``os.read``
+    and stop ~300ms after bash exits even if the pipe has not EOF'd. Raw 65536-byte ``os.read``
     chunks can split a multibyte UTF-8 sequence, so an incremental decoder with
     ``errors="replace"`` buffers partial sequences across chunks. Streams without a real
     integer ``fileno()`` (mocks, in-memory adapters) are iterated to EOF instead — otherwise
     the thread would die silently and lose all output. ``select()`` does not work on pipe fds
     on Windows, so :func:`_drain_fd_windows` polls ``PeekNamedPipe`` there instead.
+    When *done* is provided, it is set as soon as draining completes so waiters wake promptly.
     """
     stream = proc.stdout
     if stream is None:
+        if done is not None:
+            done.set()
         return
     # Non-blocking drain via select(). The old pattern — ``for line in proc.stdout`` — blocks on
     # ``readline()`` until the pipe reaches EOF. When the user's command backgrounds a process (``cmd &``,
@@ -540,7 +564,7 @@ def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: th
     # disown``). The fix: select() with a short poll interval, and stop draining shortly after ``bash``
     # exits even if the pipe hasn't EOF'd yet. Any output the grandchild writes after that point goes to an
     # orphaned pipe (harmless — the kernel reaps it when our end closes). Decoding: we ``os.read()`` raw
-    # bytes in fixed-size chunks (4096) so a single multibyte UTF-8 character can split across reads. An
+    # bytes in fixed-size chunks (65536) so a single multibyte UTF-8 character can split across reads. An
     # incremental decoder buffers partial sequences across chunks, and ``errors="replace"`` mirrors the
     # baseline ``TextIOWrapper`` (which was constructed with ``encoding="utf-8", errors="replace"`` on
     # ``Popen``) so binary or mis-encoded output is preserved with U+FFFD substitution rather than
@@ -569,6 +593,8 @@ def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: th
                 output.append(tail)
         except Exception:
             pass
+        if done is not None:
+            done.set()
 
 
 def _drain_fd_select(proc, fd: int, output: _BoundedOutputCollector, decoder, stop=None) -> None:
@@ -591,7 +617,7 @@ def _drain_fd_waiter(proc, fd: int, waiter, output: _BoundedOutputCollector, dec
             return
         if waiter.wait(0.1):
             try:
-                chunk = os.read(fd, 4096)
+                chunk = os.read(fd, _READ_CHUNK_BYTES)
             except (ValueError, OSError):
                 return
             if not chunk:
@@ -639,7 +665,7 @@ def _drain_fd_windows(proc, fd: int, output: _BoundedOutputCollector, decoder, s
             return
         if available.value:
             try:
-                chunk = os.read(fd, min(int(available.value), 4096))
+                chunk = os.read(fd, min(int(available.value), _READ_CHUNK_BYTES))
             except (ValueError, OSError):
                 return
             if not chunk:
@@ -656,8 +682,9 @@ def _drain_fd_windows(proc, fd: int, output: _BoundedOutputCollector, decoder, s
 
 def _start_drain_thread(
         proc: ProcessHandle, output: _BoundedOutputCollector, stop: threading.Event | None = None,
+        done: threading.Event | None = None,
 ) -> threading.Thread:
-    """Start the daemon thread running :func:`_drain_stdout`; *stop* ends it early."""
-    thread = threading.Thread(target=_drain_stdout, args=(proc, output, stop), daemon=True)
+    """Start the daemon thread running :func:`_drain_stdout`; *stop* ends it early, *done* fires on exit."""
+    thread = threading.Thread(target=_drain_stdout, args=(proc, output, stop, done), daemon=True)
     thread.start()
     return thread

@@ -198,6 +198,25 @@ def record_activation_inputs(stamps: Path, mtimes: dict[str, int], project_root:
         os.utime(stamp, ns=(mtime, mtime))
 
 
+def _stat_sig(path: str | Path) -> tuple[int, int, int, int] | None:
+    """Fast file signature ``(mtime_ns, ctime_ns, size, ino)`` or ``None`` if absent/unreadable."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+
+
+_PAYLOAD_MANIFEST_CACHE: dict[tuple, tuple[dict, Path] | None] = {}
+_STORE_ROOT_CACHE: dict[tuple, tuple[Path, tuple[tuple[str, tuple[int, int, int, int] | None], ...]]] = {}
+
+
+def clear_environment_caches() -> None:
+    """Clear path/manifest caches in this module."""
+    _PAYLOAD_MANIFEST_CACHE.clear()
+    _STORE_ROOT_CACHE.clear()
+
+
 def _payload_manifest(root: Path) -> tuple[dict, Path] | None:
     """The manifest of the sealed payload whose tree is the resolved *root*, with the
     payload directory its entries resolve from, or ``None``.
@@ -208,7 +227,13 @@ def _payload_manifest(root: Path) -> tuple[dict, Path] | None:
     checkout, or one with a mistyped field, must read as "not a payload", never as an
     error. Readers then take each field with ``.get`` and treat an absent one as unset.
     """
-    for path in (root.parent / "manifest.json", root / "manifest.json"):
+    parent_manifest = root.parent / "manifest.json"
+    root_manifest = root / "manifest.json"
+    key = (str(root), _stat_sig(parent_manifest), _stat_sig(root_manifest))
+    if key in _PAYLOAD_MANIFEST_CACHE:
+        return _PAYLOAD_MANIFEST_CACHE[key]
+    result = None
+    for path in (parent_manifest, root_manifest):
         try:
             manifest = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
@@ -221,8 +246,12 @@ def _payload_manifest(root: Path) -> tuple[dict, Path] | None:
                        and isinstance(commands.get("hermes", ""), str)
                        and all(isinstance(manifest.get(key, ""), str) for key in ("venv", "store")))
         if well_formed and (path.parent / manifest["repo"]).resolve() == root:
-            return manifest, path.parent
-    return None
+            result = (manifest, path.parent)
+            break
+    if len(_PAYLOAD_MANIFEST_CACHE) >= 64:
+        _PAYLOAD_MANIFEST_CACHE.clear()
+    _PAYLOAD_MANIFEST_CACHE[key] = result
+    return result
 
 
 def _payload_path(payload_root: Path, relative: str, what: str) -> Path:
@@ -299,6 +328,59 @@ def base_venv(project_root: Path) -> Path:
     return payload_venv(project_root) or project_venv_dir(Path(project_root).resolve()) or Path(project_root).resolve() / "venv"
 
 
+def _store_root_env_key(honor_runtime_override: bool) -> tuple[str, ...]:
+    from hermes_constants import get_hermes_home_override
+
+    return (
+        os.environ.get("HERMES_RUNTIME_DIR", "") if honor_runtime_override else "",
+        os.environ.get("HERMES_HOME", ""),
+        os.environ.get("HERMES_INSTALL_ROOT", ""),
+        os.environ.get("HERMES_INSTALL_STATE_DIR", ""),
+        str(get_hermes_home_override() or ""),
+        str(get_default_hermes_root()),
+    )
+
+
+def _store_root_dep_sigs(root: Path, install_stamp_path) -> tuple[tuple[str, tuple[int, int, int, int] | None], ...]:
+    from hermes_constants import _get_platform_default_hermes_home
+
+    watched: list[str] = [
+        str(root.parent / "manifest.json"),
+        str(root / "manifest.json"),
+    ]
+    for directory in (root, *root.parents):
+        stamp = install_stamp_path(directory)
+        stamp_str = str(stamp)
+        watched.append(stamp_str)
+        if os.path.isfile(stamp_str):
+            break
+    key = install_key(root)
+    for candidate in dict.fromkeys((root.parent, _get_platform_default_hermes_home())):
+        watched.append(str(candidate / "installs" / key / "facts.json"))
+    local_bin = root / ".hermes" / "bin"
+    for name in (("hermes.exe", "hermes.cmd") if os.name == "nt" else ("hermes",)):
+        watched.append(str(local_bin / name))
+    return tuple((p, _stat_sig(p)) for p in dict.fromkeys(watched))
+
+
+def _resolve_store_root(root: Path, install_stamp_path) -> Path:
+    payload = _payload_manifest(root)
+    if payload:
+        store = payload[0].get("store")
+        if store:
+            return _payload_path(payload[1], store, "store")
+    for directory in (root, *root.parents):
+        stamp = install_stamp_path(directory)
+        if stamp.is_file():
+            try:
+                data = json.loads(stamp.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                return _unstamped_store(root)
+            value = data.get("runtimeDir") if isinstance(data, dict) else None
+            return Path(value).resolve() if value else _unstamped_store(root)
+    return get_default_hermes_root() / "tools"
+
+
 def store_root(project_root: Path, *, honor_runtime_override: bool = True) -> Path:
     """Resolve a payload-relative or stamped store before PM imports.
 
@@ -312,24 +394,21 @@ def store_root(project_root: Path, *, honor_runtime_override: bool = True) -> Pa
         override = os.environ.get("HERMES_RUNTIME_DIR")
         if override:
             return Path(override).resolve()
-    root = Path(project_root).resolve()
-    payload = _payload_manifest(root)
-    if payload:
-        store = payload[0].get("store")
-        if store:
-            return _payload_path(payload[1], store, "store")
     from pm.paths import install_stamp_path
 
-    for directory in (root, *root.parents):
-        stamp = install_stamp_path(directory)
-        if stamp.is_file():
-            try:
-                data = json.loads(stamp.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError):
-                return _unstamped_store(root)
-            value = data.get("runtimeDir") if isinstance(data, dict) else None
-            return Path(value).resolve() if value else _unstamped_store(root)
-    return get_default_hermes_root() / "tools"
+    cache_key = (str(project_root), honor_runtime_override, _store_root_env_key(honor_runtime_override))
+    cached = _STORE_ROOT_CACHE.get(cache_key)
+    if cached is not None:
+        result, dep_sigs = cached
+        if all(_stat_sig(p) == sig for p, sig in dep_sigs):
+            return result
+    root = Path(project_root).resolve()
+    result = _resolve_store_root(root, install_stamp_path)
+    dep_sigs = _store_root_dep_sigs(root, install_stamp_path)
+    if len(_STORE_ROOT_CACHE) >= 64:
+        _STORE_ROOT_CACHE.clear()
+    _STORE_ROOT_CACHE[cache_key] = (result, dep_sigs)
+    return result
 
 
 def _unstamped_store(project_root: Path) -> Path:
@@ -375,6 +454,12 @@ def selected_venv(project_root: Path) -> Path:
     check against a vanished tree, not the durability guarantee.
     """
     return _recorded_venv(project_root) or base_venv(project_root)
+
+
+_ORIG_INSTALL_STATE_DIR = install_state_dir
+_ORIG_RUNTIME_FACTS_PATH = runtime_facts_path
+_ORIG_PAYLOAD_VENV = payload_venv
+_ORIG_SELECTED_VENV = selected_venv
 
 
 def committed_venv(project_root: Path) -> Path | None:

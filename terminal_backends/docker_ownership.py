@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import posixpath
 import re
 import secrets
 import stat
@@ -210,6 +211,8 @@ def strip_sandbox_privileges(docker_exe: str, container_id: str, info: Optional[
     of creating it root-owned. A pass that cannot run warns once per sandbox dir."""
     if info is None:
         info = _inspect(docker_exe, container_id) if _handback_ids(docker_exe) else None
+    elif not _handback_ids(docker_exe):
+        return
     if not (mounts := _sandbox_binds(info) if info and _runs_as_root(info) else []):
         return
     target = _throwaway(container_id, info, [a for src, dst in mounts
@@ -332,23 +335,28 @@ def _open_regular(path: Path) -> BinaryIO | None:
 
 def _hand_back_media_file(docker_exe: str, host_path: str) -> BinaryIO | None:
     ids = _handback_ids(docker_exe)
+    host_real = os.path.realpath(host_path)
     listing = run_capture([docker_exe, "ps", "-q", "--filter", "label=hermes-agent=1"], timeout=10) if ids else None
     for container_id in (listing.stdout.split() if listing and listing.returncode == 0 else []):
         info = _inspect(docker_exe, container_id)
         if not ids or not info or not _runs_as_root(info):
             continue
         mounts = _sandbox_binds(info)
-        nested = [m["Destination"].rstrip("/") for m in info.get("Mounts") or []]
+        nested = [posixpath.normpath(m["Destination"]).rstrip("/") for m in info.get("Mounts") or []]
         for src, dst in mounts:
-            if os.path.commonpath([src, host_path]) != src or host_path == src:
+            dst_norm = posixpath.normpath(dst).rstrip("/")
+            if os.path.commonpath([src, host_real]) != src or host_real == src:
                 continue
-            inner = f"{dst}/{os.path.relpath(host_path, src)}"
-            if any(p != dst and (inner + "/").startswith(p + "/") for p in nested):
+            rel = os.path.relpath(host_real, src)
+            inner = posixpath.normpath(f"{dst_norm}/{rel}")
+            if not inner.startswith(dst_norm + "/"):
+                continue
+            if any(p != dst_norm and (inner + "/").startswith(p + "/") for p in nested):
                 return None  # another mount covers it in the container: not this sandbox file
             argv = ["/usr/bin/find", "-P", inner, "-maxdepth", "0", "-type", "f", "-user", "0",
                     "-exec", "/bin/chown", "-h", f"{ids[0]}:{ids[1]}", "{}", "+", "-print0"]
             with _ownership_lock(Path(src).parent):
-                path = Path(host_path)
+                path = Path(host_real)
                 if not os.access(path, os.R_OK):
                     with (Path(src).parent / HANDBACK_RECORD).open("ab") as fh:
                         fh.write(inner.encode() + b"\0")

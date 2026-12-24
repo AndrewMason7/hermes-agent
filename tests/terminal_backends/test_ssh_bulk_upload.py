@@ -54,10 +54,12 @@ class TestSSHBulkUpload:
             (str(f2), "/home/testuser/.hermes/credentials/b.txt"),
         ]
 
-        # Mock subprocess.run for mkdir and Popen for tar pipe
+        # Mock subprocess.run and Popen for the coalesced mkdir+tar pipe
         mock_run = MagicMock(return_value=subprocess.CompletedProcess([], 0))
+        popen_cmds = []
 
         def make_proc(cmd, **kwargs):
+            popen_cmds.append(cmd)
             m = MagicMock()
             m.stdout = MagicMock()
             m.returncode = 0
@@ -71,14 +73,12 @@ class TestSSHBulkUpload:
              patch.object(subprocess, "Popen", side_effect=make_proc):
             mock_env._ssh_bulk_upload(files)
 
-        # Exactly one subprocess.run call for mkdir
-        assert mock_run.call_count == 1
-        mkdir_cmd = mock_run.call_args[0][0]
-        # Should contain mkdir -p with both parent dirs
-        mkdir_str = " ".join(mkdir_cmd)
-        assert "mkdir -p" in mkdir_str
-        assert "/home/testuser/.hermes/skills" in mkdir_str
-        assert "/home/testuser/.hermes/credentials" in mkdir_str
+        # Parent mkdir -p is folded into the single tar-extract SSH call (0 extra subprocess.run RTTs).
+        assert mock_run.call_count == 0
+        ssh_cmds = [" ".join(c) for c in popen_cmds if isinstance(c, list) and "tar" in " ".join(c) and "mkdir -p" in " ".join(c)]
+        assert len(ssh_cmds) == 1
+        assert "/home/testuser/.hermes/skills" in ssh_cmds[0]
+        assert "/home/testuser/.hermes/credentials" in ssh_cmds[0]
 
     def test_staging_symlinks_mirror_remote_layout(self, mock_env, tmp_path):
         """Staged file in staging dir should mirror the remote path structure.

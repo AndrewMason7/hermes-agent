@@ -13,9 +13,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 
-from terminal_backends.credential_files import to_agent_visible_cache_path
-from tools.user_device.routes import current_machine_shell
-
 logger = logging.getLogger("tools.terminal_tool")
 
 
@@ -208,6 +205,7 @@ def _redact_spill_file(path, total_chars, command) -> list[tuple[str, Any]]:
         with _quiet("spill unlink"):
             Path(path).unlink()
         return []
+    from terminal_backends.credential_files import to_agent_visible_cache_path  # health: allow PLC0415 -- avoids 1.07s transitive agent.model_metadata import on cold load (only needed on spill overflow)
     if not to_agent_visible_cache_path(path, host_spill=True):
         return [("output_total_chars", total_chars), ("truncation_note",
                 "Output exceeded the capture window (head+tail shown). Full output unavailable in this sandbox.")]
@@ -246,6 +244,7 @@ def finalize_foreground_result(
     if (result or {}).get("cwd_observed") and (result or {}).get("cwd_accepted", True):
         observed_cwd = (result or {}).get("cwd") or getattr(env, "cwd", None)
     if not workdir and observed_cwd:
+        from tools.user_device.routes import current_machine_shell  # health: allow PLC0415 -- avoids 1.0s+ transitive agent.model_metadata import on cold load
         shell = current_machine_shell.get()
         if shell and shell.env_task == task_id:
             shell.record_cwd(session_key, observed_cwd)

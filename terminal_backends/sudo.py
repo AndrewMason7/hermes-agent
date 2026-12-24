@@ -359,6 +359,22 @@ def _scan_shell(command: str, background: bool = False) -> Iterator[tuple[str, i
         i = end
 
 
+_SUDO_OBFUSCATION_CHARS = frozenset("'\"\\$`")
+_STRIP_QUOTE_BS_TRANS = str.maketrans("", "", "'\"\\")
+
+
+def _may_contain_sudo(command: str) -> bool:
+    """Exact false-negative-free fast check: can *command* contain a literal ``sudo`` word after
+    shell quote/escape removal (the only transformations ``_rewrite_real_sudo_invocations`` sees)?"""
+    if "sudo" in command:
+        return True
+    if _SUDO_OBFUSCATION_CHARS.isdisjoint(command):
+        return False
+    if "\\" in command and "\n" in command:
+        command = command.replace("\\\r\n", "").replace("\\\n", "")
+    return "sudo" in command.translate(_STRIP_QUOTE_BS_TRANS)
+
+
 def _rewrite_real_sudo_invocations(command: str, askpass: bool = False) -> tuple[str, int]:
     """Rewrite literal sudo executable words, preserving their spelling and arguments.
 
@@ -368,6 +384,8 @@ def _rewrite_real_sudo_invocations(command: str, askpass: bool = False) -> tuple
     with ``SUDO_ASKPASS="$__hermes_sudo_dir/a"`` and gets an option word the askpass prologue
     sets to ``-A``, or to ``-S -p ''`` when its setup fails (see ``terminal_tool_sudo_askpass``).
     """
+    if not _may_contain_sudo(command):
+        return command, 0
     out: list[str] = []
     sudo_count = 0
     in_env = env_operand = env_options = False
@@ -551,19 +569,25 @@ def _transform_sudo_command(
         # Registered before the line reaches stdin, so no output of this command can carry it unmasked.
         _register_piped_sudo_password(sudo_password)
         from terminal_backends.sudo_askpass import (
-            SUDO_ASKPASS_TIMEOUT_TOKEN, build_prologue, has_background_sudo, has_own_stdin_or_askpass,
-            sudo_command_words,
+            SUDO_ASKPASS_TIMEOUT_TOKEN, _counted_sudo_words, build_prologue, has_background_sudo,
+            has_own_stdin_or_askpass, sudo_command_words,
         )
         # sudo -S reads one line per invocation: compound `sudo a && sudo b` needs one line each.
         # The askpass form gets the same lines: its prologue takes them off stdin once the helper
         # is set up, and leaves them for ``-S`` when setup fails at run time.
         password_lines = (sudo_password + "\n") * sudo_count
-        if askpass_supported is not None and not has_own_stdin_or_askpass(command) and askpass_supported():
-            sudo_words = sudo_command_words(command)  # None: a word cannot be checked, stdin form
-            if sudo_words is not None:
-                askpass_command = _rewrite_real_sudo_invocations(command, askpass=True)[0]
-                prologue = build_prologue(sudo_count, SUDO_ASKPASS_TIMEOUT_TOKEN, has_background_sudo(command),
-                                          sudo_words=sudo_words)
-                return prologue + askpass_command, password_lines
+        if askpass_supported is not None:
+            marked_askpass = _rewrite_real_sudo_invocations(command, askpass=True)
+            counted = _counted_sudo_words(command, _marked=marked_askpass)
+            if not has_own_stdin_or_askpass(command, _counted=counted) and askpass_supported():
+                sudo_words = sudo_command_words(command, _counted=counted)  # None: a word cannot be checked, stdin form
+                if sudo_words is not None:
+                    askpass_command = marked_askpass[0]
+                    prologue = build_prologue(
+                        sudo_count, SUDO_ASKPASS_TIMEOUT_TOKEN,
+                        has_background_sudo(command, _marked=marked_askpass),
+                        sudo_words=sudo_words,
+                    )
+                    return prologue + askpass_command, password_lines
         return transformed, password_lines
     return command, None

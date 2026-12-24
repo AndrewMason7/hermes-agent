@@ -11,6 +11,7 @@ from typing import Iterable
 from agent import secret_scope
 from hermes_cli.config import cfg_get
 from hermes_cli.profile_env import is_global_env
+from terminal_backends.local_env_policy import _per_call_secret_env
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,7 @@ def _get_allowed() -> set[str]:
 _config_passthrough: dict[str, frozenset[str]] = {}
 
 
-def _is_hermes_provider_credential(name: str) -> bool:
+def _is_hermes_provider_credential(name: str, _registered: frozenset[str] | None = None) -> bool:
     """True if ``name`` is a Hermes-managed provider credential per
     ``_HERMES_PROVIDER_ENV_BLOCKLIST``, a Tier-1 secret (``_ALWAYS_STRIP_KEYS``) or a dynamic
     Hermes-internal secret (AUXILIARY_*_API_KEY / _BASE_URL, GATEWAY_RELAY_*). Skill-declared
@@ -65,7 +66,7 @@ def _is_hermes_provider_credential(name: str) -> bool:
     # registered name via os.getenv(), which is case-insensitive on Windows, so
     # ``openai_api_key`` would tunnel the real OPENAI_API_KEY into children.
     return (_is_hermes_internal_secret(name) or _is_always_strip(name)
-            or _is_provider_env_blocklisted(name))
+            or _is_provider_env_blocklisted(name, _registered))
 
 
 def register_env_passthrough(var_names: Iterable[str]) -> list[str]:
@@ -134,6 +135,11 @@ def _load_config_passthrough() -> frozenset[str]:
     return _config_passthrough[home_key]
 
 
+def _snapshot_passthrough_candidates() -> frozenset[str]:
+    """Union of skill-registered and config-based passthrough names, read once per env filter loop."""
+    return frozenset(_get_allowed()) | _load_config_passthrough()
+
+
 def is_env_passthrough(var_name: str) -> bool:
     """True if *var_name* was registered by a skill or listed in config and is not a
     Hermes-managed credential NOW. Ownership changes after acceptance (a platform plugin
@@ -143,11 +149,24 @@ def is_env_passthrough(var_name: str) -> bool:
             and not _is_hermes_provider_credential(var_name))
 
 
-def get_all_passthrough() -> frozenset[str]:
+_ORIG_IS_ENV_PASSTHROUGH = is_env_passthrough
+
+
+def get_all_passthrough(_registered: frozenset[str] | None = None) -> frozenset[str]:
     """Return the union of skill-registered and config-based passthrough vars, minus names
     that have become Hermes-managed credentials since they were accepted."""
-    return frozenset(name for name in frozenset(_get_allowed()) | _load_config_passthrough()
-                     if not _is_hermes_provider_credential(name))
+    candidates = _snapshot_passthrough_candidates()
+    if not candidates:
+        return frozenset()
+    if _registered is None:
+        try:
+            _registered = _per_call_secret_env()
+        except (ImportError, OSError, RuntimeError, ValueError):
+            _registered = None
+    return frozenset(
+        name for name in candidates
+        if not _is_hermes_provider_credential(name, _registered)
+    )
 
 
 def resolve_passthrough_value(name: str, fallback: str | None = None) -> str | None:

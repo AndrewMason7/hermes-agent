@@ -6,8 +6,12 @@ import os
 from pathlib import Path
 
 
+_REPO_ROOT: Path = Path(__file__).resolve().parent.parent
+_LOCKFILE_PATH: Path = Path(__file__).resolve().parent / "lock.json"
+
+
 def repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
+    return _REPO_ROOT
 
 
 def install_root() -> Path:
@@ -35,7 +39,7 @@ def install_stamp_path(project_root: Path) -> Path:
 
 
 def lockfile_path() -> Path:
-    return Path(__file__).resolve().parent / "lock.json"
+    return _LOCKFILE_PATH
 
 
 def store_root() -> Path:
@@ -64,8 +68,9 @@ def facts_path() -> Path:
 
 
 def writable_store_root() -> Path:
-    if not (store_root().parent / "manifest.json").is_file():
-        return store_root()
+    sr = store_root()
+    if not (sr.parent / "manifest.json").is_file():
+        return sr
     from hermes_constants import get_default_hermes_root
 
     return get_default_hermes_root() / "tools"

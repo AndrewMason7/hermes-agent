@@ -16,12 +16,15 @@ import binascii
 import hashlib
 import shlex
 import threading
-from functools import partial
 import uuid
+import zlib
+from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 
 from terminal_backends.environment import BaseEnvironment, FileFetchError
 from terminal_backends.environment_output import _ThreadedProcessHandle
+from terminal_backends.environment_session_env import _wrap_command_script
 from tools.user_device.routes import may_ask_user
 from tools.user_device.routes import (
     NOT_RUN_PREFIX, UNANSWERED_PREFIX, DeviceRequestError, DeviceRoute, current_call, renew_standing_grant, route_for_env_key)
@@ -33,6 +36,65 @@ _MAX_TIMEOUT_S = 86_400
 _NOT_RUN_EXIT = 126
 # Raw bytes per fetch exec: ~700 KB of base64, under the app's ~1 MiB output cap.
 _FETCH_CHUNK_BYTES = 512 * 1024
+# Max raw window attempted with gzip before falling back to raw 512 KiB chunks.
+_FETCH_GZIP_WINDOW_BYTES = 4 * 1024 * 1024
+# Max base64 length accepted for a gzipped window (~700 KiB, safely under the ~1 MiB cap).
+_FETCH_GZIP_B64_MAX_BYTES = 700 * 1024
+# Thread-safe flag skipping session snapshot re-dumps on internal read-only fetch commands.
+_skip_persist_env: ContextVar[bool] = ContextVar("_device_skip_persist_env", default=False)
+
+
+def _decompress_gzip_exact(compressed: bytes, expected_len: int, remote_path: str) -> bytes:
+    """Decompress exactly one gzip member bounded to *expected_len* bytes."""
+    if expected_len < 0:
+        raise FileFetchError(f"compressed transfer of {remote_path!r} declared invalid size")
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        raw = dec.decompress(compressed, expected_len + 1) + dec.flush()
+    except zlib.error as exc:
+        raise FileFetchError(f"compressed transfer of {remote_path!r} was corrupted: {exc}") from exc
+    if not dec.eof or dec.unused_data or len(raw) != expected_len:
+        raise FileFetchError(f"compressed transfer of {remote_path!r} returned invalid data or size")
+    return raw
+
+
+def _parse_chunk_length(raw_len_text: str, remote_path: str, max_expected: int) -> int:
+    try:
+        expected = int(raw_len_text)
+    except ValueError as exc:
+        raise FileFetchError(f"transfer of {remote_path!r} returned invalid chunk length") from exc
+    if expected < 0 or expected > max_expected:
+        raise FileFetchError(f"transfer of {remote_path!r} declared out-of-range chunk length")
+    return expected
+
+
+def _parse_fetch_chunk(
+    output: str, marker: str, remote_path: str, raw_fallback_len: int, *,
+    max_expected: int = _FETCH_GZIP_WINDOW_BYTES,
+) -> tuple[bytes, bool]:
+    """Decode one ``{marker}[:gz:N|:raw:N]\\n<b64>\\n{marker}`` block -> ``(bytes, used_gzip)``."""
+    first = output.find(marker)
+    nl = output.find("\n", first) if first != -1 else -1
+    last = output.rfind(marker)
+    if first == -1 or nl == -1 or last <= nl:
+        raise FileFetchError(f"transfer of {remote_path!r} from the user's computer was cut off")
+    header = output[first + len(marker):nl].strip()
+    payload = "".join(output[nl + 1:last].split())
+    try:
+        decoded = base64.b64decode(payload, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise FileFetchError(f"transfer of {remote_path!r} was corrupted in transit: {exc}") from exc
+    if header.startswith(":gz:"):
+        expected = _parse_chunk_length(header[4:], remote_path, max_expected)
+        return _decompress_gzip_exact(decoded, expected, remote_path), True
+    expected = (
+        _parse_chunk_length(header[5:], remote_path, max_expected)
+        if header.startswith(":raw:")
+        else raw_fallback_len
+    )
+    if len(decoded) != expected:
+        raise FileFetchError(f"transfer of {remote_path!r} returned a wrong-sized chunk")
+    return decoded, False
 
 
 class DeviceEnvironment(BaseEnvironment):
@@ -109,11 +171,35 @@ class DeviceEnvironment(BaseEnvironment):
 
         return _ThreadedProcessHandle(exec_fn, cancel_fn=cancel)
 
+    def _wrap_command(self, command: str, cwd: str, *, cwd_fallback: bool = False) -> str:
+        if not _skip_persist_env.get():
+            return super()._wrap_command(command, cwd, cwd_fallback=cwd_fallback)
+        own, *seed_paths = self._shell_state_paths()
+        seeds = [self._quote_shell_path(p) for p in seed_paths]
+        return _wrap_command_script(
+            command,
+            passthrough_names=self._snapshot_excluded_passthrough_names(),
+            snapshot_ready=self._snapshot_ready,
+            persist_env=False,
+            pipe_marker=self._pipe_marker,
+            seed_snaps=seeds,
+            cwd_fallback_marker=self._cwd_fallback_marker if cwd_fallback else "",
+            **self._secret_dump_args(),
+            **self._snapshot_script_kwargs(cwd, own))
+
+    def _execute_lightweight(self, command: str, *, timeout: int = 30) -> dict:
+        """Run an internal read-only command without re-dumping the bash env snapshot."""
+        token = _skip_persist_env.set(True)
+        try:
+            return self.execute(command, timeout=timeout, rewrite_compound_background=False)
+        finally:
+            _skip_persist_env.reset(token)
+
     def fetch_file(self, remote_path: str, local_dest: Path, *, max_bytes: int) -> None:
         """``BaseEnvironment.fetch_file`` in chunks: the app keeps only the tail of an exec's output (about
         1 MiB), so a file sent as one base64 blob past ~750 KiB would lose its head. Raises ``FileFetchError``."""
         quoted = shlex.quote(remote_path)
-        sized = self.execute(f"[ -f {quoted} ] && wc -c < {quoted}", timeout=30, rewrite_compound_background=False)
+        sized = self._execute_lightweight(f"[ -f {quoted} ] && wc -c < {quoted}", timeout=30)
         tail = str(sized.get("output") or "").strip().splitlines()[-1:] or [""]
         if int(sized.get("returncode") or 0) != 0 or not tail[0].strip().isdigit():
             raise FileFetchError(f"could not read {remote_path!r} on the user's computer")
@@ -122,29 +208,58 @@ class DeviceEnvironment(BaseEnvironment):
             raise FileFetchError(f"{remote_path!r} exceeds the {max_bytes // (1024 * 1024)} MB delivery limit")
         Path(local_dest).write_bytes(self.fetch_file_chunks(remote_path, size))
 
-    def fetch_file_chunks(self, remote_path: str, size: int, prefix: bytes = b"") -> bytes:
-        """Complete a size-checked transfer, optionally continuing a file tool's first read."""
+    def fetch_file_chunks(
+        self, remote_path: str, size: int, prefix: bytes = b"", *, compress: bool = True,
+    ) -> bytes:
+        """Complete a size-checked transfer, optionally continuing a file tool's first read.
+
+        When more than one raw chunk remains and *compress* is True, tries ``gzip`` on up to
+        4 MiB in a single exec and falls back automatically to raw 512 KiB chunks if ``gzip`` is
+        absent or the compressed payload exceeds the output budget."""
         quoted = shlex.quote(remote_path)
         data = bytearray(prefix)
-        for offset in range(len(prefix), size, _FETCH_CHUNK_BYTES):
+        offset = len(prefix)
+        try_gzip = compress
+        used_gzip = False
+        while offset < size:
+            remaining = size - offset
+            raw_len = min(_FETCH_CHUNK_BYTES, remaining)
             marker = f"__HERMES_FETCH_{uuid.uuid4().hex[:12]}__"
-            chunk = self.execute(f"echo {marker}; tail -c +{offset + 1} < {quoted} | head -c {_FETCH_CHUNK_BYTES} | base64; "
-                                 f"echo {marker}", timeout=60, rewrite_compound_background=False)
-            output = str(chunk.get("output") or "")
-            first, last = output.find(marker), output.rfind(marker)
-            if chunk.get("returncode") != 0 or first == -1 or last <= first:
+            if try_gzip and remaining > _FETCH_CHUNK_BYTES:
+                window = min(_FETCH_GZIP_WINDOW_BYTES, remaining)
+                script = (
+                    "__hermes_gz_ok=0; "
+                    "if command -v gzip >/dev/null 2>&1; then "
+                    f"__hermes_b64=$(tail -c +{offset + 1} < {quoted} | head -c {window} | gzip -c | base64 | tr -d '\\r\\n'); "
+                    f'if [ "${{#__hermes_b64}}" -le {_FETCH_GZIP_B64_MAX_BYTES} ] && [ -n "$__hermes_b64" ]; then '
+                    f"echo {marker}:gz:{window}; printf '%s\\n' \"$__hermes_b64\"; echo {marker}; __hermes_gz_ok=1; fi; fi; "
+                    f'if [ "$__hermes_gz_ok" -eq 0 ]; then echo {marker}:raw:{raw_len}; '
+                    f"tail -c +{offset + 1} < {quoted} | head -c {raw_len} | base64; echo {marker}; fi"
+                )
+            else:
+                script = (
+                    f"echo {marker}; tail -c +{offset + 1} < {quoted} | head -c {raw_len} | base64; "
+                    f"echo {marker}"
+                )
+            chunk = self._execute_lightweight(script, timeout=60)
+            if chunk.get("returncode") != 0:
                 raise FileFetchError(f"transfer of {remote_path!r} from the user's computer was cut off")
-            try:
-                data += base64.b64decode("".join(output[first + len(marker):last].split()), validate=True)
-            except (ValueError, binascii.Error) as exc:
-                raise FileFetchError(f"transfer of {remote_path!r} was corrupted in transit: {exc}") from exc
-            if len(data) != min(offset + _FETCH_CHUNK_BYTES, size):
-                raise FileFetchError(f"transfer of {remote_path!r} returned a wrong-sized chunk")
-        if prefix:
-            # An edit must not persist a splice of two same-sized versions across execs.
-            check = self.execute(
+            part, was_gzip = _parse_fetch_chunk(
+                str(chunk.get("output") or ""), marker, remote_path, raw_len, max_expected=window)
+            if was_gzip:
+                used_gzip = True
+            elif try_gzip and remaining > _FETCH_CHUNK_BYTES:
+                # gzip unavailable or data is incompressible — skip gzip on remaining chunks.
+                try_gzip = False
+            data += part
+            offset += len(part)
+        if len(data) != size:
+            raise FileFetchError(f"transfer of {remote_path!r} returned a wrong-sized payload")
+        if prefix or used_gzip:
+            # Verify full byte integrity against the remote file when splicing or decompressing.
+            check = self._execute_lightweight(
                 f"(if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi) < {quoted}",
-                timeout=60, rewrite_compound_background=False)
+                timeout=60)
             digest = str(check.get("output") or "").split()[:1]
             if check.get("returncode") != 0 or digest != [hashlib.sha256(data).hexdigest()]:
                 raise FileFetchError(f"could not verify the complete contents of {remote_path!r}")

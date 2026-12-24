@@ -87,9 +87,16 @@ def _reuse_guard_harness(
             # missing label as "<no value>".
             Result.stdout = "existing-container-id\trunning\t<no value>\n"
         elif len(cmd) > 1 and cmd[1] == "inspect":
-            # Three probes share `inspect`: mounts (cwd binds checked before reuse), image identity
-            # (must match for reuse) and network mode.
-            if "{{json .Mounts}}" in cmd:
+            # Single full `docker inspect <cid>` (or legacy `--format` probes) share mounts,
+            # image identity, and network mode.
+            if "--format" not in cmd:
+                import json as _json
+                Result.stdout = _json.dumps([{
+                    "Mounts": [],
+                    "Config": {"Image": existing_image},
+                    "HostConfig": {"NetworkMode": existing_mode},
+                }]) + "\n"
+            elif "{{json .Mounts}}" in cmd:
                 Result.stdout = "[]\n"
             else:
                 Result.stdout = f"{existing_image}\n" if ".Config.Image" in cmd[3] else f"{existing_mode}\n"
@@ -141,7 +148,7 @@ def test_reuse_skips_inspect_when_network_enabled(monkeypatch):
 
     # Default-network config never churns containers, even air-gapped ones
     # (operators may have created them via docker_extra_args).
-    assert not any(cmd[1] == "inspect" and ".HostConfig.NetworkMode" in cmd[3] for cmd in commands)
+    assert not any(cmd[1] == "inspect" and len(cmd) > 3 and ".HostConfig.NetworkMode" in cmd[3] for cmd in commands)
     assert not any(cmd[1] == "rm" for cmd in commands)
     assert not any(cmd[1] == "run" for cmd in commands)
 

@@ -958,33 +958,68 @@ def _watch_supervisor(proc) -> None:
 # An idle supervisor (nothing registered) exits this long after the set last emptied, unless a new
 # registration arrives first.
 _SUPERVISOR_IDLE_EXIT_S = 30.0
-_idle_release: Optional[threading.Timer] = None
+_idle_release_cond = threading.Condition(_supervisor_lock)
+_idle_release_thread: Optional[threading.Thread] = None
+_idle_release_deadline: Optional[float] = None
+_idle_release_wake_at: Optional[float] = None
+_idle_release_proc = None
+
+
+def _idle_release_loop() -> None:
+    """Single reusable daemon thread that closes an idle supervisor once its deadline passes.
+    Exits once idle work clears so no thread lingers after release; bursts reuse it while alive."""
+    global _idle_release_deadline, _idle_release_wake_at, _idle_release_proc, _idle_release_thread
+    with _supervisor_lock:
+        while True:
+            if _idle_release_proc is None or _idle_release_deadline is None:
+                _idle_release_wake_at = None
+                _idle_release_thread = None
+                return
+            deadline = _idle_release_deadline
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc = _idle_release_proc
+                _idle_release_proc = None
+                _idle_release_deadline = None
+                _idle_release_wake_at = None
+                _close_idle_supervisor_locked(proc)
+                if _idle_release_proc is None or _idle_release_deadline is None:
+                    _idle_release_thread = None
+                    return
+                continue
+            _idle_release_wake_at = deadline
+            _idle_release_cond.wait(timeout=remaining)
 
 
 def _release_when_idle_locked(proc) -> None:
     """Close ``proc``'s pipe once the set has stayed empty for ``_SUPERVISOR_IDLE_EXIT_S``; the caller
     holds ``_supervisor_lock``. Closing our write end is the same EOF our death sends; with an empty
     set it exits, and its waiter thread reaps it. The next registration respawns and replays."""
-    global _idle_release
+    global _idle_release_thread, _idle_release_deadline, _idle_release_proc
     _cancel_idle_release_locked()
     if _SUPERVISOR_IDLE_EXIT_S <= 0:
         _close_idle_supervisor_locked(proc)
         return
 
-    def release() -> None:
-        with _supervisor_lock:
+    if _idle_release_thread is None or not _idle_release_thread.is_alive():
+        try:
+            # health: allow HX012 -- single lazily-created reusable daemon thread sharing _supervisor_lock
+            thread = threading.Thread(target=_idle_release_loop, name="owner-death-supervisor-idle", daemon=True)
+            thread.start()
+            _idle_release_thread = thread
+        except RuntimeError:
+            # No thread for the grace (thread limit, interpreter shutdown): release at once, as before the
+            # grace existed. Losing the grace must never fail the live child this call is about.
+            _idle_release_thread = None
+            logger.debug("Could not start the supervisor idle timer; releasing it now", exc_info=True)
             _close_idle_supervisor_locked(proc)
+            return
 
-    try:
-        _idle_release = threading.Timer(_SUPERVISOR_IDLE_EXIT_S, release)
-        _idle_release.daemon = True
-        _idle_release.start()
-    except RuntimeError:
-        # No thread for the grace (thread limit, interpreter shutdown): release at once, as before the
-        # grace existed. Losing the grace must never fail the live child this call is about.
-        _idle_release = None
-        logger.debug("Could not start the supervisor idle timer; releasing it now", exc_info=True)
-        _close_idle_supervisor_locked(proc)
+    deadline = time.monotonic() + _SUPERVISOR_IDLE_EXIT_S
+    _idle_release_proc = proc
+    _idle_release_deadline = deadline
+    if _idle_release_wake_at is None or deadline < _idle_release_wake_at:
+        _idle_release_cond.notify()
 
 
 def _close_idle_supervisor_locked(proc) -> None:
@@ -997,10 +1032,9 @@ def _close_idle_supervisor_locked(proc) -> None:
 
 
 def _cancel_idle_release_locked() -> None:
-    global _idle_release
-    if _idle_release is not None:
-        _idle_release.cancel()
-        _idle_release = None
+    global _idle_release_deadline, _idle_release_proc
+    _idle_release_proc = None
+    _idle_release_deadline = None
 
 
 def _start_supervisor_locked():

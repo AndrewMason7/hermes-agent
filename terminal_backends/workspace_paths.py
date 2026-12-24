@@ -96,15 +96,18 @@ def _terminal_env_type_for_task(task_id: str = "default") -> str:
         return bound  # another machine's backend (``device``), whatever this host's config says
     try:
         from tools.terminal_tool import (
-            _cached_env_on_backend, _env_lock, _get_env_config, _planned_backends,
-            _resolve_container_task_id)
+            _cached_env_on_backend, _env_lock, _get_env_config, _resolve_container_task_id,
+            _task_backends, resolve_task_overrides)
+        from terminal_backends.backends import task_env_type  # health: allow PLC0415 -- backends imports the tools layer
+        from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- lazy like every sibling import here
 
-        from terminal_backends.hosted_scope import hosted_scope
         try:
             container_key = _resolve_container_task_id(task_id)
         except Exception:
             container_key = task_id
-        backends = _planned_backends(task_id)
+        env_config = _get_env_config()
+        overrides = resolve_task_overrides(task_id)
+        backends = _task_backends(task_env_type(env_config, overrides), overrides)
         with _env_lock:
             env = _cached_env_on_backend(container_key, backends)
             if env is None and hosted_scope() is None:  # a raw task id may name another agent's sandbox
@@ -117,22 +120,25 @@ def _terminal_env_type_for_task(task_id: str = "default") -> str:
                 return hint
             if isinstance(stamped, str) and stamped:
                 return stamped
-        return str(_get_env_config().get("env_type") or os.getenv("TERMINAL_ENV") or "local").lower()
+        return str(env_config.get("env_type") or os.getenv("TERMINAL_ENV") or "local").lower()
     except Exception:
         return str(os.getenv("TERMINAL_ENV") or "local").lower()
 
 
-def _uses_container_paths(task_id: str = "default") -> bool:
+def _uses_container_paths(task_id: str = "default", *, env_type: str | None = None) -> bool:
     from terminal_backends.hosted_scope import hosted_scope
     if hosted_scope() is not None:
         return True  # a hosted agent's paths name its sandbox: never anchored or dereferenced on this host
     # Another machine's paths (``device``) are never anchored or dereferenced here either.
+    if env_type is not None:
+        return env_type == "device" or _is_container_backend(env_type)
     return _bound_env_type(task_id) is not None or _is_container_backend(_terminal_env_type_for_task(task_id))
 
 
 def container_backend_for_task(task_id: str = "default") -> str | None:
     """The task's backend name when its file paths belong to a container, else None."""
-    return _terminal_env_type_for_task(task_id) if _uses_container_paths(task_id) else None
+    env_type = _terminal_env_type_for_task(task_id)
+    return env_type if _uses_container_paths(task_id, env_type=env_type) else None
 
 
 def _normalize_without_host_deref(path: str | Path | PurePosixPath) -> PurePosixPath:
@@ -325,7 +331,8 @@ def _ssh_path_escapes_home(resolved: str) -> bool:
 
 
 def _resolve_base_dir(
-    task_id: str = "default", *, container_paths: bool | None = None) -> Path | PurePosixPath:
+    task_id: str = "default", *, container_paths: bool | None = None, env_type: str | None = None,
+) -> Path | PurePosixPath:
     """Return the ABSOLUTE base directory for resolving relative paths:
     ``_authoritative_workspace_root``, else the process cwd as a last resort.
 
@@ -333,9 +340,10 @@ def _resolve_base_dir(
     already ruled SSH out).
     """
     if container_paths is None:
-        if _terminal_env_type_for_task(task_id) == "ssh":
+        resolved_env = _terminal_env_type_for_task(task_id) if env_type is None else env_type
+        if resolved_env == "ssh":
             return _resolve_ssh_path(".", task_id)
-        container_paths = _uses_container_paths(task_id)
+        container_paths = _uses_container_paths(task_id, env_type=resolved_env)
     root = _authoritative_workspace_root(task_id) or (_container_default_cwd(task_id) if container_paths else None)
     from terminal_backends.hosted_scope import hosted_scope
     if hosted_scope() is not None:
@@ -382,15 +390,17 @@ def _container_default_cwd(task_id: str = "default") -> str | None:
 def _resolve_path_for_task(filepath: str, task_id: str = "default") -> Path | PurePosixPath:
     """Resolve *filepath* against the task's absolute base directory
     (absolute inputs are returned resolved-but-unanchored)."""
-    if _terminal_env_type_for_task(task_id) == "ssh":
+    env_type = _terminal_env_type_for_task(task_id)
+    if env_type == "ssh":
         return _resolve_ssh_path(filepath, task_id)
     if (route := _device_route(task_id)) is not None:
         from tools.terminal_tool import tool_session_cwd  # health: allow PLC0415 -- lazy like every tools.* import here
         from tools.user_device.paths import device_path  # health: allow PLC0415 -- lazy like every tools.* import here
         return device_path(filepath, route.descriptor, tool_session_cwd(task_id))
-    container_paths = _uses_container_paths(task_id)
+    container_paths = _uses_container_paths(task_id, env_type=env_type)
     return _anchor(_host_text(filepath, container_paths, task_id),
-                   lambda: _resolve_base_dir(task_id, container_paths=container_paths), container_paths)
+                   lambda: _resolve_base_dir(task_id, container_paths=container_paths, env_type=env_type),
+                   container_paths)
 
 
 def _resolve_entry_for_task(filepath: str, task_id: str = "default") -> Path | PurePosixPath:
@@ -412,7 +422,8 @@ def _path_resolution_warning(filepath: str, resolved: Path | PurePosixPath, task
     try:
         if _device_route(task_id) is not None:
             return None  # resolved against the device task's own directory, its only workspace
-        if _terminal_env_type_for_task(task_id) == "ssh":
+        env_type = _terminal_env_type_for_task(task_id)
+        if env_type == "ssh":
             if filepath.startswith("~") or posixpath.isabs(filepath):
                 return None
             root = _resolve_ssh_path(".", task_id)
@@ -422,7 +433,7 @@ def _path_resolution_warning(filepath: str, resolved: Path | PurePosixPath, task
             workspace_root = _authoritative_workspace_root(task_id)
             if not workspace_root:
                 return None
-            if _uses_container_paths(task_id):
+            if _uses_container_paths(task_id, env_type=env_type):
                 root = _normalize_without_host_deref(Path(_expand_tilde(workspace_root, task_id)))
             else:
                 root = Path(_expand_tilde(workspace_root)).resolve()

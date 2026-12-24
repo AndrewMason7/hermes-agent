@@ -201,6 +201,8 @@ class ProcessSession:
     _pty: Any = field(default=None, repr=False)  # ptyprocess handle (use_pty=True)
     _owned_pgid: Optional[int] = field(default=None, repr=False)  # see ProcessOwnershipMixin
     _retained_result: bool = field(default=False, repr=False)
+    _redacted_command_cache: Optional[tuple[str, str]] = field(default=None, repr=False)
+    _saved_receipt_key: Optional[tuple] = field(default=None, repr=False)
 
     def __post_init__(self):
         # A session built without an explicit owner is owned by its own task, so ownership checks compare
@@ -282,6 +284,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self._running: dict[str, ProcessSession] = {}
         self._finished: dict[str, ProcessSession] = {}
         self._lock = threading.Lock()
+        self._checkpoint_lock = threading.Lock()
         # Side-channel for check_interval watchers (gateway reads after agent run)
         self.pending_watchers: list[dict[str, Any]] = []
         # Unified queue for all background events (distinguished by "type"); the CLI
@@ -748,7 +751,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             self._running[session.id] = session
         self._write_checkpoint()
 
-    def _spawn_local_pty(self, session: ProcessSession, safe_command: str, env_vars: dict) -> ProcessSession:
+    def _spawn_local_pty(self, session: ProcessSession, safe_command: str, env_vars: dict, *, spawn_env: Optional[dict] = None) -> ProcessSession:
         """PTY spawn for interactive CLI tools (Codex, Claude Code, REPLs).
         Raises ImportError when no PTY backend is installed and re-raises any spawn
         failure; ``spawn_local`` falls back to pipe mode in both cases."""
@@ -757,7 +760,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         else:
             from ptyprocess import PtyProcess as _PtyProcessCls
         pty_argv = self._scope_argv(session, safe_command, session.id, "PTY")
-        pty_env = self._spawn_env(env_vars)
+        pty_env = dict(spawn_env) if spawn_env is not None else self._spawn_env(env_vars)
         if session.systemd_unit:
             pty_env = systemd_user_bus_env(pty_env)
         # A PTY is a real TTY, so pager-happy tools (git log/diff, man) WILL page and
@@ -783,7 +786,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # the rewriter makes it ``A && { B & }`` (#68915). Lazy: terminal_tool imports this module.
         from terminal_backends.sudo import _rewrite_compound_background as _rewrite_bg
 
-        safe_command = _append_dropped_path_entries(_rewrite_bg(command), self._spawn_env(env_vars).get("PATH", "") if restore_login_path else "")
+        spawn_env = self._spawn_env(env_vars)
+        safe_command = _append_dropped_path_entries(_rewrite_bg(command), spawn_env.get("PATH", "") if restore_login_path else "")
         session = self._new_session(command, task_id, owner_task_id, session_key, _resolve_safe_cwd(cwd or os.getcwd()),
                                     persist_on_release=persist_on_release)
         pty_scope_attempted = False
@@ -791,7 +795,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         log = worker_output_log(session.id)
         if use_pty and log is None:
             try:
-                return self._spawn_local_pty(session, safe_command, env_vars)
+                return self._spawn_local_pty(session, safe_command, env_vars, spawn_env=spawn_env)
             except ImportError:
                 session.pty_fallback = "the PTY library (ptyprocess/pywinpty) is not installed"
                 logger.warning("ptyprocess not installed, falling back to pipe mode")
@@ -811,7 +815,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         unit_suffix = f"{session.id}-pipe-fallback" if pty_scope_attempted else session.id
         spawn_argv = self._scope_argv(session, record_exit_command(log, safe_command) if log else safe_command,
                                       unit_suffix, "Local")
-        spawn_env = self._spawn_env(env_vars)
         if session.systemd_unit:
             spawn_env = systemd_user_bus_env(spawn_env)
         # start_new_session is REQUIRED with systemd-run --scope too: the scope does not
@@ -1123,32 +1126,37 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self._move_to_finished(session)
         return recorded
 
+    @staticmethod
+    def _receipt_key(session: ProcessSession) -> tuple:
+        return (session.exit_code, session.completion_reason, session.termination_source, session.notify_on_complete)
+
+    def _persist_receipt(self, session: ProcessSession) -> None:
+        key = self._receipt_key(session)
+        save_completed_result(session)
+        session._saved_receipt_key = key
+
     def _move_to_finished(self, session: ProcessSession) -> bool:
-        """Move a session from running to finished.
-        Idempotent: kill_process() and the reader thread can both call this; only
-        the FIRST move enqueues the completion notification, so no duplicates.
-        Returns True when this call is the one that persisted the session."""
+        """Move a session from running to finished (idempotent); only the first move publishes."""
         with self._lock:
-            was_running = session.id in self._running
-            # Read under the lock: arm_completion_notice flips the flag under it, so a spawn that
-            # races this exit either lands before it (published here) or after (published there).
+            was_running = session.id in self._running and not session._finish_claimed
             publish = was_running and session.notify_on_complete
             if was_running:
                 session._finish_claimed = True
                 session.exited_at = time.time()
-                # Keep the session tracked until its result is durable. A finite
-                # parent must not observe completion and exit during this write.
-                save_completed_result(session)
-                self._running.pop(session.id)
-            self._finished[session.id] = session
+            elif session.id not in self._running:
+                self._finished[session.id] = session
+        if was_running:
+            # Keep tracked in _running until durable (finite parents), with _lock released.
+            try:
+                self._persist_receipt(session)
+            finally:
+                with self._lock:
+                    self._running.pop(session.id, None)
+                    self._finished[session.id] = session
         self._release_job_group(session)
-        # Publishing closes the handles early: holding them until TTL pruning can exhaust the gateway's FDs. Finished
-        # sessions read ``output_buffer``; a POSIX pipe reader still reading (kill, reconcile) may drop its unread tail.
         try:
-            self._publish_finished(session, publish)
+            self._publish_finished(session, publish, write_checkpoint=was_running)
         finally:
-            # The owner releases waiters only after its notice is queued (or its publish
-            # failed, so a waiter never parks forever). A duplicate leaves the event to it.
             if was_running or not session._finish_claimed:
                 session._completion_event.set()
         return was_running
@@ -1161,12 +1169,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             session.notify_on_complete = True
             exited_first = session._finish_claimed
         if exited_first:
-            save_completed_result(session)
+            self._persist_receipt(session)
             self._queue_completion(session)
 
-    def _publish_finished(self, session: ProcessSession, publish_completion: bool) -> None:
+    def _publish_finished(self, session: ProcessSession, publish_completion: bool, *, write_checkpoint: bool = True) -> None:
         self._release_finished_handles(session)
-        self._write_checkpoint()
+        if write_checkpoint:
+            self._write_checkpoint()
         if publish_completion and session.notify_on_complete:
             self._queue_completion(session)
 
@@ -1645,14 +1654,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         if session is None:
             return _not_found(session_id)
         if session.exited:
-            # A double-forked descendant may still be alive in the systemd scope even
-            # though the main process exited — stop the scope to reap survivors.
-            # See #70716.
-            # If the worker was spawned in its own systemd scope (#70716), stop the entire unit to reap any
-            # double-forked descendants that were reparented inside the scope and survived the PID signal
-            # above (reviewer gap #2). ``systemctl --user stop`` sends SIGTERM to every process in the
-            # cgroup and escalates to SIGKILL after TimeoutStopSec. This is additive — the PID-based kill
-            # above already handled the main process; this catches stragglers.
+            # Stop the systemd scope (#70716) to reap any double-forked descendants.
             scope_stopped = self._stop_scope(session)
             with session._lock:
                 result = self._exit_snapshot(session, "already_exited")
@@ -1717,13 +1719,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 session.exit_code = -15  # SIGTERM
                 session.completion_reason = "killed"
                 session.termination_source = source
-            # The reader thread can finalise the session while the signal path
-            # blocks in the SIGKILL grace window: its ``save_completed_result``
-            # then persists this kill as a plain ``exited``. Re-write the receipt
-            # so the durable record matches what the caller was told.
-            if not self._move_to_finished(session):
-                save_completed_result(session)
-            self._write_checkpoint()
+            # Rewrite the receipt only if the reader won with a different outcome;
+            # _move_to_finished already writes the checkpoint when removing from _running.
+            if not self._move_to_finished(session) and session._saved_receipt_key != self._receipt_key(session):
+                self._persist_receipt(session)
             return {
                 "status": "killed", "session_id": session.id, "completion_reason": session.completion_reason,
                 "termination_source": session.termination_source, **output}
@@ -1782,10 +1781,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             self._terminate_host_pid(session.pid)
         else:
             return {
-                # Reject non-positive timeouts — the schema declares minimum=1, but not every caller
-                # enforces schemas before dispatch. timeout=0 is falsy, so without this guard it silently
-                # fell through (`0 or max_timeout`) to the DEFAULT wait instead of erroring. Salvaged from
-                # PR #60004 (credit @isheng-eqi).
                 "status": "error",
                 "error": "Recovered process cannot be killed after restart because "
                          "its original runtime handle is no longer available",

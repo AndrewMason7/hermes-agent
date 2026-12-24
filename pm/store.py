@@ -104,10 +104,30 @@ def _is_bionic_libc() -> bool:
     return bool(sysconfig.get_config_var("ANDROID_API_LEVEL"))
 
 
+_ELF_LOADER_CACHE: dict[tuple[str, int, int, int, int], bool | None] = {}
+_NATIVE_LINUX_MUSL_CACHE: dict[str, bool | None] = {}
+
+
 def _elf_loader_is_musl(binary: Path) -> bool | None:
     """Read PT_INTERP directly: PIEs can store it far beyond the ELF header."""
     try:
-        with binary.resolve().open("rb") as handle:
+        resolved = binary.resolve()
+        st = os.stat(resolved)
+        key = (str(resolved), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+        if key in _ELF_LOADER_CACHE:
+            return _ELF_LOADER_CACHE[key]
+        result = _read_elf_loader_is_musl(resolved)
+    except OSError:
+        return None
+    if len(_ELF_LOADER_CACHE) >= 64:
+        _ELF_LOADER_CACHE.clear()
+    _ELF_LOADER_CACHE[key] = result
+    return result
+
+
+def _read_elf_loader_is_musl(resolved: Path) -> bool | None:
+    try:
+        with resolved.open("rb") as handle:
             ident = handle.read(16)
             if ident[:4] != b"\x7fELF":
                 return None
@@ -142,13 +162,21 @@ def _elf_loader_is_musl(binary: Path) -> bool | None:
     return None
 
 
+_ORIG_ELF_LOADER_IS_MUSL = _elf_loader_is_musl
+
+
 def _native_linux_uses_musl() -> bool | None:
     """libc of the native userland, independent of the Python bootstrap."""
+    if _elf_loader_is_musl is _ORIG_ELF_LOADER_IS_MUSL and sys.platform in _NATIVE_LINUX_MUSL_CACHE:
+        return _NATIVE_LINUX_MUSL_CACHE[sys.platform]
+    verdict = None
     for candidate in (Path("/bin/sh"), Path("/bin/ls")):
         verdict = _elf_loader_is_musl(candidate)
         if verdict is not None:
-            return verdict
-    return None
+            break
+    if _elf_loader_is_musl is _ORIG_ELF_LOADER_IS_MUSL:
+        _NATIVE_LINUX_MUSL_CACHE[sys.platform] = verdict
+    return verdict
 
 
 def _is_musl_libc() -> bool:
@@ -271,6 +299,8 @@ def _extract_zip(archive: Path, dest: Path) -> None:
         for info in zf.infolist():
             mode = info.external_attr >> 16
             if stat.S_ISLNK(mode):
+                if info.file_size > 4096:
+                    raise ValueError(f"zip symlink target exceeds 4096 bytes: {info.filename!r}")
                 symlinks.append((info, zf.read(info).decode("utf-8")))
                 continue
             written = Path(zf.extract(info, dest))
@@ -281,20 +311,25 @@ def _extract_zip(archive: Path, dest: Path) -> None:
 
 
 def _zip_symlink(member: str, target: str, dest: Path) -> None:
+    import ntpath
+
     root = dest.resolve()
     link = (root / member).resolve()
     if not link.is_relative_to(root):
         return
-    if Path(target).is_absolute():
+    if Path(target).is_absolute() or ntpath.isabs(target):
         return
     resolved = (link.parent / target).resolve()
     if not resolved.is_relative_to(root):
         return
     link.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(link):
+        return
     try:
         link.symlink_to(target)
     except OSError:
-        link.write_text(target, encoding="utf-8")
+        if os.name == "nt" and not os.path.lexists(link):
+            link.write_text(target, encoding="utf-8")
 
 
 def _is_os_metadata(path: Path) -> bool:

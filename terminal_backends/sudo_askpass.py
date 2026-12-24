@@ -208,7 +208,9 @@ def _option_words_carry_own_input(words: list[str]) -> bool:
     return False
 
 
-def has_own_stdin_or_askpass(command: str | None) -> bool:
+def has_own_stdin_or_askpass(
+    command: str | None, *, _counted: tuple[int, list[list[str]]] | None = None
+) -> bool:
     """True when any counted sudo already carries its own stdin or askpass option.
 
     Single-letter clusters count (``-nS``); values of value-taking options are skipped
@@ -218,10 +220,13 @@ def has_own_stdin_or_askpass(command: str | None) -> bool:
     if not command:
         return False
     # [0] is the sudo word, [1] the added option word.
-    return any(_option_words_carry_own_input(words[2:]) for words in _counted_sudo_words(command)[1])
+    counted = _counted if _counted is not None else _counted_sudo_words(command)
+    return any(_option_words_carry_own_input(words[2:]) for words in counted[1])
 
 
-def _counted_sudo_words(command: str) -> tuple[int, list[list[str]]]:
+def _counted_sudo_words(
+    command: str, *, _marked: tuple[str, int] | None = None
+) -> tuple[int, list[list[str]]]:
     """``(count, word lists)``: the words of each counted sudo after the askpass marker.
 
     Each counted sudo reads ``<prefix><sudo word> -A <its options...>`` once marked. Text that
@@ -229,7 +234,7 @@ def _counted_sudo_words(command: str) -> tuple[int, list[list[str]]]:
     """
     from terminal_backends.sudo import _rewrite_real_sudo_invocations, _scan_shell
 
-    marked, count = _rewrite_real_sudo_invocations(command, askpass=True)
+    marked, count = _marked if _marked is not None else _rewrite_real_sudo_invocations(command, askpass=True)
     if not count:
         return 0, []
     lists: list[list[str]] = []
@@ -248,7 +253,9 @@ def _counted_sudo_words(command: str) -> tuple[int, list[list[str]]]:
     return count, lists
 
 
-def sudo_command_words(command: str | None) -> tuple[str, ...] | None:
+def sudo_command_words(
+    command: str | None, *, _counted: tuple[int, list[list[str]]] | None = None
+) -> tuple[str, ...] | None:
     """The distinct sudo command words of the counted invocations, as written in *command*.
 
     These are the words ``build_prologue`` checks for ``-A`` support, so the check runs the same
@@ -260,7 +267,7 @@ def sudo_command_words(command: str | None) -> tuple[str, ...] | None:
     """
     if not command:
         return None
-    count, lists = _counted_sudo_words(command)
+    count, lists = _counted if _counted is not None else _counted_sudo_words(command)
     if not count or len(lists) != count or not all(lists):
         return None
     words: list[str] = []
@@ -273,7 +280,9 @@ def sudo_command_words(command: str | None) -> tuple[str, ...] | None:
     return tuple(words)
 
 
-def has_background_sudo(command: str | None) -> bool:
+def has_background_sudo(
+    command: str | None, *, _marked: tuple[str, int] | None = None
+) -> bool:
     """True when a counted sudo may still ask after the command's shell has exited.
 
     That is a counted sudo followed by a background ``&`` in the same list, or one inside a
@@ -286,7 +295,7 @@ def has_background_sudo(command: str | None) -> bool:
 
     if not command:
         return False
-    marked, count = _rewrite_real_sudo_invocations(command, askpass=True)
+    marked, count = _marked if _marked is not None else _rewrite_real_sudo_invocations(command, askpass=True)
     if not count:
         return False
     events = list(_scan_shell(marked))

@@ -108,7 +108,10 @@ _BOOTSTRAP_TOKEN_ENV_KNOWN: dict[str, frozenset[str]] = {}
 _BOOTSTRAP_TOKEN_ENV_LOCK = threading.Lock()
 
 
-def _bootstrap_token_env_now() -> frozenset[str]:
+_UNSET = object()
+
+
+def _bootstrap_token_env_now(_raw: Any = _UNSET) -> frozenset[str]:
     """:func:`_secret_source_bootstrap_env` at call time with the bound profile's ``secrets:`` config,
     upper-folded. Built-in sources register while this module imports, so the frozen sets
     (``_ALWAYS_STRIP_KEYS``, ``_HERMES_PROVIDER_ENV_BLOCKLIST``) carry their default names; a plugin source registers during plugin discovery, after those sets
@@ -116,7 +119,7 @@ def _bootstrap_token_env_now() -> frozenset[str]:
     read, the names this home already withheld stay withheld (per home, as
     :func:`_home_declared_key_env` keeps its names) instead of turning ordinary."""
     with _BOOTSTRAP_TOKEN_ENV_LOCK:
-        raw = read_raw_config_readonly()
+        raw = read_raw_config_readonly() if _raw is _UNSET else _raw
         failed = isinstance(raw, FailedConfigRead)
         if failed:
             raw = _raw_config_behind_effective()
@@ -129,11 +132,16 @@ def _bootstrap_token_env_now() -> frozenset[str]:
         return names
 
 
-def _per_call_secret_env() -> frozenset[str]:
+def _per_call_secret_env(_raw: Any = _UNSET) -> frozenset[str]:
     """The upper-folded names :func:`_is_provider_env_blocklisted` cannot know at import: the bound
     profile's adapter secrets and config-declared key holders, and every registered secret source's
     bootstrap token. Loops build it once per env and pass it as ``_registered``."""
-    return _registered_adapter_secret_env() | _home_declared_key_env() | _bootstrap_token_env_now()
+    raw = read_raw_config_readonly() if _raw is _UNSET else _raw
+    return (
+        _registered_adapter_secret_env()
+        | _home_declared_key_env(_raw=raw)
+        | _bootstrap_token_env_now(_raw=raw)
+    )
 
 
 def _left_core_env(*, secrets_only: bool) -> frozenset:
@@ -266,7 +274,7 @@ def _registered_adapter_secret_env() -> frozenset:
 _HOME_DECLARED_KEY_ENV_CACHE: dict[str, tuple] = {}
 
 
-def _home_declared_key_env() -> frozenset:
+def _home_declared_key_env(_raw: Any = _UNSET) -> frozenset:
     """Env names the bound profile's config.yaml points a credential at, upper-folded: pointer
     fields (``key_env``, ``api_key_env``, ``keyEnv``, ... :func:`_config_declared_key_envs`) and
     ``${VAR}`` refs in credential fields (:func:`_config_credential_env_refs`), ``mcp_servers``
@@ -285,7 +293,7 @@ def _home_declared_key_env() -> frozenset:
     from hermes_constants import hermes_home_key
 
     key = hermes_home_key()
-    raw = read_raw_config_readonly()
+    raw = read_raw_config_readonly() if _raw is _UNSET else _raw
     cached = _HOME_DECLARED_KEY_ENV_CACHE.get(key)
     if cached is None or cached[0] is not raw:
         failed = isinstance(raw, FailedConfigRead)

@@ -731,9 +731,56 @@ def _store_snapshot() -> tuple[tuple[Path, ...], dict[Path, Facts]]:
     return roots, {primary: _facts()}
 
 
-def env_for(*names: str, base_env: Optional[dict] = None) -> dict[str, str]:
-    """Composed env of already-installed packages only. Never installs,
-    never raises on missing packages — they contribute nothing."""
+def _file_sig(path: str | Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+
+
+_ORIG_LOCKFILE = _lockfile
+_ORIG_FACTS = _facts
+_ORIG_INSTALLED_LOCATION = _installed_location
+_ORIG_STORE_SNAPSHOT = _store_snapshot
+_ORIG_CURRENT_TARGET = current_target
+_STORE_PATH_DIRS_CACHE: dict[tuple, list[str]] = {}
+_ENV_DIFFS_CACHE: dict[tuple, tuple[dict, ...]] = {}
+
+
+def clear_install_caches() -> None:
+    """Clear cached store PATH dirs and package env diffs."""
+    _STORE_PATH_DIRS_CACHE.clear()
+    _ENV_DIFFS_CACHE.clear()
+
+
+def _pm_cache_key() -> tuple | None:
+    if (
+        _lockfile is not _ORIG_LOCKFILE
+        or _facts is not _ORIG_FACTS
+        or _installed_location is not _ORIG_INSTALLED_LOCATION
+        or _store_snapshot is not _ORIG_STORE_SNAPSHOT
+        or current_target is not _ORIG_CURRENT_TARGET
+    ):
+        return None
+    primary = paths.store_root()
+    writable = paths.writable_store_root()
+    lock_path = paths.lockfile_path()
+    primary_facts = paths.facts_path()
+    return (
+        str(primary),
+        str(writable),
+        current_target(),
+        str(lock_path),
+        _file_sig(lock_path),
+        str(primary_facts),
+        _file_sig(primary_facts),
+        _file_sig(writable / "facts.json") if writable != primary else None,
+        _file_sig(primary.parent / "manifest.json"),
+    )
+
+
+def _env_diffs_for(names: tuple[str, ...]) -> list[dict]:
     lockfile = _lockfile()
     target = current_target()
     known = []
@@ -749,14 +796,31 @@ def env_for(*names: str, base_env: Optional[dict] = None) -> dict[str, str]:
     # repeat would put node's bundled npm ahead of the pinned one on PATH.
     packages = [package for package in walk(known) if not package.internal]
     if not packages:
-        return compose_env(diffs, base=base_env)
+        return diffs
     roots, root_facts = _store_snapshot()
     for package in packages:
         location = _installed_location(package, lockfile, target, roots=roots, root_facts=root_facts)
         if location:
             facts, store = location
             diffs.append(facts.env_for(package.name, store.root))
-    return compose_env(diffs, base=base_env)
+    return diffs
+
+
+def env_for(*names: str, base_env: Optional[dict] = None) -> dict[str, str]:
+    """Composed env of already-installed packages only. Never installs,
+    never raises on missing packages — they contribute nothing."""
+    key = _pm_cache_key()
+    if key is not None:
+        cache_key = (names, key)
+        cached = _ENV_DIFFS_CACHE.get(cache_key)
+        if cached is not None:
+            return compose_env(list(cached), base=base_env)
+        diffs = _env_diffs_for(names)
+        if len(_ENV_DIFFS_CACHE) >= 64:
+            _ENV_DIFFS_CACHE.clear()
+        _ENV_DIFFS_CACHE[cache_key] = tuple(diffs)
+        return compose_env(diffs, base=base_env)
+    return compose_env(_env_diffs_for(names), base=base_env)
 
 
 def _runtime_state_matches(fact: dict, stamp: str, *, project_root: Path | None = None) -> bool:
@@ -1270,15 +1334,7 @@ def _dependents_first(names: list[str]) -> list[str]:
     return order
 
 
-def _store_path_dirs() -> list[str]:
-    """Composed PATH dirs of all installed (non-internal, on_path) store
-    packages, each package ahead of its dependencies (``_dependents_first``),
-    deduped. Includes optional packages that are
-    *installed* (facts say so) — an installed git/gh must be on PATH even
-    though it's not in the root closure. A package whose dependency chain is
-    not fully installed contributes nothing: store npm over a missing store
-    node would run the user's node, a partial toolchain. Never installs."""
-
+def _compute_store_path_dirs() -> list[str]:
     lockfile = _lockfile()
     target = current_target()
     # Resolved once per call, not once per package: each resolution walks the install stamp and
@@ -1319,6 +1375,31 @@ def _store_path_dirs() -> list[str]:
             if directory and native(directory) not in dirs:
                 dirs.append(native(directory))
     return dirs
+
+
+def _store_path_dirs() -> list[str]:
+    """Composed PATH dirs of all installed (non-internal, on_path) store
+    packages, each package ahead of its dependencies (``_dependents_first``),
+    deduped. Includes optional packages that are
+    *installed* (facts say so) — an installed git/gh must be on PATH even
+    though it's not in the root closure. A package whose dependency chain is
+    not fully installed contributes nothing: store npm over a missing store
+    node would run the user's node, a partial toolchain. Never installs."""
+    key = _pm_cache_key()
+    if key is not None:
+        cached = _STORE_PATH_DIRS_CACHE.get(key)
+        if cached is not None:
+            return list(cached)
+        dirs = _compute_store_path_dirs()
+        if len(_STORE_PATH_DIRS_CACHE) >= 64:
+            _STORE_PATH_DIRS_CACHE.clear()
+        _STORE_PATH_DIRS_CACHE[key] = list(dirs)
+        return dirs
+    return _compute_store_path_dirs()
+
+
+_ORIG_STORE_PATH_DIRS = _store_path_dirs
+_ORIG_ENV_FOR = env_for
 
 
 def activate(*, allow_incomplete: bool = False, venv_current: bool | None = None) -> list[str]:

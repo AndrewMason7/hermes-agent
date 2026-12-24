@@ -12,7 +12,9 @@ import platform
 import sys
 from pathlib import Path
 
+from hermes_cli._startup_fast import project_root_str
 from hermes_constants import profile_layout_root
+from pm import environments as pm_env
 from terminal_backends.local_env_policy import _ACTIVE_VENV_MARKER_VARS
 
 _IS_WINDOWS = platform.system() == "Windows"
@@ -71,17 +73,68 @@ def _build_hermes_repo_root_aliases(
     return tuple(aliases)
 
 
+def _file_sig(path: str | Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+
+
+_RUNTIME_VENV_CACHE: dict[tuple, tuple[Path | None, tuple[int, int, int, int] | None]] = {}
+
+
+def clear_runtime_venv_cache() -> None:
+    """Clear the cached validated runtime venv lookup."""
+    _RUNTIME_VENV_CACHE.clear()
+
+
 def _validated_runtime_venv(env: dict) -> Path | None:
     """Producer-owned runtime venv, or None: PM's committed generation, else a sealed
     payload's shipped venv (its interpreter is not a venv, so ``_in_venv`` misses it),
     else VIRTUAL_ENV. The variable alone is not provenance (users carry unrelated
     venvs): require the legacy Windows base-Python producer's exact ``<repo>/venv``
     layout AND a real ``pyvenv.cfg``."""
-    from pm.environments import payload_venv, runtime_facts_path, selected_venv
+    root_str = project_root_str()
+    root = Path(root_str)
+    cacheable = (
+        pm_env.payload_venv is pm_env._ORIG_PAYLOAD_VENV
+        and pm_env.runtime_facts_path is pm_env._ORIG_RUNTIME_FACTS_PATH
+        and pm_env.selected_venv is pm_env._ORIG_SELECTED_VENV
+        and pm_env.install_state_dir is pm_env._ORIG_INSTALL_STATE_DIR
+    )
+    facts_path = pm_env.runtime_facts_path(root)
+    if not cacheable:
+        return _compute_validated_runtime_venv(
+            env, root, facts_path, pm_env.payload_venv, pm_env.selected_venv)
+    virtual_env = str(env.get("VIRTUAL_ENV") or "")
+    aliases = tuple(str(a) for a in _state()._hermes_repo_root_aliases)
+    key = (
+        root_str,
+        virtual_env,
+        aliases,
+        _file_sig(facts_path),
+        _file_sig(root.parent / "manifest.json"),
+        _file_sig(root / "manifest.json"),
+    )
+    cached = _RUNTIME_VENV_CACHE.get(key)
+    if cached is not None:
+        result, cfg_sig = cached
+        if result is None or _file_sig(result / "pyvenv.cfg") == cfg_sig:
+            return result
+    result = _compute_validated_runtime_venv(
+        env, root, facts_path, pm_env.payload_venv, pm_env.selected_venv)
+    cfg_sig = _file_sig(result / "pyvenv.cfg") if result is not None else None
+    if len(_RUNTIME_VENV_CACHE) >= 32:
+        _RUNTIME_VENV_CACHE.clear()
+    _RUNTIME_VENV_CACHE[key] = (result, cfg_sig)
+    return result
 
-    from hermes_cli._startup_fast import project_root_str
-    root = Path(project_root_str())
-    if runtime_facts_path(root).is_file():
+
+def _compute_validated_runtime_venv(
+    env: dict, root: Path, facts_path: Path, payload_venv, selected_venv,
+) -> Path | None:
+    if facts_path.is_file():
         return selected_venv(root)
     try:
         shipped = payload_venv(root)
@@ -93,7 +146,7 @@ def _validated_runtime_venv(env: dict) -> Path | None:
         return shipped
     candidate = Path(env.get("VIRTUAL_ENV") or "")
     if not env.get("VIRTUAL_ENV") or not any(
-            _same_path(candidate, root / "venv") for root in _state()._hermes_repo_root_aliases):
+            _same_path(candidate, r / "venv") for r in _state()._hermes_repo_root_aliases):
         return None
     try:
         return candidate if (candidate / "pyvenv.cfg").is_file() else None

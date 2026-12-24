@@ -1,11 +1,13 @@
 """Local execution environment — spawn-per-call with session snapshot."""
 
 import contextlib
+import contextvars
 import logging
 import ntpath
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -16,7 +18,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from agent.runtime_cwd import process_cwd
@@ -47,10 +49,14 @@ from terminal_backends.plugin_secret_env import plugin_secret_env
 from terminal_backends.local_pythonpath import (
     _build_hermes_repo_root_aliases, _strip_hermes_owned_pythonpath_and_runtime_markers)
 from terminal_backends.environment_session_env import (
-    _secret_fd_token, _secret_gen_token, _secret_restore_token, _secret_src_token)
-from terminal_backends.local_secret_handoff import SecretHandoff, profile_secret_names
+    _secret_fd_token, _secret_gen_token, _secret_restore_token, _secret_src_token,
+    _wrap_command_script)
+from terminal_backends.local_secret_handoff import (
+    SecretHandoff, _file_generation, profile_secret_names)
 from hermes_cli._startup_fast import project_root_str
+from hermes_cli.config import read_raw_config_readonly
 from hermes_cli.profile_env import is_global_env, is_process_home, load_env_file
+from terminal_backends import env_passthrough as _ep_mod
 
 
 _IS_WINDOWS = platform.system() == "Windows"
@@ -327,6 +333,40 @@ def _inject_session_context_env(env: dict) -> None:
                 env[name] = value
 
 
+@dataclass
+class _CommandPolicyBundle:
+    """Per-command security policy snapshot so config/plugin/passthrough reads run once."""
+    bootstrap_tokens: frozenset[str]
+    declared_key_env: frozenset[str]
+    per_call_secrets: frozenset[str]
+    plugin_strip_keys: frozenset[str]
+    plugin_strip_folded: frozenset[str]
+    plugin_secrets: frozenset[str]
+    passthrough_candidates: frozenset[str]
+    excluded_by_env: dict[int, tuple[str, ...]] = field(default_factory=dict)
+
+
+_ACTIVE_POLICY_BUNDLE: contextvars.ContextVar[_CommandPolicyBundle | None] = contextvars.ContextVar(
+    "_hermes_local_policy_bundle", default=None)
+
+
+def _build_command_policy_bundle() -> _CommandPolicyBundle:
+    raw = read_raw_config_readonly()
+    bootstrap = _bootstrap_token_env_now(_raw=raw)
+    declared = _home_declared_key_env(_raw=raw)
+    per_call = _registered_adapter_secret_env() | declared | bootstrap
+    strip_keys = _plugin_terminal_env_strip_keys()
+    return _CommandPolicyBundle(
+        bootstrap_tokens=bootstrap,
+        declared_key_env=declared,
+        per_call_secrets=per_call,
+        plugin_strip_keys=strip_keys,
+        plugin_strip_folded=frozenset(k.upper() for k in strip_keys),
+        plugin_secrets=plugin_secret_env(),
+        passthrough_candidates=_ep_mod._snapshot_passthrough_candidates(),
+    )
+
+
 def _filter_secret_env(
     items: Mapping[str, str], out: dict, *, unwrap_force: bool,
     plugin_strip: frozenset = frozenset()) -> None:
@@ -335,14 +375,21 @@ def _filter_secret_env(
     dropped. Blocklisted names survive only via env_passthrough registration or as
     context-entitled first-party ``BUZZ_*`` vars; the latter are used directly, never
     scope-resolved (UnscopedSecretError under multiplex)."""
-    try:
-        from terminal_backends.env_passthrough import is_env_passthrough, resolve_passthrough_value
-    except Exception:
-        is_env_passthrough, resolve_passthrough_value = (lambda _: False), (lambda _n, fb: fb)
-    plugin_strip_folded = frozenset(k.upper() for k in plugin_strip)
-    registered = _per_call_secret_env()
+    bundle = _ACTIVE_POLICY_BUNDLE.get()
+    is_env_passthrough = _ep_mod.is_env_passthrough
+    resolve_passthrough_value = _ep_mod.resolve_passthrough_value
+    use_fast_allowlist = is_env_passthrough is _ep_mod._ORIG_IS_ENV_PASSTHROUGH
+    candidates = (
+        (bundle.passthrough_candidates if bundle is not None else _ep_mod._snapshot_passthrough_candidates())
+        if use_fast_allowlist else frozenset()
+    )
+    if bundle is not None and plugin_strip is bundle.plugin_strip_keys:
+        plugin_strip_folded = bundle.plugin_strip_folded
+    else:
+        plugin_strip_folded = frozenset(k.upper() for k in plugin_strip)
+    registered = bundle.per_call_secrets if bundle is not None else _per_call_secret_env()
     # Exact names only (no numbered siblings); unlike provider keys, env_passthrough may register them.
-    plugin_secrets = plugin_secret_env()
+    plugin_secrets = bundle.plugin_secrets if bundle is not None else plugin_secret_env()
     for key, value in items.items():
         if key.startswith(_HERMES_PROVIDER_ENV_FORCE_PREFIX):
             if not unwrap_force:
@@ -354,13 +401,17 @@ def _filter_secret_env(
         if _is_hermes_internal_secret(key) or key.upper() in plugin_strip_folded:
             continue
         first_party = _is_terminal_first_party_env(key)
+        always_strip = _is_always_strip(key)
         # Tier 1 is stripped here as in hermes_subprocess_env; only the context-gated BUZZ_* carve-out
         # outranks it, never an env_passthrough registration.
-        if _is_always_strip(key) and not first_party:
+        if always_strip and not first_party:
             continue
-        passthrough = is_env_passthrough(key)
-        if ((_is_provider_env_blocklisted(key, registered) or key.upper() in plugin_secrets)
-                and not (passthrough or first_party)):
+        blocklisted = _is_provider_env_blocklisted(key, registered)
+        if use_fast_allowlist:
+            passthrough = (key in candidates) and not (always_strip or blocklisted)
+        else:
+            passthrough = is_env_passthrough(key)
+        if (blocklisted or key.upper() in plugin_secrets) and not (passthrough or first_party):
             continue
         if passthrough and not first_party:
             value = resolve_passthrough_value(key, value)
@@ -990,9 +1041,11 @@ def _make_run_env(env: dict) -> dict:
     ``agent.session_client_env``) replaces the daemon's beneath the backend's own ``env``."""
     from agent.session_client_env import toolchain_environ
     base = routed_terminal_base()
+    bundle = _ACTIVE_POLICY_BUNDLE.get()
+    strip_keys = bundle.plugin_strip_keys if bundle is not None else _plugin_terminal_env_strip_keys()
     run_env = _scrubbed_env(
-        [(dict(toolchain_environ(base) | env), True)],
-        _plugin_terminal_env_strip_keys(),
+        [(toolchain_environ(base), False), (env, True)],
+        strip_keys,
         lambda p: _user_tools_first(_append_missing_sane_path_entries(p)),
     )
     # While this profile's Bot Desktop is running, its DISPLAY/XAUTHORITY/DBUS ride along so GUI
@@ -1518,6 +1571,10 @@ class HostEnvShell(BaseEnvironment):
     def _declared_secret_names() -> tuple[frozenset[str], frozenset[str]]:
         """Upper-folded ``(declared, numbered)``: the config-declared key holders, secret-source bootstrap tokens,
         plugin strip keys and plugin secrets, and those of them that a numbered suffix matches too."""
+        bundle = _ACTIVE_POLICY_BUNDLE.get()
+        if bundle is not None:
+            numbered = bundle.declared_key_env | bundle.bootstrap_tokens
+            return bundle.plugin_strip_folded | numbered | bundle.plugin_secrets, numbered
         numbered = _home_declared_key_env() | _bootstrap_token_env_now()
         return _plugin_terminal_env_strip_folded() | numbered | plugin_secret_env(), numbered
 
@@ -1525,6 +1582,9 @@ class HostEnvShell(BaseEnvironment):
         """Plus the plugins' session env names: each command gets its own session's values. Plus
         :meth:`_declared_secret_names`: a key the snapshot captured before its declaration (or the
         plugin's registration) stays out."""
+        bundle = _ACTIVE_POLICY_BUNDLE.get()
+        if bundle is not None and (cached := bundle.excluded_by_env.get(id(self))) is not None:
+            return cached
         # These names match in any case, and the declared ones and the tokens with a numbered
         # suffix too (``_filter_secret_env``, ``_is_provider_env_blocklisted``), so every such
         # spelling the env or the captured shell state holds is excluded: a login profile may
@@ -1533,7 +1593,10 @@ class HostEnvShell(BaseEnvironment):
         live = {n for n in self._captured_env_names()
                 if n.upper() in folded or _NUMBERED_SIBLING_RE.sub("", n.upper()) in registered}
         declared = (n for n in folded | live if _SHELL_ENV_NAME_RE.fullmatch(n))
-        return tuple(sorted({*super()._snapshot_excluded_passthrough_names(), *session_env_names(), *declared}))
+        result = tuple(sorted({*super()._snapshot_excluded_passthrough_names(), *session_env_names(), *declared}))
+        if bundle is not None:
+            bundle.excluded_by_env[id(self)] = result
+        return result
 
     def _captured_env_names(self) -> set[str]:
         """Every env name the host knows this terminal's commands may get: the process and backend env."""
@@ -1568,7 +1631,50 @@ class LocalEnvironment(HostEnvShell):
     def __init__(self, cwd: str = "", timeout: int = 60, env: dict | None = None, persistent: bool = True):
         super().__init__(cwd=_resolve_local_initial_cwd(cwd), timeout=timeout, env=env, persist_env=persistent)
         self._secret_handoff = SecretHandoff()
+        self._last_dump_state: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None
         self.init_session()
+
+    def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
+        bundle = _build_command_policy_bundle()
+        token = _ACTIVE_POLICY_BUNDLE.set(bundle)
+        try:
+            return super().execute(command, cwd, **kwargs)
+        finally:
+            _ACTIVE_POLICY_BUNDLE.reset(token)
+
+    def _snapshot_script_kwargs(self, cwd: str, snap: str | None = None) -> dict:
+        kwargs = super()._snapshot_script_kwargs(cwd, snap)
+        target = snap or self._snapshot_path
+        tmp_path = f"{target}.tmp.{secrets.token_hex(8)}"
+        kwargs["snap_tmp_path"] = self._quote_shell_path(tmp_path)
+        return kwargs
+
+    def _wrap_command(self, command: str, cwd: str, *, cwd_fallback: bool = False) -> str:
+        own, *seed_paths = self._shell_state_paths()
+        seeds = [self._quote_shell_path(p) for p in seed_paths]
+        excluded = self._snapshot_excluded_passthrough_names()
+        secret_args = self._secret_dump_args()
+        secret_names = tuple(secret_args.get("secret_names", ()))
+        last_state = getattr(self, "_last_dump_state", None)
+        skip_unchanged = (
+            not _IS_WINDOWS
+            and self._snapshot_ready
+            and self._persist_env
+            and last_state == (own, excluded, secret_names)
+            and os.path.isfile(own)
+        )
+        return _wrap_command_script(
+            command,
+            passthrough_names=excluded,
+            snapshot_ready=self._snapshot_ready,
+            persist_env=self._persist_env,
+            pipe_marker=self._pipe_marker,
+            seed_snaps=seeds,
+            cwd_fallback_marker=self._cwd_fallback_marker if cwd_fallback else "",
+            skip_unchanged_env=skip_unchanged,
+            fast_cwd_marker=not _IS_WINDOWS,
+            **secret_args,
+            **self._snapshot_script_kwargs(cwd, own))
 
     def _secret_dump_args(self) -> dict:
         """Secret exports leave the snapshot file through a pipe ``_run_bash`` hands the shell and
@@ -1665,19 +1771,24 @@ class LocalEnvironment(HostEnvShell):
         handoff = getattr(self, "_secret_handoff", None)  # absent on bare test doubles (__new__)
         session_id = getattr(self, "_session_id", "")
         token = _secret_fd_token(session_id)
-        secret_fd, source_fd, restore_fd, secret_reader = -1, -1, -1, None
+        secret_fd, source_fd, restore_fd, secret_reader, dump_meta = -1, -1, -1, None, None
         if handoff is not None and token in cmd_string:
             # This session's secret exports ride the command's own env, never the snapshot file;
             # the dump writes the new set to the pipe (``local_secret_handoff``, #62336). Names the
             # wrapper save/restores (declared key holders, profile passthrough) take the run env's
             # value, exactly as when the snapshot carried them, so a scrubbed key stays scrubbed.
+            excluded = self._snapshot_excluded_passthrough_names()
             if not login:
                 source_fd, restore_fd = handoff.open_source(
-                    self._shell_state_paths(), skip=self._snapshot_excluded_passthrough_names())
+                    self._shell_state_paths(), skip=excluded)
                 cmd_string = (cmd_string.replace(_secret_src_token(session_id), str(source_fd))
                               .replace(_secret_restore_token(session_id), str(restore_fd)))
             generation = handoff.new_generation()
-            secret_fd, secret_reader = handoff.start_reader(self._snapshot_write_path(login), generation)
+            write_path = self._snapshot_write_path(login)
+            secret_fd, secret_reader = handoff.start_reader(write_path, generation)
+            if not login:
+                secret_names = tuple(self._secret_dump_args().get("secret_names", ()))
+                dump_meta = (write_path, generation, excluded, secret_names)
             cmd_string = cmd_string.replace(token, str(secret_fd)).replace(_secret_gen_token(session_id), generation)
         # Login invocations (init_session's env snapshot) source the user's rc /
         # custom init files so nvm/asdf/pyenv land on PATH in the snapshot; then the
@@ -1719,6 +1830,7 @@ class LocalEnvironment(HostEnvShell):
                     os.close(fd)  # the child holds its copy; the reader sees EOF once it is gone
         proc._hermes_command_file = command_file
         proc._hermes_secret_reader = secret_reader
+        proc._hermes_dump_meta = dump_meta
         if not _IS_WINDOWS:
             # The command dies with this process however it dies: a SIGKILLed / OOM-killed host left a
             # running `npm run dev` or `sleep` on init. Released once the wait returns (see below).
@@ -1754,6 +1866,12 @@ class LocalEnvironment(HostEnvShell):
                     os.unlink(command_file)
             if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
                 reader.join(timeout=2)
+            dump_meta = getattr(proc, "_hermes_dump_meta", None)
+            if dump_meta is not None:
+                write_path, generation, excluded, secret_names = dump_meta
+                target_state = (write_path, excluded, secret_names)
+                if getattr(self, "_last_dump_state", None) != target_state and _file_generation(write_path) == generation:
+                    self._last_dump_state = target_state
             if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
                 proc._hermes_owned_pgid = None
                 release_process_groups([owned_pgid])

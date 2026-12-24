@@ -17,6 +17,7 @@ from typing import Iterable
 from hermes_constants import socket_safe_tmpdir
 from terminal_backends.environment import BaseEnvironment, EnvironmentConnectionError
 from terminal_backends.environment_output import _popen_bash
+from terminal_backends.environment_session_env import _snapshot_bootstrap_script
 from terminal_backends.file_sync import (
     FileSyncManager, iter_sync_files, quoted_mkdir_command, quoted_rm_command, unique_parent_dirs)
 from terminal_backends.remote_common import (
@@ -157,9 +158,18 @@ class SSHEnvironment(BaseEnvironment):
         self._socket_ref_held = True
         self._sync_manager = None  # cleanup() reads it; set before anything below can raise
         self._pending_remote_kills: list[subprocess.Popen] = []  # cleanup() lets these land first
+        self._remote_home_detected = False
+        self._remote_home = ""
+        use_fused = self._has_default_lifecycle_hooks()
         try:
             _ensure_ssh_available()
-            self._establish_connection()
+            if probe_only:
+                self._establish_connection()
+                return
+            if use_fused:
+                self._connect_and_init_session(ensure_dirs=sync_files)
+            else:
+                self._establish_connection()
         except BaseException:
             if self._socket_ref_held:
                 self._socket_ref_held = False
@@ -167,18 +177,18 @@ class SSHEnvironment(BaseEnvironment):
             if self._owns_control_dir:  # no instance survives to clean up this private fallback
                 shutil.rmtree(self.control_dir, ignore_errors=True)
             raise
-        if probe_only:
-            return
-        self._remote_home_detected = False
-        self._remote_home = self._detect_remote_home()
+        if not use_fused:
+            self._remote_home = self._detect_remote_home()
+            if sync_files:
+                self._ensure_remote_dirs()
         if sync_files:
-            self._ensure_remote_dirs()
             self._sync_manager = FileSyncManager(
                 get_files_fn=lambda: iter_sync_files(f"{self._remote_home}/.hermes"),
                 upload_fn=self._scp_upload, delete_fn=self._ssh_delete,
                 bulk_upload_fn=self._ssh_bulk_upload, bulk_download_fn=self._ssh_bulk_download)
             self._sync_manager.sync(force=True)
-        self.init_session()
+        if not use_fused:
+            self.init_session()
 
     def _control_socket_for(self, send_env: tuple[str, ...]) -> Path:
         """One ControlMaster per SendEnv name-set, beside the plain target socket: a mux master only
@@ -251,6 +261,72 @@ class SSHEnvironment(BaseEnvironment):
                             f"{self.user or 'your SSH user'} can log in with the configured key, then retry — "
                             "the connection is re-established automatically."))
 
+    def _has_default_lifecycle_hooks(self) -> bool:
+        """True when no subclass or test double overrode the individual connect/init methods."""
+        cls = type(self)
+        return (
+            cls._establish_connection is _DEFAULT_ESTABLISH_CONNECTION
+            and cls._detect_remote_home is _DEFAULT_DETECT_REMOTE_HOME
+            and cls._ensure_remote_dirs is _DEFAULT_ENSURE_REMOTE_DIRS
+            and cls.init_session is _DEFAULT_INIT_SESSION
+        )
+
+    def _parse_home_marker(self, stdout: str, marker: str) -> str:
+        """Extract ``$HOME`` bounded by *marker* lines, falling back to ``/root`` or ``/home/<user>``."""
+        first = stdout.find(marker)
+        if first != -1:
+            after = first + len(marker)
+            second = stdout.find(marker, after)
+            if second != -1:
+                home = stdout[after:second].strip()
+                if home:
+                    self._remote_home_detected = True
+                    logger.debug("SSH: remote home = %s", home)
+                    return home
+        if self.user == "root":
+            return "/root"
+        return f"/home/{self.user}" if self.user else "~"
+
+    def _connect_and_init_session(self, *, ensure_dirs: bool = False) -> None:
+        """Establish SSH, detect ``$HOME``, optionally create ``~/.hermes/{skills,credentials,cache}``,
+        and bootstrap the login session snapshot in ONE SSH round trip."""
+        home_marker = f"__HERMES_HOME_{uuid.uuid4().hex}__"
+        bootstrap = _snapshot_bootstrap_script(
+            excluded_names=self._snapshot_excluded_passthrough_names(),
+            **self._secret_dump_args(),
+            **self._snapshot_script_kwargs(self.cwd))
+        parts = [f"printf '\\n%s\\n%s\\n%s\\n' {shlex.quote(home_marker)} \"$HOME\" {shlex.quote(home_marker)}"]
+        if ensure_dirs:
+            parts.append(
+                '__h="$HOME/.hermes"; mkdir -p "$__h" "$__h/skills" "$__h/credentials" "$__h/cache" || true')
+        parts.append(bootstrap)
+        cmd = self._build_ssh_command() + bash_argv(shlex.quote("\n".join(parts)), login=True)
+        try:
+            result = run_capture(cmd, timeout=max(15, self._snapshot_timeout))
+        except subprocess.TimeoutExpired:
+            raise EnvironmentConnectionError(
+                f"SSH connection to {self._target} timed out",
+                retry_hint=(f"Check that {self.host} is up and reachable on port {self.port} "
+                            "and that sshd is running, then retry."))
+        stdout = result.stdout or ""
+        if result.returncode != 0:
+            error_msg = (result.stderr or "").strip() or stdout.strip()
+            if home_marker not in stdout:
+                raise EnvironmentConnectionError(
+                    f"SSH connection failed: {error_msg}",
+                    retry_hint=(f"Check that {self.host} is up, sshd is running on port {self.port}, and "
+                                f"{self.user or 'your SSH user'} can log in with the configured key, then retry — "
+                                "the connection is re-established automatically."))
+            self._remote_home = self._parse_home_marker(stdout, home_marker)
+            self._snapshot_ready = False
+            self._prefer_nonlogin, detail = self._probe_nonlogin_fallback(error_msg or f"exit {result.returncode}")
+            logger.warning("init_session failed (session=%s): %s", self._session_id, detail)
+            return
+        self._remote_home = self._parse_home_marker(stdout, home_marker)
+        self._snapshot_ready = True
+        self._update_cwd({"output": stdout, "returncode": 0})
+        logger.info("Session snapshot created (session=%s, cwd=%s)", self._session_id, self.cwd)
+
     def _detect_remote_home(self) -> str:
         """Detect the remote user's home directory."""
         with contextlib.suppress(Exception):
@@ -273,21 +349,18 @@ class SSHEnvironment(BaseEnvironment):
         """Upload a single file via scp over ControlMaster."""
         self._run_ssh(f"mkdir -p {shlex.quote(str(Path(remote_path).parent))}", timeout=10)
         scp_cmd = ["scp"] + (["-o", f"ControlPath={self.control_socket}"] if _SSH_MULTIPLEX else [])
-        scp_cmd += self._target_flags("-P") + [host_path, f"{self._target}:{remote_path}"]
+        scp_cmd += self._target_flags("-P") + ["--", host_path, f"{self._target}:{remote_path}"]
         result = run_capture(scp_cmd, timeout=30)
         if result.returncode != 0:
             raise _sync_error(f"scp failed: {result.stderr.strip()}", f"File sync to {self._target}")
 
     def _ssh_bulk_upload(self, files: list[tuple[str, str]]) -> None:
         """Upload many files in one tar-over-SSH stream: local ``tar c`` piped through one SSH
-        connection to remote ``tar x``, after a single batched ``mkdir -p``."""
+        connection running batched ``mkdir -p && tar xf -``."""
         if not files:
             return
         base = f"{self._remote_home}/.hermes"
         parents = unique_parent_dirs(files)
-        if parents:
-            self._run_ssh_checked(quoted_mkdir_command(parents), 30, "remote mkdir failed",
-                                  f"Remote directory setup on {self.host}")
 
         # Symlink staging avoids fragile GNU tar --transform rules. On Windows
         # without Developer Mode symlink creation raises OSError winerror 1314;
@@ -298,7 +371,7 @@ class SSHEnvironment(BaseEnvironment):
                     rel_remote = os.path.relpath(remote_path, base)
                 except ValueError as exc:
                     raise RuntimeError(f"remote path {remote_path!r} is not under sync base {base!r}") from exc
-                if rel_remote == "." or rel_remote.startswith("../"):
+                if rel_remote in (".", "..") or rel_remote.startswith("../"):
                     raise RuntimeError(f"remote path {remote_path!r} escapes sync base {base!r}")
                 staged = os.path.join(staging, rel_remote)
                 os.makedirs(os.path.dirname(staged), exist_ok=True)
@@ -311,7 +384,11 @@ class SSHEnvironment(BaseEnvironment):
 
             # --no-overwrite-dir keeps tar from stamping the staging dir's mode onto
             # existing dirs (e.g. /home/<user>); a umask-002 0775 home breaks sshd StrictModes.
-            ssh_cmd = self._build_ssh_command() + [f"tar xf - --no-overwrite-dir -C {shlex.quote(base)}"]
+            # mkdir -p does not consume stdin, so the tar stream flows straight into tar xf -.
+            extract_cmd = f"tar xf - --no-overwrite-dir -C {shlex.quote(base)}"
+            if parents:
+                extract_cmd = f"{quoted_mkdir_command(parents)} && {extract_cmd}"
+            ssh_cmd = self._build_ssh_command() + [extract_cmd]
             tar_proc = subprocess.Popen(["tar", "-chf", "-", "-C", staging, "."], stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
@@ -355,7 +432,7 @@ class SSHEnvironment(BaseEnvironment):
         # "socket ignored" and some builds exit 2, which failed every sync-back and left a
         # multi-GB temp tar behind on each retry. Exclude them up front.
         ssh_cmd = self._build_ssh_command() + [
-            f"tar cf - --exclude='*.sock' -C / {shlex.quote(rel_base)}"]
+            f"tar cf - --exclude='*.sock' -C / -- {shlex.quote(rel_base)}"]
         with open(dest, "wb") as f:
             result = subprocess.run(ssh_cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.PIPE, timeout=120, check=False)
         if result.returncode != 0:
@@ -442,3 +519,10 @@ class SSHEnvironment(BaseEnvironment):
                 subprocess.run(cmd, capture_output=True, timeout=5, stdin=subprocess.DEVNULL, check=False)
             with contextlib.suppress(OSError):
                 socket.unlink()
+
+
+# Captured after class definition so monkeypatches on SSHEnvironment disable the fused fast-path cleanly.
+_DEFAULT_ESTABLISH_CONNECTION = SSHEnvironment._establish_connection
+_DEFAULT_DETECT_REMOTE_HOME = SSHEnvironment._detect_remote_home
+_DEFAULT_ENSURE_REMOTE_DIRS = SSHEnvironment._ensure_remote_dirs
+_DEFAULT_INIT_SESSION = SSHEnvironment.init_session

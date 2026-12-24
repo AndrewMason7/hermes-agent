@@ -28,14 +28,28 @@ class FakeDocker:
         self.containers: list[tuple] = []
         self.same_fingerprint = False
 
-    def _mounts(self, cmd):
+    def _mounts(self, cmd, *, full_inspect: bool = False):
         binds = {cid: b for cid, _, b in self.containers}.get(cmd[-1])
         if binds is None:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Error: No such object")
         if isinstance(binds, str):
+            if full_inspect:
+                try:
+                    parsed = json.loads(binds)
+                except ValueError:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=binds, stderr="")
+                if isinstance(parsed, list):
+                    out = json.dumps([{"Mounts": parsed, "Config": {"Image": "python:3.11"},
+                                       "HostConfig": {"NetworkMode": "bridge"}}])
+                    return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
             return subprocess.CompletedProcess(cmd, 0, stdout=binds, stderr="")
-        out = json.dumps([{"Type": "bind", "Source": s, "Destination": d, "RW": rw}
-                          for s, d, rw in ((*b, True)[:3] for b in binds)])
+        mounts = [{"Type": "bind", "Source": s, "Destination": d, "RW": rw}
+                  for s, d, rw in ((*b, True)[:3] for b in binds)]
+        if full_inspect:
+            out = json.dumps([{"Mounts": mounts, "Config": {"Image": "python:3.11"},
+                               "HostConfig": {"NetworkMode": "bridge"}}])
+        else:
+            out = json.dumps(mounts)
         return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
 
     def __call__(self, cmd, **kwargs):
@@ -52,13 +66,18 @@ class FakeDocker:
             return self._mounts(cmd)
         elif sub == "inspect" and "{{.Config.Image}}" in cmd:
             out = "python:3.11\n"
+        elif sub == "inspect" and "--format" not in cmd:
+            return self._mounts(cmd, full_inspect=True)
         return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
 
     def ran(self, sub):
         return [c for c in self.calls if isinstance(c, list) and c[1:2] == [sub]]
 
     def inspected(self):
-        return [c[-1] for c in self.ran("inspect") if "{{json .Mounts}}" in c]
+        return [
+            c[-1] for c in self.ran("inspect")
+            if ("{{json .Mounts}}" in c or "--format" not in c) and c[-1] != "fresh-container"
+        ]
 
 
 @pytest.fixture

@@ -51,6 +51,8 @@ _DOCKER_SEARCH_PATHS = [
 ]
 
 _docker_executable: Optional[str] = None  # resolved once, cached
+_docker_available_exe: Optional[str] = None  # exe verified by `docker version` in this process
+_UNSET = object()
 _ENV_VAR_NAME_RE = _SHELL_ENV_NAME_RE
 _ENVIRONMENT_LABEL_KEY = "hermes-environment"
 # Stamped at create time on per-workspace persistent containers (task key ``<base>:ws:<digest>``)
@@ -150,7 +152,10 @@ def _is_volatile_mount_spec(spec: str) -> bool:
     try:
         temp_root = os.path.realpath(tempfile.gettempdir())
         source_abs = os.path.realpath(os.path.abspath(os.path.expanduser(source)))
-        return source_abs == temp_root or source_abs.startswith(temp_root + os.sep)
+        if not source_abs.startswith(temp_root + os.sep):
+            return False
+        top = source_abs[len(temp_root) + 1:].split(os.sep, 1)[0]
+        return top.startswith("hermes-skills-safe-")
     except OSError:  # unreadable source — treat as stable, fail the safe way
         return False
 
@@ -533,8 +538,10 @@ def _docker_unavailable(log_msg: str, *log_args, error: str, hint: str, exc_info
 
 def _ensure_docker_available() -> None:
     """Fail fast with an ``EnvironmentConnectionError`` when the docker CLI/daemon is unusable."""
+    global _docker_available_exe
     docker_exe = find_docker()
     if not docker_exe:
+        _docker_available_exe = None
         raise _docker_unavailable(
             "Docker backend selected but no docker executable was found in PATH "
             "or known install locations. Install Docker Desktop and ensure the CLI is available.",
@@ -544,12 +551,14 @@ def _ensure_docker_available() -> None:
     try:
         result = run_capture([docker_exe, "version"], timeout=5)
     except FileNotFoundError:
+        _docker_available_exe = None
         raise _docker_unavailable(
             "Docker backend selected but the resolved docker executable '%s' could not be executed.",
             docker_exe, exc_info=True,
             error="Docker executable could not be executed. Check your Docker installation.",
             hint="Repair the Docker installation and retry.")
     except subprocess.TimeoutExpired:
+        _docker_available_exe = None
         raise _docker_unavailable(
             "Docker backend selected but '%s version' timed out. The Docker daemon may not be running.",
             docker_exe, exc_info=True,
@@ -557,15 +566,18 @@ def _ensure_docker_available() -> None:
             hint="Start Docker (e.g. `systemctl start docker` or launch Docker Desktop), then retry — "
                  "or run `hermes setup terminal` to switch to Local.")
     except Exception:
+        _docker_available_exe = None
         logger.error("Unexpected error while checking Docker availability.", exc_info=True)
         raise
     if result.returncode != 0:
+        _docker_available_exe = None
         raise _docker_unavailable(
             "Docker backend selected but '%s version' failed (exit code %d, stderr=%s)",
             docker_exe, result.returncode, result.stderr.strip(),
             error="Docker command is available but 'docker version' failed. Check your Docker installation.",
             hint="Start Docker, or add your user to the docker group, then retry — "
                  "or run `hermes setup terminal` to switch to Local.")
+    _docker_available_exe = docker_exe
 
 
 def _name_only_env_args(names) -> list[str]:
@@ -737,6 +749,7 @@ class DockerEnvironment(BaseEnvironment):
         self._env = _normalize_env_dict(env)
         self._init_unset_passthrough_names: tuple[str, ...] = ()
         self._container_id: Optional[str] = None
+        self._reused_inspect_info: Optional[dict] = None
         self._init_env_values: dict[str, str] = {}
         self._workspace_dir: Optional[str] = None
         self._home_dir: Optional[str] = None
@@ -747,7 +760,9 @@ class DockerEnvironment(BaseEnvironment):
             logger.warning("docker_volumes config is not a list: %r", volumes)
             volumes = []
 
-        _ensure_docker_available()
+        docker_exe = find_docker()
+        if not docker_exe or _docker_available_exe != docker_exe:
+            _ensure_docker_available()
 
         resource_args = self._resource_args(image, cpu, memory, disk, network, shm_size, extra_args)
         volume_args, writable_args = self._mount_args(volumes, host_cwd, auto_mount_cwd, task_id)
@@ -820,6 +835,7 @@ class DockerEnvironment(BaseEnvironment):
         # Saved for container recreation on "No such container" recovery.
         self._image = image
         self._image_pinned = image_pinned
+        self._network = network
         self._image_uses_s6_init = image_uses_s6_init
         self._all_run_args = all_run_args
 
@@ -828,7 +844,8 @@ class DockerEnvironment(BaseEnvironment):
         if not reused:
             self._container_id = self._docker_run(cwd)
         else:  # it never stopped, so no teardown stripped what it left
-            strip_sandbox_privileges(self._docker_exe, self._container_id)
+            strip_sandbox_privileges(
+                self._docker_exe, self._container_id, info=getattr(self, "_reused_inspect_info", None))
         reclaim_sandbox_files(self._docker_exe, self._container_id, self._sandbox_mounts)
 
         # Init-time env forwarding args seed the snapshot.
@@ -996,17 +1013,19 @@ class DockerEnvironment(BaseEnvironment):
         Network guard is lockdown-only: a bridge container under ``docker_network: false``
         is removed and recreated, but a ``none`` container under default config is kept so
         ``--network=none`` in extra args doesn't churn containers every startup."""
+        self._reused_inspect_info = None
         existing = self._find_reusable_container(task_label, profile_name, egress_label)
         if existing is None:
             return False
         container_id, state = existing
+        info = getattr(self, "_reused_inspect_info", None)
         # A container built from another image. Explicitly configured image (config.yaml /
         # TERMINAL_DOCKER_IMAGE): the user changed it, so the old container is not their sandbox any
         # more — recreate (the image is immutable after creation). Default image: a default flip
         # (nikolaik base -> hermes-sandbox:desktop) must not replace a sandbox someone has state in;
         # keep it and let the CLI / Screen pane ask. Same rule Modal (snapshot wins) and Daytona
         # (labeled sandbox wins) already apply.
-        actual_image = self._container_image(container_id)
+        actual_image = self._container_image(container_id, info=info)
         if actual_image is not None and actual_image != self._image:
             if not self._image_pinned:
                 logger.warning(
@@ -1035,7 +1054,7 @@ class DockerEnvironment(BaseEnvironment):
                     logger.warning("Failed to remove mismatched container %s: %s", container_id[:12], e)
                 return False
         if not network:
-            actual_mode = self._container_network_mode(container_id)
+            actual_mode = self._container_network_mode(container_id, info=info)
             if actual_mode != "none":
                 logger.warning(
                     "Existing container %s has NetworkMode=%s but "
@@ -1051,6 +1070,8 @@ class DockerEnvironment(BaseEnvironment):
         if state != "running":
             err = self._start_container(container_id)
             if err is not None:
+                global _docker_available_exe
+                _docker_available_exe = None
                 logger.warning(
                     "Failed to start existing container %s (state=%s): "
                     "%s — falling back to a fresh container.",
@@ -1113,10 +1134,13 @@ class DockerEnvironment(BaseEnvironment):
                 run_cmd, timeout=120, check=True,  # image pull may take a while
                 env=self._docker_client_env(self._run_env_values))
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+            global _docker_available_exe
+            _docker_available_exe = None
             logger.warning("docker run failed for %s, cleaning up orphaned container: %s", container_name, e)
             subprocess.run(
                 [self._docker_exe, "rm", "-f", "-v", container_name],
                 capture_output=True, timeout=10, stdin=subprocess.DEVNULL, check=False)
+            _ensure_docker_available()  # re-probe daemon health for clean diagnostics if it died
             raise
         container_id = result.stdout.strip()
         logger.info("Started container %s (%s)", container_name, container_id[:12])
@@ -1222,20 +1246,18 @@ class DockerEnvironment(BaseEnvironment):
         logger.warning("Container %s appears to be gone — attempting recovery", (self._container_id or "")[:12])
         self._container_id = None
 
-        existing = self._find_reusable_container(
+        if self._attach_existing_container(
             self._labels.get("hermes-task-id", ""),
             self._labels.get("hermes-profile", ""),
-            self._labels.get(_EGRESS_LABEL_KEY, "off"))
-        if existing is not None:
-            cid, state = existing
-            if state == "running":
-                self._container_id = cid
-                logger.info("Recovery: reusing running container %s", cid[:12])
-            elif (err := self._start_container(cid)) is None:
-                self._container_id = cid
-                logger.info("Recovery: restarted container %s", cid[:12])
-            else:
-                logger.warning("Recovery: failed to start container %s: %s", cid[:12], err)
+            self._labels.get(_EGRESS_LABEL_KEY, "off"),
+            getattr(self, "_network", True),
+        ):
+            docker_exe = getattr(self, "_docker_exe", None)
+            if docker_exe:
+                strip_sandbox_privileges(
+                    docker_exe, self._container_id, info=getattr(self, "_reused_inspect_info", None))
+                reclaim_sandbox_files(
+                    docker_exe, self._container_id, getattr(self, "_sandbox_mounts", []))
 
         if not self._container_id:
             if not self._image:
@@ -1312,22 +1334,37 @@ class DockerEnvironment(BaseEnvironment):
         logger.debug("Docker --storage-opt support: %s", _storage_opt_ok)
         return _storage_opt_ok or False
 
-    def _container_image(self, container_id: str) -> Optional[str]:
+    def _inspect_container(self, container_id: str) -> Optional[dict]:
+        """Fetch full ``docker inspect <cid>`` JSON once for reuse checks and privilege stripping."""
+        result = _docker_query(
+            [self._docker_exe, "inspect", container_id], timeout=10,
+            fail="docker inspect failed: %s", nonzero="docker inspect returned %d: %s")
+        if result is None:
+            return None
+        try:
+            parsed = json.loads(result.stdout)
+        except (ValueError, TypeError) as e:
+            logger.debug("docker inspect of %s returned invalid JSON: %s", container_id[:12], e)
+            return None
+        if not isinstance(parsed, list) or not parsed or not isinstance(parsed[0], dict):
+            return None
+        return parsed[0]
+
+    def _container_image(self, container_id: str, *, info: object = _UNSET) -> Optional[str]:
         """The image reference a container was created from (``Config.Image``: the tag as given
         to ``docker run``, so it compares directly with ``docker_image``), or ``None`` when
         inspection fails (callers then keep the container: a failed probe must not churn)."""
-        result = _docker_query(
-            [self._docker_exe, "inspect", "--format", "{{.Config.Image}}", container_id], timeout=10,
-            fail="docker inspect Image failed: %s", nonzero="docker inspect Image returned %d: %s")
-        return (result.stdout.strip() or None) if result is not None else None
+        record = self._inspect_container(container_id) if info is _UNSET else info
+        if record is None:
+            return None
+        return ((record.get("Config") or {}).get("Image") or None)
 
-    def _cwd_bind_refusal(self, container_id: str) -> Optional[str]:
+    def _cwd_bind_refusal(self, container_id: str, *, info: object = _UNSET) -> Optional[str]:
         """Why *container_id* must not be reused given its cwd binds (``docker inspect``), or None.
         Fails closed. The environment fingerprint label is not proof: it leaves out
         ``docker_extra_args`` mounts and folds temp-dir sources together."""
-        result = _docker_query(
-            [self._docker_exe, "inspect", "--format", "{{json .Mounts}}", container_id], timeout=10,
-            fail="docker inspect Mounts failed: %s", nonzero="docker inspect Mounts returned %d: %s")
+        record = self._inspect_container(container_id) if info is _UNSET else info
+        mounts_json = json.dumps(record["Mounts"]) if record is not None and "Mounts" in record else None
         requested: dict[tuple[str, str], bool] = {}
         # The automatic cwd bind is no user request: judge it like any bind, so a path swapped for a
         # link into a home since the env was built is refused on recovery too.
@@ -1337,16 +1374,15 @@ class DockerEnvironment(BaseEnvironment):
             if flag == "-v" and value != auto_spec and (match := _VOLUME_SPEC_RE.match(value.strip())):
                 writable = "ro" not in (match.group("mode") or "").split(",")
                 requested[(_host_path_key(match.group("host")), match.group("container").rstrip("/"))] = writable
-        return cwd_bind_refusal(
-            result.stdout if result is not None else None, ("/workspace", *_HOST_CWD_FALLBACK_MOUNTS), requested)
+        return cwd_bind_refusal(mounts_json, ("/workspace", *_HOST_CWD_FALLBACK_MOUNTS), requested)
 
-    def _container_network_mode(self, container_id: str) -> Optional[str]:
+    def _container_network_mode(self, container_id: str, *, info: Optional[dict] = None) -> Optional[str]:
         """``HostConfig.NetworkMode`` of a container, or ``None`` when inspection fails (callers
         treat ``None`` as a mismatch under lockdown, so a failed inspect fails closed)."""
-        result = _docker_query(
-            [self._docker_exe, "inspect", "--format", "{{.HostConfig.NetworkMode}}", container_id], timeout=10,
-            fail="docker inspect NetworkMode failed: %s", nonzero="docker inspect NetworkMode returned %d: %s")
-        return (result.stdout.strip() or None) if result is not None else None
+        record = info if info is not None else self._inspect_container(container_id)
+        if record is None:
+            return None
+        return ((record.get("HostConfig") or {}).get("NetworkMode") or None)
 
     def _find_reusable_container(
         self, task_label: str, profile_label: str, egress_label: str) -> Optional[tuple[str, str]]:
@@ -1357,6 +1393,7 @@ class DockerEnvironment(BaseEnvironment):
         reused after ``hermes egress disable`` (baked-in proxy env and CA mounts), and every
         container this class creates carries the label. The ``{{.Label "key"}}`` template
         function is Docker-only — podman ps exits 125 on it — so the probe never uses it (#99213)."""
+        self._reused_inspect_info = None
         filters = [
             "--filter", "label=hermes-agent=1",
             "--filter", f"label=hermes-task-id={task_label}",
@@ -1382,7 +1419,9 @@ class DockerEnvironment(BaseEnvironment):
                 candidates.append((parts[0], parts[1].strip().lower()))
         candidates.sort(key=lambda c: c[1] != "running")
         for cid, state in candidates[:_REUSE_CANDIDATE_LIMIT]:
-            if (refusal := self._cwd_bind_refusal(cid)) is None:
+            info = self._inspect_container(cid)
+            if (refusal := self._cwd_bind_refusal(cid, info=info)) is None:
+                self._reused_inspect_info = info
                 return cid, state
             logger.warning("Existing container %s is not reused: %s — left in place (task=%s, profile=%s).",
                            cid[:12], refusal, task_label, profile_label)

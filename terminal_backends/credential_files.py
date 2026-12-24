@@ -7,10 +7,13 @@ dirs, and host cache dirs to mount or sync in, at creation and before each comma
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import posixpath
+import shutil
 import stat
+import tempfile
 import time
 from contextvars import ContextVar
 from pathlib import Path
@@ -19,7 +22,7 @@ from typing import Callable, Dict, Iterator, List, Optional, Tuple
 from terminal_backends.terminal_scope import bound_terminal_task
 from hermes_cli.config import cfg_get
 from hermes_cli.home_data_layout import SKILL_UNMOUNTABLE_SUBPATHS
-from hermes_constants import get_default_hermes_root, get_hermes_dir, get_hermes_home
+from hermes_constants import get_default_hermes_root, get_hermes_dir, get_hermes_home, hermes_home_key
 
 from agent.provider_media import GENERATED_SUBDIR, MEDIA_CACHE_MAX_AGE_HOURS
 from agent.skill_utils import EXCLUDED_SKILL_DIRS
@@ -41,8 +44,13 @@ _registered_files_var: ContextVar[dict[str, str]] = ContextVar("_registered_file
 
 # Cache for config-based file list, one entry per profile home (tests reset it).
 _config_files: dict[str, list[dict[str, str]]] = {}
+# Cached symlink-safe copies keyed by skills dir path: (tree_signature, tempdir).
+_safe_skills_cache: dict[str, tuple[tuple, Path]] = {}
+_safe_skills_atexit_registered = False
 # Reused across calls so sanitized skill copies don't accumulate.
 _safe_skills_tempdir: Path | None = None
+# Cached (host_dir, resolved_host_dir, container_root) tuples keyed by (hermes_home_key, container_base).
+_cache_mount_roots: dict[tuple[str, str], tuple[tuple[Path, Path, str], ...]] = {}
 
 
 def _get_registered() -> dict[str, str]:
@@ -248,6 +256,32 @@ def _skill_dir_roots(container_base: str) -> Iterator[tuple[Path, str]]:
         yield from ((d, f"{base}/{label}/{idx}") for idx, d in enumerate(dirs) if d.is_dir())
 
 
+def _scan_skill_dir(current: Path) -> tuple[list[Path], list[Path]]:
+    """Scan one directory with ``os.scandir`` (no symlinks followed, pruning ``EXCLUDED_SKILL_DIRS``)."""
+    subdirs: list[Path] = []
+    files: list[Path] = []
+    try:
+        with os.scandir(current) as it:
+            for entry in it:
+                _classify_skill_entry(entry, subdirs, files)
+    except OSError:
+        pass
+    return subdirs, files
+
+
+def _classify_skill_entry(entry: os.DirEntry[str], subdirs: list[Path], files: list[Path]) -> None:
+    try:
+        if entry.is_symlink():
+            return
+        if entry.is_dir(follow_symlinks=False):
+            if entry.name not in EXCLUDED_SKILL_DIRS:
+                subdirs.append(Path(entry.path))
+        elif stat.S_ISREG(entry.stat(follow_symlinks=False).st_mode):
+            files.append(Path(entry.path))
+    except OSError:
+        return
+
+
 def _walk_skill_tree(root: Path) -> Iterator[tuple[Path, list[Path]]]:
     """Yield ``(dir, regular_non_symlink_files)`` for every directory a sandbox should receive.
 
@@ -257,10 +291,68 @@ def _walk_skill_tree(root: Path) -> Iterator[tuple[Path, list[Path]]]:
     not ``is_excluded_skill_path()``: that also prunes ``references/``, ``templates/``, ``assets/``,
     ``scripts/`` — progressive-disclosure files and bundled scripts the sandbox does execute.
     """
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_SKILL_DIRS)
-        base = Path(dirpath)
-        yield base, [f for f in (base / n for n in filenames) if not f.is_symlink() and f.is_file()]
+    stack: list[Path] = [root]
+    while stack:
+        current = stack.pop()
+        subdirs, files = _scan_skill_dir(current)
+        yield current, files
+        stack.extend(sorted(subdirs, reverse=True))
+
+
+def _cleanup_safe_skills_tempdirs() -> None:
+    for _sig, temp_dir in list(_safe_skills_cache.values()):
+        if temp_dir.is_dir():
+            shutil.rmtree(temp_dir, ignore_errors=True)
+    _safe_skills_cache.clear()
+
+
+def _classify_safety_entry(
+    entry: os.DirEntry[str],
+    root_str: str,
+    symlinks: list[str],
+    dirs: list[str],
+    reg_files: list[tuple[str, str]],
+    sig_entries: list[tuple[str, int, int, int, int]],
+    stack: list[str],
+) -> None:
+    try:
+        if entry.is_symlink():
+            symlinks.append(entry.path)
+            return
+        if entry.is_dir(follow_symlinks=False):
+            if entry.name in EXCLUDED_SKILL_DIRS:
+                return
+            dirs.append(os.path.relpath(entry.path, root_str))
+            stack.append(entry.path)
+            return
+        st = entry.stat(follow_symlinks=False)
+        if stat.S_ISREG(st.st_mode):
+            rel_path = os.path.relpath(entry.path, root_str)
+            reg_files.append((entry.path, rel_path))
+            sig_entries.append((rel_path, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino))
+    except OSError:
+        return
+
+
+def _scan_skill_tree_for_safety(
+    skills_dir: Path,
+) -> tuple[list[str], list[str], list[tuple[str, str]], list[tuple[str, int, int, int, int]]]:
+    """Single ``os.scandir`` walk pruning ``EXCLUDED_SKILL_DIRS`` before descending or checking symlinks."""
+    root_str = str(skills_dir)
+    symlinks: list[str] = []
+    dirs: list[str] = []
+    reg_files: list[tuple[str, str]] = []
+    sig_entries: list[tuple[str, int, int, int, int]] = []
+    stack: list[str] = [root_str]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    _classify_safety_entry(entry, root_str, symlinks, dirs, reg_files, sig_entries, stack)
+        except OSError:
+            continue
+    return symlinks, dirs, reg_files, sig_entries
 
 
 def get_skills_directory_mount(container_base: str = "/root/.hermes") -> list[dict[str, str]]:
@@ -273,29 +365,43 @@ def get_skills_directory_mount(container_base: str = "/root/.hermes") -> list[di
 
 
 def _safe_skills_path(skills_dir: Path) -> str:
-    """Return *skills_dir* if symlink-free, else a sanitized temp copy (same exclusions as sync)."""
-    global _safe_skills_tempdir
+    """Return *skills_dir* if symlink-free (ignoring ``EXCLUDED_SKILL_DIRS``), else a cached sanitized temp copy."""
+    global _safe_skills_tempdir, _safe_skills_atexit_registered
 
-    symlinks = [p for p in skills_dir.rglob("*") if p.is_symlink()]
+    symlinks, dirs, reg_files, sig_entries = _scan_skill_tree_for_safety(skills_dir)
+    cache_key = os.path.abspath(str(skills_dir))
     if not symlinks:
+        stale = _safe_skills_cache.pop(cache_key, None)
+        if stale is not None and stale[1].is_dir():
+            shutil.rmtree(stale[1], ignore_errors=True)
         return str(skills_dir)
+
+    signature = (tuple(sorted(dirs)), tuple(sorted(sig_entries)), tuple(sorted(symlinks)))
+    cached = _safe_skills_cache.get(cache_key)
+    if cached is not None and cached[0] == signature and cached[1].is_dir():
+        return str(cached[1])
+
     for link in symlinks:
-        logger.warning("credential_files: skipping symlink in skills dir: %s -> %s", link, os.readlink(link))
+        try:
+            target = os.readlink(link)
+        except OSError:
+            target = "<unreadable>"
+        logger.warning("credential_files: skipping symlink in skills dir: %s -> %s", link, target)
 
-    import atexit
-    import shutil
-    import tempfile
-
-    if _safe_skills_tempdir and _safe_skills_tempdir.is_dir():
-        shutil.rmtree(_safe_skills_tempdir, ignore_errors=True)
+    if cached is not None and cached[1].is_dir():
+        shutil.rmtree(cached[1], ignore_errors=True)
     safe_dir = _safe_skills_tempdir = Path(tempfile.mkdtemp(prefix="hermes-skills-safe-"))
+    for rel_dir in dirs:
+        (safe_dir / rel_dir).mkdir(parents=True, exist_ok=True)
+    for src_path, rel_path in reg_files:
+        dest_path = safe_dir / rel_path
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_path, str(dest_path))
 
-    for base, files in _walk_skill_tree(skills_dir):
-        (safe_dir / base.relative_to(skills_dir)).mkdir(parents=True, exist_ok=True)
-        for item in files:
-            shutil.copy2(str(item), str(safe_dir / item.relative_to(skills_dir)))
-
-    atexit.register(lambda: safe_dir.is_dir() and shutil.rmtree(safe_dir, ignore_errors=True))
+    _safe_skills_cache[cache_key] = (signature, safe_dir)
+    if not _safe_skills_atexit_registered:
+        atexit.register(_cleanup_safe_skills_tempdirs)
+        _safe_skills_atexit_registered = True
     logger.info("credential_files: created symlink-safe skills copy at %s", safe_dir)
     return str(safe_dir)
 
@@ -385,11 +491,36 @@ def readonly_mount_targets(container_base: str = "/root/.hermes", *, include_cac
     return targets
 
 
-def _remap_cache_path(path: str, container_base: str, src: str, dst: str, join: Callable[[str, Path], str]) -> Optional[str]:
-    """Translate *path* from the *src* side of a cache mount to its *dst* side; None if unmounted."""
+def _cached_cache_mount_roots(container_base: str) -> tuple[tuple[Path, Path, str], ...]:
+    """Cache ``(host_dir, resolved_host_dir, container_root)`` per ``(hermes_home_key, container_base)``."""
+    cache_key = (hermes_home_key(), container_base.rstrip("/"))
+    cached = _cache_mount_roots.get(cache_key)
+    if cached is not None:
+        return cached
+    entries: list[tuple[Path, Path, str]] = []
     for mount in get_cache_directory_mounts(container_base=container_base):
-        if Path(path).is_relative_to(mount[src]):
-            return join(mount[dst], Path(path).relative_to(mount[src]))
+        host_dir = Path(mount["host_path"])
+        try:
+            resolved_dir = host_dir.resolve()
+        except (OSError, RuntimeError):
+            resolved_dir = host_dir
+        entries.append((host_dir, resolved_dir, mount["container_path"]))
+    result = tuple(entries)
+    _cache_mount_roots[cache_key] = result
+    return result
+
+
+def _remap_cache_path(
+    path: str, container_base: str, src: str, dst: str, join: Callable[[str, Path], str],
+    *, create_missing: bool = False,
+) -> Optional[str]:
+    """Translate *path* from the *src* side of a cache mount to its *dst* side; None if unmounted."""
+    target = Path(path)
+    for host_dir, container_root in _cache_dir_roots(container_base, create_missing=create_missing):
+        src_root = Path(host_dir) if src == "host_path" else Path(container_root)
+        dst_root = str(host_dir) if dst == "host_path" else container_root
+        if target.is_relative_to(src_root):
+            return join(dst_root, target.relative_to(src_root))
     return None
 
 
@@ -399,18 +530,16 @@ def map_cache_path_to_container(host_path: str, container_base: str = "/root/.he
     Also matches through symlinks: ``@file:`` expansion hands over RESOLVED paths while the mount roots keep
     HERMES_HOME's configured spelling, so a symlinked home (``~/.hermes`` -> dotfiles, macOS ``/var`` ->
     ``/private/var``) left a staged attachment's host path in front of the sandboxed agent (#103147)."""
-    def join(root: str, rel: Path) -> str:
-        return posixpath.join(root, rel.as_posix())
-
-    mapped = _remap_cache_path(host_path, container_base, "host_path", "container_path", join)
-    if mapped is not None:
-        return mapped
+    target = Path(host_path)
+    roots = _cached_cache_mount_roots(container_base)
+    for host_dir, _resolved_dir, container_root in roots:
+        if target.is_relative_to(host_dir):
+            return posixpath.join(container_root, target.relative_to(host_dir).as_posix())
     try:
-        real = Path(host_path).resolve()
-        for mount in get_cache_directory_mounts(container_base=container_base):
-            root = Path(mount["host_path"]).resolve()
-            if real.is_relative_to(root):
-                return join(mount["container_path"], real.relative_to(root))
+        real = target.resolve()
+        for _host_dir, resolved_dir, container_root in roots:
+            if real.is_relative_to(resolved_dir):
+                return posixpath.join(container_root, real.relative_to(resolved_dir).as_posix())
     except (OSError, RuntimeError):
         pass
     return None
@@ -507,16 +636,29 @@ def iter_cache_files(container_base: str = "/root/.hermes") -> list[dict[str, st
     gen_root = f"{container_base.rstrip('/')}/{_GENERATED_CACHE}"
     entries: list[dict[str, str]] = []
     for host_dir, root in _cache_dir_roots(container_base, create_missing=False):
-        for item in host_dir.rglob("*"):
+        is_gen = root == gen_root
+        host_str = str(host_dir)
+        stack: list[str] = [host_str]
+        while stack:
+            current = stack.pop()
             try:
-                st = item.lstat()
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISDIR(st.st_mode):
+                            stack.append(entry.path)
+                        elif stat.S_ISREG(st.st_mode) and (not is_gen or st.st_mtime >= generated_cutoff):
+                            rel = os.path.relpath(entry.path, host_str)
+                            entries.append(_mount(entry.path, f"{root}/{rel}"))
             except OSError:
                 continue
-            if stat.S_ISREG(st.st_mode) and (root != gen_root or st.st_mtime >= generated_cutoff):
-                entries.append(_mount(item, f"{root}/{item.relative_to(host_dir)}"))
     return entries
 
 
 def clear_credential_files() -> None:
     """Reset the skill-scoped registry (e.g. on session reset)."""
     _get_registered().clear()
+    _cache_mount_roots.clear()

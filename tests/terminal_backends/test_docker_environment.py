@@ -934,8 +934,15 @@ def _mock_subprocess_run_with_reuse(monkeypatch, ps_state: str | None,
                 return subprocess.CompletedProcess(cmd, 0, stdout="reused-cid\n", stderr="")
             if sub == "run":
                 return subprocess.CompletedProcess(cmd, 0, stdout="fresh-cid\n", stderr="")
-            if sub == "inspect" and "{{json .Mounts}}" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+            if sub == "inspect":
+                if "{{json .Mounts}}" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+                if "--format" not in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        stdout='[{"Mounts": [], "Config": {"Image": "python:3.11"}, "HostConfig": {"NetworkMode": "bridge"}}]\n',
+                        stderr="",
+                    )
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(docker_env.subprocess, "run", _run)
@@ -1049,8 +1056,15 @@ def test_reuse_probe_format_is_podman_compatible(monkeypatch):
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             if sub == "run":
                 return subprocess.CompletedProcess(cmd, 0, stdout="fresh-cid\n", stderr="")
-            if sub == "inspect" and "{{json .Mounts}}" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+            if sub == "inspect":
+                if "{{json .Mounts}}" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+                if "--format" not in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        stdout='[{"Mounts": [], "Config": {"Image": "python:3.11"}, "HostConfig": {"NetworkMode": "bridge"}}]\n',
+                        stderr="",
+                    )
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(docker_env.subprocess, "run", _run)

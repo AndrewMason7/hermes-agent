@@ -157,8 +157,33 @@ def posix_bash_candidates(env: Mapping[str, str]) -> list[str]:
     return list(dict.fromkeys(candidates))
 
 
+_ORIG_STAGED_BASH = _staged_bash
+_ORIG_SHUTIL_WHICH = shutil.which
+_BASH_PATH_CACHE: dict[tuple[str, str, str, str], str] = {}
+
+
 def bash() -> str | None:
     """Resolve the bash binary to use, or None if none is available."""
+    if os.name != "nt" and _staged_bash is _ORIG_STAGED_BASH and shutil.which is _ORIG_SHUTIL_WHICH:
+        key = (
+            os.environ.get("PATH", ""),
+            os.environ.get("SHELL", ""),
+            os.environ.get("HOME", ""),
+            os.environ.get("USER", ""),
+        )
+        cached = _BASH_PATH_CACHE.get(key)
+        if cached and os.access(cached, os.X_OK):
+            return cached
+        found = _resolve_bash_uncached()
+        if found:
+            if len(_BASH_PATH_CACHE) >= 32:
+                _BASH_PATH_CACHE.clear()
+            _BASH_PATH_CACHE[key] = found
+        return found
+    return _resolve_bash_uncached()
+
+
+def _resolve_bash_uncached() -> str | None:
     staged = _staged_bash()
     if staged and _bash_starts(staged):
         return staged
