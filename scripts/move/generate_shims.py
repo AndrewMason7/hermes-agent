@@ -24,7 +24,8 @@ carries the shim header; only ``--check`` fails on it, since a chunk adds it aft
 ``.gitattributes`` marks every written file as generated. A moved file listed in
 ``[tool.hermes] update-startup-files`` at a path the tree lacks is reported in both modes, because an
 updater refuses an update to a tree that lacks one; only ``--check`` fails on it, since the codemod
-that fixes the list runs after this script writes. Git-ignored files (build output such as
+that fixes the list runs after this script writes. ``--check`` also rejects in-tree static imports of
+moved or ``COMPAT_ONLY`` modules outside ``CALLERS_EXEMPT``. Git-ignored files (build output such as
 ``hermes_cli/web_dist``) are never strays.
 
     python scripts/move/generate_shims.py          # write files, delete stale shims
@@ -35,11 +36,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -177,14 +180,20 @@ def strays(expected: dict[str, bytes]) -> list[str]:
     """
     listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT,
                             capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL, timeout=120).stdout
+    root_str = str(ROOT)
+    folder_moved: dict[str, bool] = {}
     found = []
     for rel in sorted(set(listed.split("\0")) - set(expected) - {""}):
-        path = ROOT / rel
-        if not path.is_file():
+        full = os.path.join(root_str, rel)
+        if not os.path.isfile(full):
             continue
-        folder = ".".join(Path(rel).parent.parts)
-        moved_folder = bool(folder) and current_name(folder, MOVES) is not None
-        if moved_folder or (rel.endswith(".py") and _is_shim(path)):
+        slash = rel.rfind("/")
+        folder = rel[:slash] if slash >= 0 else ""
+        moved_folder = folder_moved.get(folder)
+        if moved_folder is None:
+            moved_folder = bool(folder) and current_name(folder.replace("/", "."), MOVES) is not None
+            folder_moved[folder] = moved_folder
+        if moved_folder or (rel.endswith(".py") and _is_shim(Path(full))):
             found.append(rel)
     return found
 
@@ -243,6 +252,67 @@ def _imported_names(node: ast.AST, package: tuple[str, ...]) -> list[str]:
     return [base, *(f"{base}.{alias.name}" for alias in node.names)]
 
 
+# Statement containers that can legally hold an ast.Import or ast.ImportFrom in Python's grammar.
+_STMT_CONTAINER_TYPES = tuple(
+    t for t in (
+        ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+        ast.For, ast.AsyncFor, ast.While, ast.If, ast.With, ast.AsyncWith,
+        ast.Try, getattr(ast, "TryStar", None), ast.ExceptHandler, ast.Match, ast.match_case,
+    ) if t is not None
+)
+_IMPORT_BLOCK_RE = re.compile(
+    r"(?:^|[;:])[ \t]*(?:"
+    r"from(?:[ \t]|\\\n)+(?:[^\n\\]|\\\n)*import[ \t]*(?:\([^)]*\)|(?:[^\n\\]*\\\n)*[^\n]*)"
+    r"|import[ \t]*(?:[^\n\\]*\\\n)*[^\n]*"
+    r")",
+    re.MULTILINE,
+)
+
+
+def _iter_import_nodes(tree: ast.Module) -> Iterator[ast.Import | ast.ImportFrom]:
+    """Yield every Import/ImportFrom statement without descending into expression subtrees."""
+    stack: list[ast.AST] = list(tree.body)
+    while stack:
+        node = stack.pop()
+        node_type = type(node)
+        if node_type is ast.Import or node_type is ast.ImportFrom:
+            yield node
+        elif node_type in _STMT_CONTAINER_TYPES:
+            for attr in ("body", "orelse", "finalbody", "handlers", "cases"):
+                sub = getattr(node, attr, None)
+                if sub:
+                    stack.extend(sub)
+
+
+def _rg_leaf_candidates(candidates: list[str], pattern: str) -> set[str] | None:
+    """Fast ripgrep pre-filter returning files matching ``pattern``, or None on fallback."""
+    rg = shutil.which("rg")
+    if not rg or not candidates or len(candidates) > 10000:
+        return None
+    try:
+        proc = subprocess.run(
+            [rg, "--no-config", "-l", "--null", "--no-messages", "-e", pattern, "--", *candidates],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            check=False, stdin=subprocess.DEVNULL, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode not in (0, 1):
+        return None
+    return {p for p in proc.stdout.split("\0") if p}
+
+
+def _import_blocks_may_match(text: str, leaf_re: re.Pattern[str]) -> bool:
+    """Return True if any import statement block contains a leaf identifier (sound fallback on `#` + `(`)."""
+    for match in _IMPORT_BLOCK_RE.finditer(text):
+        block = match.group(0)
+        if "(" in block and "#" in block:
+            return True
+        if leaf_re.search(block):
+            return True
+    return False
+
+
 def old_name_importers(tracked: list[str] | None = None, read_text: Callable[[Path], str | None] | None = None,
                        parse_ast: Callable[[Path], ast.Module | None] | None = None,
                        generated_paths: frozenset[str] = frozenset()) -> list[str]:
@@ -255,35 +325,46 @@ def old_name_importers(tracked: list[str] | None = None, read_text: Callable[[Pa
         tracked = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "*.py"],
                                  cwd=ROOT, capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL,
                                  timeout=120).stdout.split("\0")
+    use_default_reader = read_text is None
     read_text = read_text or (lambda path: path.read_text(encoding="utf-8-sig", errors="replace"))
-    if parse_ast is None:
-        def parse_ast(path: Path) -> ast.Module | None:
-            try:
-                return ast.parse(read_text(path) or "")
-            except (SyntaxError, ValueError):
-                return None
+    use_default_parser = parse_ast is None
     outer = [key for key in (*MOVES, *COMPAT_ONLY) if current_name(key.rpartition(".")[0], MOVES) is None]
     if not outer:
         return []
     # Sound whitespace-independent pre-filter: every valid Python import resolving to an outer key must
     # contain "import" and spell the key's final identifier component as a word token.
     leaf_alt = "|".join(sorted({re.escape(key.rpartition(".")[2]) for key in outer}))
-    leaf_re = re.compile(rf"\b(?:{leaf_alt})\b")
+    leaf_pat = rf"\b(?:{leaf_alt})\b"
+    leaf_re = re.compile(leaf_pat)
     compat_files = {f"{mod.replace('.', '/')}.py" for mod in COMPAT_ONLY}
+    candidates = sorted(rel for rel in tracked if rel.endswith(".py")
+                        and rel not in generated_paths and rel not in compat_files
+                        and "/tests/" not in rel
+                        and not rel.startswith(CALLERS_EXEMPT))
+    rg_hits = _rg_leaf_candidates(candidates, leaf_pat) if use_default_reader else None
     found = []
-    for rel in sorted(rel for rel in tracked if rel.endswith(".py")
-                      and rel not in generated_paths and rel not in compat_files
-                      and "/tests/" not in rel
-                      and not rel.startswith(CALLERS_EXEMPT)):
-        path = ROOT / rel
-        text = read_text(path) if path.is_file() else None
-        if not text or "import" not in text or not leaf_re.search(text):
+    root_str = str(ROOT)
+    for rel in candidates:
+        if rg_hits is not None and rel not in rg_hits:
             continue
-        tree = parse_ast(path)
+        full = os.path.join(root_str, rel)
+        if not os.path.isfile(full):
+            continue
+        path = Path(full)
+        text = read_text(path)
+        if not text or "import" not in text or (rg_hits is None and not leaf_re.search(text)):
+            continue
+        if not _import_blocks_may_match(text, leaf_re):
+            continue
+        if use_default_parser:
+            try:
+                tree = ast.parse(text)
+            except (SyntaxError, ValueError):
+                tree = None
+        else:
+            tree = parse_ast(path)
         package = Path(rel).parent.parts
-        for node in ast.walk(tree) if tree else ():
-            if not isinstance(node, (ast.Import, ast.ImportFrom)):
-                continue
+        for node in _iter_import_nodes(tree) if tree else ():
             seen_targets: set[str] = set()
             for name in _imported_names(node, package):
                 if name in COMPAT_ONLY:

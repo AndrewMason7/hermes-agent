@@ -229,3 +229,109 @@ def test_check_accepts_generated_copy_with_relative_sibling_import(repo):
     assert _generate(repo).returncode == 0
     result = _generate(repo, "--check")
     assert result.returncode == 0, result.stdout
+
+
+def test_check_rejects_backslash_continuation_after_import_keywords(repo):
+    _write(repo, {
+        "app/bad_from_cont.py": "from\\\noldpkg import tool\n",
+        "app/bad_import_cont.py": "import\\\nmodel_tools\n",
+        "app/bad_paren_comment.py": "from oldpkg import (\n    # )\n    tool,\n)\n",
+    })
+    result = _generate(repo, "--check")
+    assert result.returncode == 1
+    assert "app/bad_from_cont.py:1: imports the old name oldpkg; import hermes_agent.oldpkg instead" in result.stdout
+    assert "app/bad_import_cont.py:1: imports model_tools, kept only for releases and plugins" in result.stdout
+    assert "app/bad_paren_comment.py:1: imports the old name oldpkg; import hermes_agent.oldpkg instead" in result.stdout
+
+
+def test_rg_leaf_candidates_hardens_flags_and_falls_back(repo, monkeypatch):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("gen_shims_under_test", repo / "scripts/move/generate_shims.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        assert kwargs.get("encoding") == "utf-8"
+        assert kwargs.get("errors") == "replace"
+        return subprocess.CompletedProcess(cmd, 0, stdout="app/hit.py\0", stderr="")
+
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: "/usr/bin/rg")
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    hits = mod._rg_leaf_candidates(["app/hit.py", "-dash.py"], r"\bmodel_tools\b")
+    assert hits == {"app/hit.py"}
+    cmd = seen_cmds[0]
+    assert "--no-config" in cmd
+    dash_idx = cmd.index("--")
+    assert cmd[dash_idx + 1:] == ["app/hit.py", "-dash.py"]
+
+    for exc in (OSError(7, "Argument list too long"), subprocess.TimeoutExpired(["rg"], 30)):
+        def raising_run(*_args, _exc=exc, **_kwargs):
+            raise _exc
+
+        monkeypatch.setattr(mod.subprocess, "run", raising_run)
+        assert mod._rg_leaf_candidates(["app/hit.py"], r"\bmodel_tools\b") is None
+
+
+def test_rg_config_env_does_not_suppress_check(repo, tmp_path):
+    if not shutil.which("rg"):
+        pytest.skip("rg not installed")
+    _write(repo, {"app/bad.py": "from oldpkg.tool import VALUE\n"})
+    rg_cfg = tmp_path / "rgrc"
+    rg_cfg.write_text("--glob\n!*.py\n", encoding="utf-8")
+    env = {**os.environ, "RIPGREP_CONFIG_PATH": str(rg_cfg)}
+    result = subprocess.run([sys.executable, "scripts/move/generate_shims.py", "--check"],
+                            cwd=repo, env=env, capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == 1
+    assert "app/bad.py:1: imports the old name oldpkg.tool" in result.stdout
+
+
+def test_old_name_importers_reads_each_file_once_and_works_without_rg(repo, monkeypatch):
+    import importlib.util
+
+    _write(repo, {"app/bad.py": "from\\\noldpkg import tool\n"})
+    spec = importlib.util.spec_from_file_location("gen_shims_once", repo / "scripts/move/generate_shims.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setattr(mod, "MOVES", {"oldpkg": "hermes_agent.oldpkg"})
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: None)
+    reads: dict[str, int] = {}
+
+    def counting_read(path: Path) -> str:
+        reads[path.name] = reads.get(path.name, 0) + 1
+        return path.read_text(encoding="utf-8-sig", errors="replace")
+
+    found = mod.old_name_importers(tracked=["app/bad.py"], read_text=counting_read)
+    assert reads == {"bad.py": 1}
+    assert found == ["app/bad.py:1: imports the old name oldpkg; import hermes_agent.oldpkg instead"]
+
+
+def test_iter_import_nodes_finds_imports_in_all_stmt_containers(repo):
+    import ast
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("gen_shims_ast", repo / "scripts/move/generate_shims.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    code = """
+def f():
+    try:
+        import model_tools
+    except Exception:
+        with ctx():
+            for _ in items:
+                match x:
+                    case 1:
+                        from oldpkg.tool import VALUE
+"""
+    tree = ast.parse(code)
+    found = [type(n).__name__ for n in mod._iter_import_nodes(tree)]
+    assert sorted(found) == ["Import", "ImportFrom"]
