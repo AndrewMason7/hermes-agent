@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { JSON_RPC_SESSION_NOT_SHOWN, JsonRpcGatewayError, JsonRpcRequestChannel, type JsonRpcTransport } from './json-rpc-channel.js'
+import type { UserDeviceDeclaration } from './user-device.js'
 
 const spyTransport = () => {
   const sent: string[] = []
@@ -635,5 +636,149 @@ describe('JsonRpcRequestChannel', () => {
     const third = sent.at(-1)!
     expect((JSON.parse(third) as { id: string }).id).toBe('srq-3')
     expect((JSON.parse(third) as { result?: { answer?: string } }).result?.answer).toBe('yes')
+  })
+
+  it('retries device withdrawal after a failed withdrawal instead of clearing deviceDeclaredTo early', async () => {
+    const sampleDevice: UserDeviceDeclaration = {
+      arch: 'arm64',
+      cwd: '/Users/me',
+      device_id: 'dev-1',
+      home: '/Users/me',
+      hostname: 'mac',
+      mode: 'ask',
+      os: 'macos',
+      os_version: 'macOS 15.2',
+      shell: '/bin/bash',
+      shell_available: true,
+      temp_dir: '/tmp',
+      username: 'me'
+    }
+    let currentDevice: UserDeviceDeclaration | null = sampleDevice
+    const channel = new JsonRpcRequestChannel({
+      requestIdPrefix: 'd',
+      userDevice: () => currentDevice
+    })
+    const { sent, transport } = spyTransport()
+    const deviceFrames = () =>
+      sent
+        .map(line => JSON.parse(line) as { id: string; method: string; params: Record<string, unknown> })
+        .filter(frame => frame.method === 'client.capabilities' && 'device' in frame.params)
+    const settle = async () => {
+      for (let i = 0; i < 6; i++) {
+        await Promise.resolve()
+      }
+    }
+
+    channel.attach(transport)
+    channel.handleFrame(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { payload: {}, type: 'gateway.ready' } }))
+    const capReq = JSON.parse(sent[0]) as { id: string }
+    channel.handleFrame(JSON.stringify({ id: capReq.id, jsonrpc: '2.0', result: { device_bridge: true, server_requests: [] } }))
+    await settle()
+
+    // Initial declaration succeeds.
+    expect(deviceFrames()).toHaveLength(1)
+    expect(deviceFrames()[0].params).toEqual({ device: sampleDevice })
+    channel.handleFrame(JSON.stringify({ id: deviceFrames()[0].id, jsonrpc: '2.0', result: {} }))
+    await settle()
+
+    // User turns off remote execution; withdrawal request fails transiently (e.g. gateway restarting).
+    currentDevice = null
+    channel.redeclareDevice()
+    await settle()
+    expect(deviceFrames()).toHaveLength(2)
+    expect(deviceFrames()[1].params).toEqual({ device: null })
+    channel.handleFrame(
+      JSON.stringify({ error: { code: 4503, message: 'restarting' }, id: deviceFrames()[1].id, jsonrpc: '2.0' })
+    )
+    await settle()
+
+    // Next redeclareDevice() must retry the withdrawal rather than skipping it as already withdrawn.
+    channel.redeclareDevice()
+    await settle()
+    expect(deviceFrames()).toHaveLength(3)
+    expect(deviceFrames()[2].params).toEqual({ device: null })
+
+    // Once confirmed, another redeclareDevice() with null is a no-op.
+    channel.handleFrame(JSON.stringify({ id: deviceFrames()[2].id, jsonrpc: '2.0', result: {} }))
+    await settle()
+    channel.redeclareDevice()
+    await settle()
+    expect(deviceFrames()).toHaveLength(3)
+  })
+
+  it('rolls back deviceDeclaredTo after a failed initial declaration: rejects device.*, skips spurious withdrawal, and accepts after retry', async () => {
+    const sampleDevice: UserDeviceDeclaration = {
+      arch: 'arm64',
+      cwd: '/Users/me',
+      device_id: 'dev-1',
+      home: '/Users/me',
+      hostname: 'mac',
+      mode: 'ask',
+      os: 'macos',
+      os_version: 'macOS 15.2',
+      shell: '/bin/bash',
+      shell_available: true,
+      temp_dir: '/tmp',
+      username: 'me'
+    }
+    let currentDevice: UserDeviceDeclaration | null = sampleDevice
+    const seen: string[] = []
+    const channel = new JsonRpcRequestChannel({
+      requestIdPrefix: 'd',
+      userDevice: () => currentDevice
+    })
+    const { sent, transport } = spyTransport()
+    const deviceFrames = () =>
+      sent
+        .map(line => JSON.parse(line) as { id: string; method: string; params: Record<string, unknown> })
+        .filter(frame => frame.method === 'client.capabilities' && 'device' in frame.params)
+    const settle = async () => {
+      for (let i = 0; i < 6; i++) {
+        await Promise.resolve()
+      }
+    }
+
+    channel.onRequest(req => {
+      seen.push(`${req.id}:${req.method}`)
+      req.respond({ ok: true })
+    })
+    channel.attach(transport)
+    channel.handleFrame(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { payload: {}, type: 'gateway.ready' } }))
+    const capReq = JSON.parse(sent[0]) as { id: string }
+    channel.handleFrame(JSON.stringify({ id: capReq.id, jsonrpc: '2.0', result: { device_bridge: true, server_requests: [] } }))
+    await settle()
+
+    expect(deviceFrames()).toHaveLength(1)
+    channel.handleFrame(
+      JSON.stringify({ error: { code: 4503, message: 'restarting' }, id: deviceFrames()[0].id, jsonrpc: '2.0' })
+    )
+    await settle()
+
+    // Negative control: after a failed declaration, inbound device.* must be rejected with 4404, not routed.
+    channel.handleFrame(
+      JSON.stringify({ id: 'srv-rejected', jsonrpc: '2.0', method: 'device.exec', params: { device_id: 'dev-1' } })
+    )
+    expect(seen).toEqual([])
+    expect(sent.map(line => JSON.parse(line)).find(frame => frame.id === 'srv-rejected')).toMatchObject({
+      error: { code: JSON_RPC_SESSION_NOT_SHOWN }
+    })
+
+    // Because the backend never accepted the device, switching to null should not send a spurious withdrawal.
+    currentDevice = null
+    channel.redeclareDevice()
+    await settle()
+    expect(deviceFrames()).toHaveLength(1)
+
+    // Positive control: once a retry declaration succeeds, inbound device.* routes normally.
+    currentDevice = sampleDevice
+    channel.redeclareDevice()
+    await settle()
+    expect(deviceFrames()).toHaveLength(2)
+    channel.handleFrame(JSON.stringify({ id: deviceFrames()[1].id, jsonrpc: '2.0', result: {} }))
+    await settle()
+    channel.handleFrame(
+      JSON.stringify({ id: 'srv-accepted', jsonrpc: '2.0', method: 'device.exec', params: { device_id: 'dev-1' } })
+    )
+    expect(seen).toEqual(['srv-accepted:device.exec'])
   })
 })

@@ -31,7 +31,7 @@ from typing import Any, Callable
 
 from tools.user_device.routes import without_asking_user
 from terminal_backends.environment import FileFetchError
-from tools.computer_use.cua_backend import CuaDriverBackend
+from tools.computer_use.cua_backend import CuaDriverBackend, _computer_use_cfg
 from tools.computer_use.cua_backend_session import (
     _NO_JSON, _AsyncBridge, _CuaDriverSession, _cli_result, _outcome_unknown, cli_json)
 from tools.builtin.files.tool import _get_file_ops
@@ -59,14 +59,29 @@ class _ReplyLost(RuntimeError):
     """The driver call may have run, but its answer never arrived."""
 
 
+def _device_no_overlay(device_os: str) -> str:
+    """Overlay policy for the user's computer: ``'on'`` (pass ``--no-overlay`` when the driver
+    supports it), ``'off'`` (keep the overlay), or ``'non_wayland'`` (Linux: disable outside
+    Wayland). Mirrors ``_cua_no_overlay`` for the remote device's OS instead of the agent host's."""
+    val = _computer_use_cfg().get("no_overlay")
+    if val is not None:
+        return "on" if val else "off"
+    if device_os == "macos":
+        return "on"
+    if device_os == "linux":
+        return "non_wayland"
+    return "off"
+
+
 class _DeviceCuaSession(_CuaDriverSession):
     """``_CuaDriverSession``'s surface over the user's computer's shell (see the module docstring)."""
 
     def __init__(self, env_for_call: Callable[[], Any], temp_dir: str, permission_mode: str,
-                 *, windows: bool = False) -> None:
+                 *, windows: bool = False, no_overlay: str = "off") -> None:
         super().__init__(bridge=_AsyncBridge())  # never started: this transport is the device's shell
         self._env_for_call = env_for_call
         self._windows = windows
+        self._no_overlay = no_overlay
         self._permission_mode = permission_mode
         self._temp_dir = temp_dir.rstrip("/") or "/tmp"  # no-tmp: ok — the user's computer's temp dir
         # A Unix socket path is capped near 104 bytes (SUN_LEN): a deep temp dir falls back to /tmp.
@@ -90,7 +105,15 @@ class _DeviceCuaSession(_CuaDriverSession):
         ``_IDLE_EXIT_MIN`` minutes: nothing on this side can reach it after the app quits, the chat's
         grant ended or the gateway went away, so it must not outlive its use on the user's computer."""
         serve = self._driver("serve", "--no-permissions-gate", "--permission-mode", self._permission_mode)
-        return (f"{serve} & d=$!; while kill -0 $d 2>/dev/null; do sleep 30; "
+        prefix = ""
+        if self._no_overlay == "on":
+            prefix = f"ov=''; {shlex.quote(_DRIVER)} serve --help 2>&1 | grep -q -- --no-overlay && ov='--no-overlay'; "
+            serve = f"{serve} $ov"
+        elif self._no_overlay == "non_wayland":
+            prefix = (f"ov=''; [ \"${{XDG_SESSION_TYPE:-}}\" != wayland ] && [ -z \"${{WAYLAND_DISPLAY:-}}\" ] && "
+                      f"{shlex.quote(_DRIVER)} serve --help 2>&1 | grep -q -- --no-overlay && ov='--no-overlay'; ")
+            serve = f"{serve} $ov"
+        return (f"{prefix}{serve} & d=$!; while kill -0 $d 2>/dev/null; do sleep 30; "
                 f"if [ ! -e {self._heartbeat} ] || [ -n \"$(find {self._heartbeat} -mmin +{_IDLE_EXIT_MIN} 2>/dev/null)\" ]; "
                 f"then {self._driver('stop')} >/dev/null 2>&1; kill $d 2>/dev/null; fi; done; rm -f {self._heartbeat}")
 
@@ -203,7 +226,7 @@ class DeviceCuaBackend(CuaDriverBackend):
     """``CuaDriverBackend`` whose driver runs on the user's computer (``_DeviceCuaSession``)."""
 
     def __init__(self, env_for_call: Callable[[], Any], temp_dir: str, permission_mode: str = "standard",
-                 *, windows: bool = False) -> None:
+                 *, windows: bool = False, device_os: str | None = None) -> None:
         if permission_mode == "bounded":
             raise ValueError("computer_use on the user's computer cannot use the bounded permission mode: its "
                              "capability manifest lives on the agent's machine")
@@ -211,7 +234,9 @@ class DeviceCuaBackend(CuaDriverBackend):
         # agent's side (/yolo) must not lift the driver's own ceilings on someone's personal machine.
         self.permission_mode = permission_mode
         self._embedded_daemon = None
-        self._session = _DeviceCuaSession(env_for_call, temp_dir, "standard", windows=windows)
+        resolved_os = device_os or ("windows" if windows else "linux")
+        self._session = _DeviceCuaSession(env_for_call, temp_dir, "standard", windows=windows,
+                                          no_overlay=_device_no_overlay(resolved_os))
         self._clear_active_target()
         self._session_id = f"hermes-{uuid.uuid4().hex[:12]}"
         self._session.set_transport_reset_callback(self._handle_transport_reset)
@@ -241,5 +266,6 @@ def device_backend(device_task: str, permission_mode: str) -> DeviceCuaBackend:
     if route is None:
         raise RuntimeError("the user's computer is not connected to this chat")
     temp_dir = str(route.descriptor.get("temp_dir") or "/tmp")  # no-tmp: ok — the user's computer's temp dir
+    device_os = str(route.descriptor.get("os") or "linux")
     return DeviceCuaBackend(lambda: _get_file_ops(device_task).env, temp_dir, permission_mode,
-                            windows=route.descriptor.get("os") == "windows")
+                            windows=device_os == "windows", device_os=device_os)

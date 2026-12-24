@@ -186,4 +186,32 @@ describe('Remote execution for an SSH alias', () => {
 
     expect(screen.getByRole('switch', { name: 'Remote execution' })).toHaveProperty('disabled', true)
   })
+
+  it('displays the connection label on the status line so per-connection toggles are unambiguous', async () => {
+    $connectionsRegistry.set(registry)
+
+    const { container } = render(<AgentUserDeviceSetting owner={owner} />)
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    const badge = container.querySelector('[data-slot="user-device-connection"]')
+    expect(badge?.textContent).toBe('Box')
+  })
+
+  it('falls back to connectionId when the registry entry has no label', async () => {
+    $connectionsRegistry.set({
+      connections: [{ host: 'vps.lan', id: 'claw', kind: 'ssh', label: '', remoteProfile: 'default' }],
+      primary: 'local',
+      version: 1
+    } as unknown as DesktopConnectionsRegistry)
+
+    const { container } = render(<AgentUserDeviceSetting owner={{ connectionId: 'claw', profile: 'default' }} />)
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    const badge = container.querySelector('[data-slot="user-device-connection"]')
+    expect(badge?.textContent).toBe('claw')
+  })
 })

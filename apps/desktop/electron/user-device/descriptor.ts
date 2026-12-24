@@ -146,6 +146,21 @@ export function shellPath(nativePath: string, platform: NodeJS.Platform): string
 }
 
 const CUA_DRIVER_NAMES = ['cua-driver', 'cua-driver.exe']
+const MACOS_CUA_BUNDLE = ['CuaDriver.app', 'Contents', 'MacOS', 'cua-driver'] as const
+
+function cuaDriverCandidates(platform: NodeJS.Platform): readonly (readonly string[])[] {
+  if (platform === 'darwin') {
+    // Match PM's CuaDriver.binary_rel: macOS TCC attributes Screen Recording and Accessibility
+    // to the signed .app bundle, whereas the bare sibling binary loses window titles.
+    return [MACOS_CUA_BUNDLE, ['cua-driver']]
+  }
+
+  if (platform === 'win32') {
+    return [['cua-driver.exe'], ['cua-driver']]
+  }
+
+  return [['cua-driver'], ['cua-driver.exe']]
+}
 
 /** Inside an install. On macOS the app bundle comes first: its signature holds the screen and input permissions. */
 export const CUA_DRIVER_FILES = [path.join('CuaDriver.app', 'Contents', 'MacOS', 'cua-driver'), ...CUA_DRIVER_NAMES]
@@ -156,6 +171,8 @@ export const CUA_DRIVER_FILES = [path.join('CuaDriver.app', 'Contents', 'MacOS',
  * on PATH (`~/.local/bin`) may predate the runtime contract the backend speaks.
  */
 export function findCuaDriver(host: DescriptorHost): null | string {
+  const candidates = cuaDriverCandidates(host.platform)
+
   for (const root of host.hermesToolsDirs) {
     let entries: string[]
 
@@ -168,7 +185,7 @@ export function findCuaDriver(host: DescriptorHost): null | string {
     const found = entries
       .filter(entry => entry.startsWith('cua-driver-'))
       .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-      .flatMap(entry => CUA_DRIVER_FILES.map(name => path.join(root, entry, name)))
+      .flatMap(entry => candidates.map(parts => path.join(root, entry, ...parts)))
       .find(host.exists)
 
     if (found) {

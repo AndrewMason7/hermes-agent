@@ -3255,6 +3255,8 @@ export interface PdfAttachResult {
   pages: PdfPage[]
   count: number
   text: string
+  native_document?: boolean | null
+  path?: string | null
 }
 export interface PdfPage {
   name?: string | null
@@ -7382,7 +7384,7 @@ export interface RpcMethods {
   'onboarding.state': { params: OnboardingStateParams; result: OnboardingRunStateResult }
   /** Spill a large paste to a file and hand back the inline placeholder. */
   'paste.collapse': { params: PasteCollapseParams; result: PasteCollapseResult }
-  /** Render a PDF's pages to PNG and queue them as images for the next turn. */
+  /** Attach a PDF natively when supported by the active model, or render its pages to PNG. */
   'pdf.attach': { params: PdfAttachParams; result: PdfAttachResult }
   /** Stop an in-flight pet generate/hatch by token (idempotent). */
   'pet.cancel': { params: PetCancelParams; result: PetCancelResult }

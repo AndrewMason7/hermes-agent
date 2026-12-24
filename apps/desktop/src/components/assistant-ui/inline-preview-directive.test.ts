@@ -156,7 +156,9 @@ describe('evaluateIntent', () => {
   // #118973: a sliced JSON payload reached the agent as garbage while the
   // widget believed it sent. Over-length is an explicit rejection now.
   it('rejects an over-length prompt instead of truncating it', () => {
-    const payload = 'FC-FLUSH ' + JSON.stringify(Array.from({ length: 30 }, (_, i) => ({ card: i, rating: 3 })))
+    const payload =
+      'FC-FLUSH ' +
+      JSON.stringify(Array.from({ length: Math.max(30, Math.ceil(MAX_INTENT_LENGTH / 15)) }, (_, i) => ({ card: i, rating: 3 })))
 
     expect(payload.length).toBeGreaterThan(MAX_INTENT_LENGTH)
     expect(evaluateIntent(msg({ prompt: payload }), 'tok', NOW, 0)).toEqual({

@@ -1,3 +1,5 @@
+import path from 'node:path'
+
 import { describe, expect, it } from 'vitest'
 
 import { type DescriptorHost, detectDeviceFacts, shellPath } from './descriptor'
@@ -109,6 +111,62 @@ describe('detectDeviceFacts', () => {
     )
 
     expect(facts.descriptor.os_version).toBe('macOS 15.2')
+  })
+
+  it('prefers the CuaDriver.app bundle binary on macOS over a bare cua-driver sibling', () => {
+    const pkg = path.join('/h/tools', 'cua-driver-0.76.3-darwin-arm64')
+    const bare = path.join(pkg, 'cua-driver')
+    const bundle = path.join(pkg, 'CuaDriver.app', 'Contents', 'MacOS', 'cua-driver')
+    const facts = detectDeviceFacts(
+      host({
+        exists: file => file === '/bin/bash' || file === bare || file === bundle,
+        hermesToolsDirs: ['/h/tools'],
+        platform: 'darwin',
+        readdir: () => ['cua-driver-0.76.3-darwin-arm64'],
+        run: () => '15.2\n'
+      }),
+      'd'
+    )
+
+    expect(facts.descriptor.computer_use).toBe(true)
+    expect(facts.cuaDriver).toBe(bundle)
+  })
+
+  it('falls back to bare cua-driver on macOS when no CuaDriver.app bundle is present', () => {
+    const bare = path.join('/h/tools', 'cua-driver-0.52.0-darwin-arm64', 'cua-driver')
+    const facts = detectDeviceFacts(
+      host({
+        exists: file => file === '/bin/bash' || file === bare,
+        hermesToolsDirs: ['/h/tools'],
+        platform: 'darwin',
+        readdir: () => ['cua-driver-0.52.0-darwin-arm64'],
+        run: () => '15.2\n'
+      }),
+      'd'
+    )
+
+    expect(facts.descriptor.computer_use).toBe(true)
+    expect(facts.cuaDriver).toBe(bare)
+  })
+
+  it('prefers cua-driver.exe over bare cua-driver on Windows', () => {
+    const pkg = path.join('C:\\Users\\me\\.hermes\\tools', 'cua-driver-0.76.3-win32-x64')
+    const bare = path.join(pkg, 'cua-driver')
+    const exe = path.join(pkg, 'cua-driver.exe')
+    const facts = detectDeviceFacts(
+      host({
+        exists: file => file === bare || file === exe,
+        hermesToolsDirs: ['C:\\Users\\me\\.hermes\\tools'],
+        platform: 'win32',
+        readdir: () => ['cua-driver-0.76.3-win32-x64'],
+        release: '10.0.22631',
+        version: 'Windows 10 Pro'
+      }),
+      'd'
+    )
+
+    expect(facts.descriptor.computer_use).toBe(true)
+    expect(facts.cuaDriver).toBe(exe)
   })
 })
 

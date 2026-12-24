@@ -86,7 +86,7 @@ const INTENT_ACK_MESSAGE_TYPE = 'hermes-inline-preview-intent-ack'
  *  Over-length intents are REJECTED back to the widget, never truncated: a
  *  sliced JSON payload reaches the agent as garbage while the widget thinks
  *  it sent. */
-export const MAX_INTENT_LENGTH = 500
+export const MAX_INTENT_LENGTH = 8000
 /** One intent per frame per second; clicks are human-speed. A faster intent
  *  is rejected with `retryAfterMs`, not dropped silently. */
 export const INTENT_THROTTLE_MS = 1000

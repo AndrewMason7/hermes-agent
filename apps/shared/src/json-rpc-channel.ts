@@ -893,8 +893,16 @@ export class JsonRpcRequestChannel {
       return
     }
 
+    const previous = this.deviceDeclaredTo
+
     this.deviceDeclaredTo = device && device.mode !== 'off' ? transport : null
-    await this.request('client.capabilities', { device }).catch(() => undefined)
+    await this.request('client.capabilities', { device }).catch(() => {
+      // Restore the last confirmed state on failure so a failed declaration is not treated as
+      // active and a failed withdrawal retries on the next redeclareDevice().
+      if (this.transport === transport) {
+        this.deviceDeclaredTo = previous
+      }
+    })
   }
 
   /** An older backend refuses the keys it does not advertise (`off_profiles`, `connection_id`): it gets the
