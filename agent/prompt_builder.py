@@ -589,8 +589,6 @@ GOOGLE_MODEL_OPERATIONAL_GUIDANCE = (
     "project structure before making changes. Never guess at file contents.\n"
     "- **Dependency checks:** Never assume a library is available. Check "
     "package.json, requirements.txt, Cargo.toml, etc. before importing.\n"
-    "- **Conciseness:** Keep explanatory text brief — a few sentences, not "
-    "paragraphs. Focus on actions and results over narration.\n"
     # No parallel-tool-call bullet here: PARALLEL_TOOL_CALL_GUIDANCE already carries it for all models.
     "- **Non-interactive commands:** Use flags like -y, --yes, --non-interactive to prevent CLI tools from hanging on "
     "prompts.\n"
