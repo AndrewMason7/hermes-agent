@@ -26,7 +26,7 @@
           ],
           "type": "object"
         },
-        "maxItems": 5,
+        "maxItems": 10,
         "minItems": 1,
         "type": "array"
       }

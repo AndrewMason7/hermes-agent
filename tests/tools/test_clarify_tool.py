@@ -210,9 +210,15 @@ class TestRegistryMultiSelectPassThrough:
 class TestClarifyBatchValidation:
     """Validation of the `questions` batch parameter (issue #18450)."""
 
-    def test_batch_rejects_more_than_five(self):
-        result = _ask(lambda questions: _reply({}), [{"question": f"Q{i}?"} for i in range(6)])
+    def test_batch_rejects_more_than_max(self):
+        result = _ask(lambda questions: _reply({}), [{"question": f"Q{i}?"} for i in range(MAX_QUESTIONS + 1)])
         assert "error" in result
+
+    def test_batch_accepts_max_questions(self):
+        batch = [{"question": f"Q{i}?"} for i in range(MAX_QUESTIONS)]
+        result = _ask(lambda questions: _reply({f"q{i}": f"A{i}" for i in range(len(questions))}), batch)
+        assert len(result["responses"]) == MAX_QUESTIONS
+        assert result["responses"][-1]["user_response"] == f"A{MAX_QUESTIONS - 1}"
 
     def test_batch_rejects_blank_question_text(self):
         result = _ask(lambda questions: _reply({}), [{"question": "Real?"}, {"question": "   "}])
