@@ -7,6 +7,7 @@ per function, so test patches on ``hermes_cli.update_cmd`` and the origin module
 
 from __future__ import annotations
 
+from contextlib import suppress
 import logging
 import subprocess
 import sys
@@ -247,14 +248,26 @@ def select_apply_target(args, branch: str, request: dict, *, git_cmd, stop) -> t
 
     from hermes_cli.release_channels import retrying_reads
     from hermes_cli.source_releases import resolve_source_target
-    from hermes_cli.update_channel import channel_record, read_channel_config, rides_default_channel
+    from hermes_cli.update_channel import (
+        channel_record,
+        configured_update_branch,
+        read_channel_config,
+        rides_default_channel,
+    )
     from hermes_cli.update_cmd_common import _record_stop
 
     if getattr(args, "branch", None):
         return f"origin/{branch}", None, False, None
     root = _uc()._m().PROJECT_ROOT
+    home_config = read_channel_config(Path(request["home"]))
+    if not getattr(args, "channel", None):
+        configured_branch = configured_update_branch(home_config, root)
+        if configured_branch:
+            request["branch"] = configured_branch
+            print(f"→ Update branch (from config): {configured_branch}")
+            return f"origin/{configured_branch}", None, False, None
     selected = _uc()._update_run_channel(args)
-    original = deepcopy(channel_record(read_channel_config(Path(request["home"])), root))
+    original = deepcopy(channel_record(home_config, root))
     print(f"→ Update channel: {selected}")
     try:
         with retrying_reads():
@@ -310,6 +323,79 @@ def fetch_release_tag(git_cmd: list[str], root: Path, request: dict) -> None:
         logger.warning("Could not fetch release tag %s: %s", tag, reason)
         print(f"⚠ Could not fetch the {tag} tag ({reason}); the version shown may name the previous "
               "release until the next update fetches it.")
+
+
+def _semver_key(tag: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in tag.removeprefix("v").split("."))
+
+
+def fetch_upstream_release_tags(
+    git_cmd: list[str], root: Path, *, refresh_stamp: bool = False
+) -> list[str]:
+    """Fetch missing stable SemVer release tags from ``upstream`` when configured.
+
+    On a fork checkout tracking a custom branch, ``origin`` can lag behind ``upstream``'s
+    release tags even after upstream commits are merged, leaving ``version_info`` naming an
+    older release. Only tags matching ``STABLE_TAG_RE`` (``v<M>.<m>.<p>``, no suffix, no
+    CalVer) are fetched, and existing local tags are never overwritten (create-only).
+    When *refresh_stamp* is true and new tags landed, refreshes ``install-stamp.json``
+    (``adopted=True``) so even an already-up-to-date run stops reporting the old release.
+    Best effort and non-fatal: returns the tags fetched, or ``[]`` on skip/failure.
+    """
+    from hermes_cli._subprocess_compat import no_prompt_git_kwargs
+    from hermes_cli.update_channel import STABLE_TAG_RE
+    from hermes_cli.update_cmd import NETWORK_GIT_TIMEOUT_SECONDS
+
+    try:
+        if _git(git_cmd, root, ["remote", "get-url", "upstream"], timeout=10).returncode != 0:
+            return []
+        listed = _git(git_cmd, root, ["ls-remote", "--tags", "--refs", "upstream"],
+                      timeout=NETWORK_GIT_TIMEOUT_SECONDS, **no_prompt_git_kwargs())
+        if listed.returncode != 0:
+            detail = (listed.stderr or "").strip().splitlines()[-1:]
+            reason = detail[0] if detail else "git ls-remote failed"
+            logger.warning("Could not list upstream release tags: %s", reason)
+            print(f"⚠ Could not check upstream release tags ({reason}); continuing.")
+            return []
+        remote_tags = {
+            tag
+            for line in (listed.stdout or "").splitlines()
+            if "\t" in line
+            for tag in (line.split("\t", 1)[1].strip().removeprefix("refs/tags/"),)
+            if STABLE_TAG_RE.fullmatch(tag)
+        }
+        if not remote_tags:
+            return []
+        existing = _git(git_cmd, root, ["for-each-ref", "--format=%(refname:short)", "refs/tags/"], timeout=10)
+        if existing.returncode != 0:
+            detail = (existing.stderr or "").strip().splitlines()[-1:]
+            reason = detail[0] if detail else "git for-each-ref failed"
+            logger.warning("Could not read local tags: %s", reason)
+            print(f"⚠ Could not read local tags ({reason}); skipping upstream release tag sync.")
+            return []
+        local_tags = {line.strip() for line in (existing.stdout or "").splitlines() if line.strip()}
+        missing = sorted(remote_tags - local_tags, key=_semver_key)
+        if not missing:
+            return []
+        refspecs = [f"refs/tags/{tag}:refs/tags/{tag}" for tag in missing]
+        fetched = _git(git_cmd, root, ["fetch", "--no-tags", "upstream", *refspecs],
+                       timeout=NETWORK_GIT_TIMEOUT_SECONDS, **no_prompt_git_kwargs())
+        if fetched.returncode != 0:
+            detail = (fetched.stderr or "").strip().splitlines()[-1:]
+            reason = detail[0] if detail else "git fetch failed"
+            logger.warning("Could not fetch upstream release tags %s: %s", ", ".join(missing), reason)
+            print(f"⚠ Could not fetch upstream release tag(s) ({reason}); the version shown may lag.")
+            return []
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Could not sync upstream release tags: %s", exc)
+        print(f"⚠ Could not sync upstream release tags ({exc}); continuing.")
+        return []
+    print(f"✓ Fetched {len(missing)} upstream release tag(s): {', '.join(missing)}")
+    if refresh_stamp:
+        from hermes_cli.source_stamp import write_source_stamp
+        with suppress(Exception):
+            write_source_stamp(root, adopted=True)
+    return missing
 
 
 def hold_channel_release_behind_runtime(git_cmd, target_ref: str, channel: str) -> str | None:

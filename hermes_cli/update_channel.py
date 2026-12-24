@@ -254,9 +254,28 @@ def _install_records(config: Optional[dict]) -> dict:
 
 
 def channel_record(config: Optional[dict], project_root: Optional[Path] = None) -> dict:
-    """This install's ``{path, channel}`` record from config, or ``{}``."""
+    """This install's ``{path, channel, branch?}`` record from config, or ``{}``."""
     record = _install_records(config).get(install_id(project_root))
     return record if isinstance(record, dict) else {}
+
+
+def configured_update_branch(config: Optional[dict], project_root: Optional[Path] = None) -> str | None:
+    """Optional per-install ``branch`` override from ``update.installs.<id>``, or None."""
+    raw = channel_record(config, project_root).get("branch")
+    if not isinstance(raw, str):
+        return None
+    return raw.strip() or None
+
+
+def resolve_update_check_branch(args: Any, project_root: Path, fallback_branch: str) -> tuple[str, bool]:
+    """Return ``(branch, branch_explicit)`` for ``hermes update --check``, honoring config ``branch``."""
+    if getattr(args, "branch", None):
+        return fallback_branch, True
+    if not getattr(args, "channel", None):
+        configured = configured_update_branch(read_channel_config(), project_root)
+        if configured:
+            return configured, True
+    return fallback_branch, False
 
 
 def _package_channel(stamp: dict) -> bool:

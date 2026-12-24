@@ -1948,6 +1948,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
             sys.exit(1)
 
         _check.fetch_release_tag(git_cmd, _m().PROJECT_ROOT, completion_request)
+        _check.fetch_upstream_release_tags(git_cmd, _m().PROJECT_ROOT, refresh_stamp=True)
         current_branch = _current_branch_name(git_cmd, check=True)
         _commit.record_run_start(git_cmd, _m().PROJECT_ROOT)
         held_message = None

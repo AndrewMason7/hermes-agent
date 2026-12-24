@@ -1997,15 +1997,12 @@ def _update_preflight_handled(args) -> bool:
         sys.exit(2)
 
     if getattr(args, "check", False):
-        # --check honors --branch so its answer matches what update would pull.
-        branch = _resolve_update_branch(args)
+        from hermes_cli.update_channel import resolve_update_check_branch
         from hermes_cli.update_cmd import _cmd_update_check
 
-        _cmd_update_check(
-            branch=branch,
-            branch_explicit=bool(getattr(args, "branch", None)),
-            **({"channel": args.channel} if getattr(args, "channel", None) else {}),
-        )
+        branch, branch_explicit = resolve_update_check_branch(args, PROJECT_ROOT, _resolve_update_branch(args))
+        _cmd_update_check(branch=branch, branch_explicit=branch_explicit,
+                          **({"channel": args.channel} if getattr(args, "channel", None) else {}))
         return True
     return False
 
