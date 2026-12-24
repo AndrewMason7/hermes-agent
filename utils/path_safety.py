@@ -15,8 +15,8 @@ def validate_within_dir(path: Path, root: Path) -> Optional[str]:
 
 
 def has_traversal_component(path_str: str) -> bool:
-    """Cheap pre-check for a literal ``..`` component before full resolution."""
-    return ".." in Path(path_str).parts
+    """Cheap pre-check for a literal ``..`` component across POSIX and Windows separators."""
+    return ".." in path_str.replace("\\", "/").split("/")
 
 
 # Control chars + Unicode line separators (NEL, LS, PS): newline-bearing paths are legal POSIX

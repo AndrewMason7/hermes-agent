@@ -8,11 +8,20 @@ turns both off).  Semantics mirror the shell scripts they replace; anything they
 (a FIFO, a device, an unexpected error) returns None and the caller takes the shell path.
 """
 import contextlib
+import difflib
 import hashlib
+import ntpath
 import os
+import re
 import secrets
 import stat
-from typing import Optional
+from typing import Callable, Iterable, Optional
+
+from tools.builtin.files.models import (
+    _strip_terminal_fence_leaks,
+    filename_match_key,
+    skip_dense_prefix,
+)
 
 _UTF8_BOM = b"\xef\xbb\xbf"
 
@@ -48,6 +57,50 @@ def probe(path: str, want_text: bool) -> Optional[tuple[bool, Optional[bytes]]]:
     return data.startswith(_UTF8_BOM), data
 
 
+def atomic_write_shell_script(
+    q_parent: str,
+    q_path: str,
+    tmpl: str,
+    *,
+    hash_sentinel: Optional[str] = None,
+) -> str:
+    """POSIX shell script for atomic writes: resolves symlinks, refuses dirs/FIFOs/devices,
+    keeps existing modes (or ``=rw`` minus umask on new files), and cleans up ``$tmp`` on exit.
+    When ``hash_sentinel`` is given, emits a fenced post-``mv`` sha256 of ``"$t"`` without
+    failing the committed write if hashing is unavailable."""
+    script = (
+        "set -e; "
+        f"d={q_parent}; t={q_path}; "
+        'if [ -L "$t" ]; then '
+        'rt="$(readlink -f "$t" 2>/dev/null || realpath "$t" 2>/dev/null || true)"; '
+        'if [ -z "$rt" ]; then '
+        'echo "Cannot write \'$t\': symlink target could not be resolved (loop or dangling link)." >&2; exit 1; '
+        "fi; "
+        't="$rt"; d="$(dirname "$t")"; '
+        "fi; "
+        'if [ -d "$t" ]; then echo "Cannot write \'$t\': path is a directory." >&2; exit 1; '
+        'elif [ -e "$t" ] && [ ! -f "$t" ]; then echo "Cannot write \'$t\': not a regular file (FIFO, socket, or device)." >&2; exit 1; fi; '
+        'mkdir -p "$d"; '
+        'tmp="$(mktemp -p "$d" ' + tmpl + ' 2>/dev/null '
+        '|| mktemp "$d/.hermes-tmp.$$.XXXXXX" 2>/dev/null '
+        '|| true)"; '
+        '[ -n "$tmp" ] || { echo "atomic write: could not create temp file" >&2; exit 1; }; '
+        'trap \'rm -f "$tmp"\' EXIT; '
+        'if [ -e "$t" ]; then '
+        'm="$(stat -c%a "$t" 2>/dev/null || stat -f%Lp "$t" 2>/dev/null || true)"; '
+        '[ -n "$m" ] && chmod "$m" "$tmp" 2>/dev/null || true; '
+        "fi; "
+        'cat > "$tmp"; '
+        'if [ ! -e "$t" ]; then chmod "=rw" "$tmp" 2>/dev/null || true; fi; '
+        'mv -f -- "$tmp" "$t"; '
+        "trap - EXIT"
+    )
+    if hash_sentinel:
+        hash_cmd = sha256_shell_script('"$t"')
+        script += f"; echo {hash_sentinel}; {hash_cmd} || true"
+    return script
+
+
 def atomic_write(path: str, data: bytes) -> Optional[str]:
     """Replace ``path`` with ``data`` atomically; None on success, else an error message.
 
@@ -64,9 +117,15 @@ def atomic_write(path: str, data: bytes) -> Optional[str]:
     try:
         os.makedirs(parent, exist_ok=True)
         try:
-            mode: Optional[int] = stat.S_IMODE(os.stat(target).st_mode)
+            st = os.stat(target)
         except FileNotFoundError:
             mode = None
+        else:
+            if stat.S_ISDIR(st.st_mode):
+                return f"Cannot write '{path}': path is a directory."
+            if not stat.S_ISREG(st.st_mode):
+                return f"Cannot write '{path}': not a regular file (FIFO, socket, or device)."
+            mode = stat.S_IMODE(st.st_mode)
         tmp = os.path.join(parent, f".hermes-tmp.{secrets.token_hex(6)}")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
                      0o666 if mode is None else 0o600)
@@ -88,6 +147,20 @@ def atomic_write(path: str, data: bytes) -> Optional[str]:
     return None
 
 
+def check_regular_target(path: str) -> Optional[str]:
+    """Classify a local target without blocking on FIFOs: ``"missing"``, ``"not_regular"``, or ``None``."""
+    try:
+        fd = _open_regular(path)
+    except _NotRegular:
+        return "not_regular"
+    except OSError:
+        return None
+    if fd is None:
+        return "not_regular" if os.path.islink(path) else "missing"
+    os.close(fd)
+    return None
+
+
 def sha256_of(path: str) -> Optional[str]:
     """Hex sha256 of the regular file at ``path``; None when it cannot be read natively."""
     try:
@@ -103,4 +176,306 @@ def sha256_of(path: str) -> Optional[str]:
     return digest.hexdigest()
 
 
-__all__ = ["atomic_write", "probe", "sha256_of"]
+def parent_dir(path: str) -> str:
+    """Parent directory of *path*, handling Windows drive paths on POSIX controllers."""
+    if re.match(r"^[A-Za-z]:[\\/]", path):
+        return ntpath.dirname(path) or "."
+    return os.path.dirname(path) or "."
+
+
+def read_probe_shell_script(
+    arg: str,
+    offset: int,
+    end_line: int,
+    line_clamp_bytes: int,
+    sentinel: str,
+    *,
+    unreadable_sentinel: str,
+    directory_sentinel: str,
+    not_regular_sentinel: str,
+    missing_sentinel: str,
+) -> str:
+    """One compound shell command answering every question ``read_file`` asks."""
+    mark = f"echo {sentinel}"
+    return (
+        f"if [ -f {arg} ]; then "
+        f"if [ ! -r {arg} ]; then echo {unreadable_sentinel}; else "
+        f"wc -c < {arg} 2>/dev/null; {mark}; "
+        f"{{ head -c 1000 | base64; }} 2>/dev/null < {arg}; __hs=$?; {mark}; "
+        f"{{ sed -n '{offset},{end_line}p' | cut -b1-{line_clamp_bytes}; }} 2>/dev/null < {arg}; __hr=$?; {mark}; "
+        f"wc -l < {arg} 2>/dev/null; {mark}; "
+        f"tail -c 1 -- {arg} 2>/dev/null | wc -l; {mark}; "
+        f'echo "$__hs $__hr"; fi; '
+        f"elif [ -d {arg} ]; then echo {directory_sentinel}; "
+        f"elif [ -e {arg} ] || [ -L {arg} ]; then echo {not_regular_sentinel}; "
+        f"else echo {missing_sentinel}; fi"
+    )
+
+
+def write_probe_shell_script(
+    arg: str,
+    sentinel: str,
+    body: Optional[str],
+    *,
+    missing_sentinel: str,
+) -> str:
+    """One compound shell command for the on-disk questions ``write_file`` asks."""
+    if body == "cat":
+        body_cmd = f"cat -- {arg} 2>/dev/null"
+    elif body == "sample":
+        body_cmd = f"head -c 4096 -- {arg} 2>/dev/null"
+    else:
+        body_cmd = ":"
+    return (
+        f"if [ -f {arg} ]; then "
+        f"head -c 3 -- {arg} 2>/dev/null | base64 2>/dev/null; echo {sentinel}; "
+        f"{body_cmd}; "
+        f"else echo {missing_sentinel}; fi"
+    )
+
+
+def sha256_shell_script(quoted_path: str) -> str:
+    """Portable shell command printing the sha256 digest of ``quoted_path`` via stdin."""
+    return (
+        "(if command -v sha256sum >/dev/null 2>&1; then sha256sum; "
+        f"else shasum -a 256; fi) 2>/dev/null < {quoted_path}"
+    )
+
+
+def parse_sha256_output(output: str) -> Optional[str]:
+    """Extract a lowercase 64-hex sha256 digest from the first whitespace token of *output*."""
+    tokens = output.split()
+    if tokens and re.fullmatch(r"[0-9a-fA-F]{64}", tokens[0]):
+        return tokens[0].lower()
+    return None
+
+
+def parse_fenced_sha256(output: str, sentinel: str) -> Optional[str]:
+    """Extract a post-write sha256 emitted after ``sentinel`` on its own line."""
+    marker = sentinel + "\n"
+    idx = output.rfind(marker)
+    if idx < 0:
+        return None
+    tail = _strip_terminal_fence_leaks(output[idx + len(marker):])
+    return parse_sha256_output(tail)
+
+
+def probe_regular_file_native(path: str) -> Optional[tuple[int, str]]:
+    """Classify a local POSIX path without blocking on FIFOs.
+
+    Returns ``(file_size, status)`` matching ``_probe_regular_file`` (``"ok"``,
+    ``"missing"``, ``"not_regular"``, ``"unreadable"``), or ``None`` to fall back
+    to the shell probe on unexpected OS errors.
+    """
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return (0, "not_regular") if os.path.islink(path) else (0, "missing")
+    except PermissionError:
+        return None
+    except OSError:
+        return (0, "not_regular") if os.path.islink(path) else None
+    if not stat.S_ISREG(st.st_mode):
+        return 0, "not_regular"
+    # Use os.access rather than os.open()+os.close(): closing any fd to an open
+    # inode in this process drops all POSIX fcntl locks held on it (e.g. live
+    # SQLite databases).
+    if not os.access(path, os.R_OK):
+        return 0, "unreadable"
+    return st.st_size, "ok"
+
+
+def read_file_raw_native(
+    path: str,
+    max_bytes: int,
+    *,
+    is_image_fn: Callable[[str], bool],
+    has_binary_ext_fn: Callable[[str], bool],
+    is_binary_bytes_fn: Callable[[bytes], bool],
+) -> tuple[str, dict]:
+    """Read a local POSIX regular file natively for ``read_file_raw``.
+
+    Single ``O_RDONLY | O_NONBLOCK`` open + ``fstat`` avoids stat-then-open races
+    and never blocks on FIFOs. Returns ``(status, payload)`` where ``status`` is
+    one of ``"ok"``, ``"missing"``, ``"not_regular"``, ``"unreadable"``,
+    ``"image"``, ``"binary"``, ``"too_large"``, or ``"fallback"``.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (FileNotFoundError, NotADirectoryError):
+        return ("not_regular", {}) if os.path.islink(path) else ("missing", {})
+    except PermissionError:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return "fallback", {}
+        return ("unreadable", {}) if stat.S_ISREG(st.st_mode) else ("not_regular", {})
+    except OSError:
+        if os.path.islink(path):
+            return "not_regular", {}
+        return "fallback", {}
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "not_regular", {}
+        file_size = st.st_size
+        if is_image_fn(path):
+            return "image", {"file_size": file_size}
+        with open(fd, "rb", closefd=False) as fh:
+            sample = fh.read(1000)
+            if has_binary_ext_fn(path) or is_binary_bytes_fn(sample):
+                return "binary", {"file_size": file_size, "sample": sample}
+            if file_size > max_bytes:
+                return "too_large", {"file_size": file_size}
+            remaining = max_bytes - len(sample)
+            rest = fh.read(remaining + 1) if remaining >= 0 else b""
+            data = sample + rest
+            if len(data) > max_bytes:
+                return "too_large", {"file_size": len(data)}
+            effective_size = len(data) if file_size == 0 and data else file_size
+            return "ok", {"data": data, "file_size": effective_size}
+    except PermissionError:
+        return "unreadable", {}
+    except OSError:
+        return "fallback", {}
+    finally:
+        os.close(fd)
+
+
+def list_dir_entries_native(dir_path: str, *, limit_head: bool = False) -> Optional[list[str]]:
+    """Sorted entry names from ``os.listdir`` on local POSIX; None on OSError."""
+    try:
+        entries = sorted(os.listdir(dir_path))
+    except OSError:
+        return None
+    return entries[:50] if limit_head else entries
+
+
+def find_unicode_variant_match(path: str, entries: list[str]) -> Optional[str]:
+    """Unique unicode-equivalent entry name in ``entries`` for ``path``, or None."""
+    dir_path = os.path.dirname(path) or "."
+    filename = os.path.basename(path)
+    if not filename or not entries:
+        return None
+    target = filename_match_key(filename)
+    candidates = [
+        entry for entry in entries
+        if entry and entry != filename and filename_match_key(entry) == target
+    ]
+    if len(candidates) == 1:
+        return os.path.join(dir_path, candidates[0]) if dir_path != "." or "/" in path else candidates[0]
+    return None
+
+
+def rank_similar_files(dir_path: str, filename: str, entries: list[str], *, limit: int = 5) -> list[str]:
+    """Up to ``limit`` similar filenames from the first 50 entries in ``dir_path``."""
+    basename_no_ext = os.path.splitext(filename)[0].lower()
+    ext = os.path.splitext(filename)[1].lower()
+    lower_name = filename.lower()
+    scored: list[tuple[int, str]] = []
+    for f in entries[:50]:
+        if not f:
+            continue
+        lf = f.lower()
+        score = 0
+        if lf == lower_name:
+            score = 100
+        elif os.path.splitext(f)[0].lower() == basename_no_ext:
+            score = 90
+        elif lf.startswith(lower_name) or lower_name.startswith(lf):
+            score = 70
+        elif lower_name in lf:
+            score = 60
+        elif lf in lower_name and len(lf) > 2:
+            score = 40
+        elif ext and os.path.splitext(f)[1].lower() == ext:
+            common = set(lower_name) & set(lf)
+            if len(common) >= max(len(lower_name), len(lf)) * 0.4:
+                score = 30
+        if score == 0 and difflib.SequenceMatcher(None, lower_name, lf).ratio() >= 0.8:
+            score = 50
+        if score > 0:
+            scored.append((score, os.path.join(dir_path, f)))
+    scored.sort(key=lambda x: -x[0])
+    return [fp for _, fp in scored[:limit]]
+
+
+def scan_page_stream(
+    chunks: Iterable[tuple[bool, bytes]],
+    offset: int,
+    limit: int,
+    clamp: int,
+) -> tuple[list[bytes], int, int, int, int, bytes, bytes]:
+    """Scan ``(prefix, chunk)`` pairs once: collect clamped page lines, line count, and sha256."""
+    end_line = offset + limit - 1
+    page: list[bytes] = []
+    total_lines = 0
+    lineno = 1              # the line currently being scanned
+    kept = bytearray()      # first ``clamp`` bytes of that line
+    have_partial = False    # that line has bytes but no newline yet
+    last_byte = b""
+    bytes_read = 0
+    digest = hashlib.sha256()
+    for prefix, chunk in chunks:
+        bytes_read += len(chunk)
+        digest.update(chunk)
+        last_byte = chunk[-1:]
+        if prefix:
+            total_lines += chunk.count(b"\n")
+            lineno = total_lines + 1
+            offset, end_line = lineno, lineno + limit - 1
+            continue
+        pos, n = 0, len(chunk)
+        if cnt := skip_dense_prefix(chunk, offset - lineno):
+            total_lines += cnt
+            lineno += cnt
+            have_partial = not chunk.endswith(b"\n")
+            continue
+        while pos < n:
+            if lineno > end_line:
+                # Count the unread suffix in bulk, including the chunk
+                # where the page ends. The digest still covers every byte.
+                total_lines += chunk.count(b"\n", pos)
+                break
+            nl = chunk.find(b"\n", pos)
+            in_page = offset <= lineno
+            if nl < 0:
+                if in_page and len(kept) < clamp:
+                    kept += chunk[pos:pos + (clamp - len(kept))]
+                have_partial = True
+                break
+            if in_page:
+                if len(kept) < clamp:
+                    kept += chunk[pos:min(nl, pos + (clamp - len(kept)))]
+                page.append(bytes(kept) + b"\n")
+            kept = bytearray()
+            have_partial = False
+            total_lines += 1
+            lineno += 1
+            pos = nl + 1
+    if have_partial and offset <= lineno <= end_line:
+        # ``sed`` prints a final line that lacks a newline; ``cut`` adds one.
+        page.append(bytes(kept) + b"\n")
+    return page, offset, end_line, total_lines, bytes_read, last_byte, digest.digest()
+
+
+__all__ = [
+    "atomic_write",
+    "atomic_write_shell_script",
+    "check_regular_target",
+    "find_unicode_variant_match",
+    "list_dir_entries_native",
+    "parent_dir",
+    "parse_fenced_sha256",
+    "parse_sha256_output",
+    "probe",
+    "probe_regular_file_native",
+    "rank_similar_files",
+    "read_file_raw_native",
+    "read_probe_shell_script",
+    "scan_page_stream",
+    "sha256_of",
+    "sha256_shell_script",
+    "write_probe_shell_script",
+]

@@ -54,7 +54,7 @@ def maybe_correct_backslash_doubling(old_string: str, new_string: str, content: 
     return halved_old, new_string
 
 
-_QUOTE_WITH_BACKSLASHES_RE = {q: re.compile(r"(\\*)" + q) for q in ("'", '"')}
+_QUOTE_WITH_BACKSLASHES_RE = {q: re.compile(r"(?<!\\)(\\*)" + q) for q in ("'", '"')}
 
 
 def _strip_spurious_quote_escapes(s: str) -> str:

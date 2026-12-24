@@ -596,3 +596,182 @@ def test_read_file_on_fifo_errors_without_blocking(tmp_path, monkeypatch):
     os.mkfifo(fifo)
     res = _j(read_file_tool(str(fifo), task_id="tfifo"))
     assert res.get("success") is False and "block" in res.get("note", "").lower()
+
+
+@pytest.mark.platforms("posix")
+def test_remote_read_file_lists_directories_and_still_blocks_fifos(tmp_path, monkeypatch):
+    """Non-host backends (device='user', SSH, containers) must list directories just like local read_file,
+    without breaking regular reads or blocking on FIFOs / dangling symlinks."""
+    _bind_local(monkeypatch, tmp_path)
+    # Force the real ShellFileOperations path (non-host) while executing real shell commands in tmp_path.
+    monkeypatch.setattr("tools.builtin.files.tool._file_ops_uses_host_paths", lambda _ops: False)
+    from tools.builtin.files.tool import _get_file_ops
+    ops = _get_file_ops("tremotedir")
+    monkeypatch.setattr(ops, "_native_read_enabled", lambda: False)
+
+    target = tmp_path / "sample_dir"
+    target.mkdir()
+    (target / "zeta_sub").mkdir()
+    (target / "alpha.txt").write_text("hello remote\n", encoding="utf-8")
+    (target / "link_alpha").symlink_to("alpha.txt")
+    (target / "dangling_link").symlink_to("does_not_exist")
+
+    # Directory read returns the same listing schema as local read_file: dirs first, symlink targets, total_entries.
+    res = _j(read_file_tool(str(target), task_id="tremotedir"))
+    assert res.get("error") is None, res
+    assert res.get("is_directory") is True
+    assert res.get("total_entries") == 4
+    content = res.get("content", "")
+    assert "zeta_sub/" in content
+    assert "alpha.txt" in content
+    assert "link_alpha -> alpha.txt" in content
+    assert "dangling_link -> does_not_exist" in content
+    assert content.index("zeta_sub/") < content.index("alpha.txt")
+
+    # Regular file read still works and does NOT leak an internal is_directory key into to_dict().
+    file_res = _j(read_file_tool(str(target / "alpha.txt"), task_id="tremotedir"))
+    assert file_res.get("error") is None
+    assert "hello remote" in file_res.get("content", "")
+    assert "is_directory" not in file_res
+
+    # Negative controls: FIFOs and dangling symlinks still return the non-regular error without blocking.
+    fifo = tmp_path / "remote_pipe"
+    os.mkfifo(fifo)
+    fifo_res = _j(read_file_tool(str(fifo), task_id="tremotedir"))
+    assert "not a regular file" in (fifo_res.get("error") or "")
+
+    dangling_res = _j(read_file_tool(str(target / "dangling_link"), task_id="tremotedir"))
+    assert "not a regular file" in (dangling_res.get("error") or "")
+
+    # Programmatic (structured=True) listing includes structured entries dicts matching local read_file.
+    structured = ops.list_directory(str(target), structured=True)
+    assert structured is not None and structured.get("is_directory") is True
+    assert {e["name"] for e in structured["entries"]} == {"zeta_sub", "alpha.txt", "link_alpha", "dangling_link"}
+
+    # Fallback when remote python3/python is unavailable still lists via ls -la.
+    monkeypatch.setattr(ops, "_exec_python_snippet", lambda *a, **kw: type("R", (), {"exit_code": 127, "stdout": "python3: not found"})())
+    fallback = ops.list_directory(str(target), structured=False)
+    assert fallback is not None and fallback.get("is_directory") is True
+    assert "alpha.txt" in fallback.get("content", "")
+
+
+def test_directory_listing_honors_offset_and_limit(tmp_path, monkeypatch):
+    """Both host and remote directory listings paginate cleanly with offset/limit/next_offset."""
+    target = tmp_path / "paginated_dir"
+    target.mkdir()
+    (target / "dir_a").mkdir()
+    for idx in range(5):
+        (target / f"file_{idx}.txt").write_text(f"row {idx}\n", encoding="utf-8")
+
+    # Local host path via read_file_tool
+    _bind_local(monkeypatch, tmp_path)
+    page1 = _j(read_file_tool(str(target), offset=1, limit=2, task_id="tdirpage_local"))
+    assert page1.get("is_directory") is True
+    assert page1.get("total_entries") == 6
+    assert page1.get("truncated") is True
+    assert page1.get("next_offset") == 3
+    page1_rows = page1["content"].splitlines()
+    assert len(page1_rows) == 3  # header + 2 entries
+    assert "dir_a/" in page1_rows[1]
+    assert "file_0.txt" in page1_rows[2]
+
+    page2 = _j(read_file_tool(str(target), offset=3, limit=2, task_id="tdirpage_local"))
+    assert page2.get("truncated") is True
+    assert page2.get("next_offset") == 5
+    assert "file_1.txt" in page2["content"] and "file_2.txt" in page2["content"]
+
+    page3 = _j(read_file_tool(str(target), offset=5, limit=10, task_id="tdirpage_local"))
+    assert page3.get("truncated") is None
+    assert page3.get("next_offset") is None
+    assert "file_3.txt" in page3["content"] and "file_4.txt" in page3["content"]
+
+    past_end = _j(read_file_tool(str(target), offset=99, limit=5, task_id="tdirpage_local"))
+    assert past_end.get("total_entries") == 6
+    assert past_end.get("truncated") is None
+    assert len(past_end["content"].splitlines()) == 1  # header only
+
+    # Remote ShellFileOperations path (Python scandir + ls -la fallback)
+    monkeypatch.setattr("tools.builtin.files.tool._file_ops_uses_host_paths", lambda _ops: False)
+    from tools.builtin.files.tool import _get_file_ops
+    ops = _get_file_ops("tdirpage_remote")
+    monkeypatch.setattr(ops, "_native_read_enabled", lambda: False)
+
+    remote_p1 = _j(read_file_tool(str(target), offset=1, limit=2, task_id="tdirpage_remote"))
+    assert remote_p1.get("is_directory") is True
+    assert remote_p1.get("total_entries") == 6
+    assert remote_p1.get("truncated") is True
+    assert remote_p1.get("next_offset") == 3
+    assert len(remote_p1["content"].splitlines()) == 3
+    assert "dir_a/" in remote_p1["content"] and "file_0.txt" in remote_p1["content"]
+    assert "file_4.txt" not in remote_p1["content"]
+
+    remote_struct = ops.list_directory(str(target), structured=True, offset=2, limit=2)
+    assert remote_struct is not None
+    assert [e["name"] for e in remote_struct["entries"]] == ["file_0.txt", "file_1.txt"]
+    assert remote_struct.get("next_offset") == 4
+
+    monkeypatch.setattr(
+        ops,
+        "_exec_python_snippet",
+        lambda *a, **kw: type("R", (), {"exit_code": 127, "stdout": "python3: not found"})(),
+    )
+    fb = ops.list_directory(str(target), structured=False, offset=1, limit=2)
+    assert fb is not None and fb.get("is_directory") is True
+    assert len(fb["content"].splitlines()) == 2
+    assert fb.get("truncated") is True
+    assert fb.get("next_offset") == 3
+
+
+def test_file_handlers_reject_missing_or_blank_path_instead_of_falling_back_to_cwd(tmp_path, monkeypatch):
+    """Regression (#124860): missing/blank/None/wrong-key paths must return actionable errors
+    instead of silently reading or searching the session cwd."""
+    _bind_local(monkeypatch, tmp_path)
+    sample = tmp_path / "hello.txt"
+    sample.write_text("hi\n", encoding="utf-8")
+
+    # _handle_read_file: reject absent, wrong-key, blank, whitespace, None, and non-string path.
+    for bad in [{}, {"file_path": str(sample)}, {"path": ""}, {"path": "   "}, {"path": None}, {"path": 123}]:
+        res = _j(file_tools._handle_read_file(bad, task_id="tguard"))
+        assert "missing required field 'path'" in (res.get("error") or ""), (bad, res)
+    ok_read = _j(file_tools._handle_read_file({"path": str(sample)}, task_id="tguard"))
+    assert "hi" in ok_read.get("content", "")
+
+    # _handle_patch: reject replace calls missing/blank/wrong-key/non-string path, keep V4A & valid replace working.
+    for bad in [
+        {"file_path": str(sample), "old_string": "hi", "new_string": "bye"},
+        {"path": "", "old_string": "hi", "new_string": "bye"},
+        {"path": "   ", "old_string": "hi", "new_string": "bye"},
+        {"path": None, "old_string": "hi", "new_string": "bye"},
+        {"path": 123, "old_string": "hi", "new_string": "bye"},
+    ]:
+        res = _j(file_tools._handle_patch(bad, task_id="tguard"))
+        assert "missing required field 'path'" in (res.get("error") or ""), (bad, res)
+    ok_patch = _j(file_tools._handle_patch(
+        {"path": str(sample), "old_string": "hi", "new_string": "bye"}, task_id="tguard"
+    ))
+    assert not ok_patch.get("error"), ok_patch
+    assert sample.read_text(encoding="utf-8") == "bye\n"
+    v4a = f"*** Begin Patch\n*** Update File: {sample}\n@@\n-bye\n+again\n*** End Patch"
+    ok_v4a = _j(file_tools._handle_patch({"patch": v4a}, task_id="tguard"))
+    assert not ok_v4a.get("error"), ok_v4a
+    assert sample.read_text(encoding="utf-8") == "again\n"
+
+    # _handle_search_files: refuse missing/blank path when paired with unknown keys, keep default '.' otherwise.
+    for bad in [
+        {"file_path": str(tmp_path), "pattern": "again"},
+        {"dir": str(tmp_path), "target": "files", "pattern": "*.txt"},
+        {"path": "", "folder": str(tmp_path), "pattern": "again"},
+        {"path": None, "directory": str(tmp_path), "target": "files"},
+    ]:
+        res = _j(file_tools._handle_search_files(bad, task_id="tguard"))
+        assert "missing 'path'" in (res.get("error") or "") and "unknown parameter" in (res.get("error") or ""), (bad, res)
+    # Well-formed calls without path (or with blank/null path and no unknown keys per #112424) still default to '.'.
+    ok_default = _j(file_tools._handle_search_files({"pattern": "again"}, task_id="tguard"))
+    assert not ok_default.get("error"), ok_default
+    ok_blank = _j(file_tools._handle_search_files({"path": "", "pattern": "again"}, task_id="tguard"))
+    assert not ok_blank.get("error"), ok_blank
+    ok_null = _j(file_tools._handle_search_files({"path": None, "target": "files", "pattern": "*.txt"}, task_id="tguard"))
+    assert not ok_null.get("error"), ok_null
+    # Valid explicit path still runs even if an extra unknown key rides along.
+    ok_explicit = _j(file_tools._handle_search_files({"path": str(tmp_path), "pattern": "again", "extra_hint": "x"}, task_id="tguard"))
+    assert not ok_explicit.get("error"), ok_explicit

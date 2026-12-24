@@ -61,13 +61,34 @@ class FileAuthority:
     #: The SSH workspace reader the file is read through (``target`` is then a path on that
     #: machine), or None for a file on this host.
     workspace: Any = None
+    #: Saved SSH machine id and endpoint fingerprint captured at mint time so a ticket stops
+    #: working the instant the machine is denied, removed, or retargeted.
+    device_id: str | None = None
+    device_fingerprint: tuple[str, str, int, str] | None = None
 
     def check_live(self) -> None:
-        """``FileNotFoundError`` once a named profile home this file belongs to is missing or deleted."""
+        """``FileNotFoundError`` once a named profile home or saved SSH machine is missing, denied, or changed."""
         from hermes_constants import assert_named_profile_home_live
 
         for home in self.homes:
             assert_named_profile_home_live(home)
+        if self.device_id is not None:
+            from hermes_cli.ssh_workspace_fs import evict_ssh_workspace_fs
+            from tools.user_device.machines import find_agent_machine
+
+            machine = find_agent_machine(self.device_id)
+            if machine is None:
+                evict_ssh_workspace_fs(f"device:{self.device_id}")
+                raise FileNotFoundError("Saved SSH machine is unavailable")
+            current = (
+                str(machine["host"]),
+                str(machine.get("user") or "").strip(),
+                int(machine.get("port") or 22),
+                str(machine.get("key_path") or ""),
+            )
+            if current != self.device_fingerprint:
+                evict_ssh_workspace_fs(f"device:{self.device_id}")
+                raise FileNotFoundError("Saved SSH machine changed")
 
 
 @dataclass(frozen=True)

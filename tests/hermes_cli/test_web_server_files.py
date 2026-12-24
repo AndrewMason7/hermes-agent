@@ -974,6 +974,36 @@ def test_the_migration_backups_and_record_are_refused_like_env(forced_files_clie
     assert client.get("/api/files/read", params={"path": str(home / "notes.txt")}).status_code == 200
 
 
+def test_gateway_connection_and_room_grant_secrets_are_refused(forced_files_client, monkeypatch):
+    """Saved-gateway plaintext credential stores (and their .corrupt/.lock sidecars) plus the
+    room-link grant secret must never be listed, read, streamed, downloaded, or written via the Files API."""
+    client, root = forced_files_client
+    home = root / "hermes-home"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    (home / "notes.txt").write_text("ordinary\n", encoding="utf-8")
+
+    secret_names = (
+        "gateway-connections.json",
+        "gateway-connections.json.corrupt-1700000000000",
+        "gateway-connection-tokens.json",
+        "gateway-connection-tokens.json.corrupt-1700000000000",
+        "GATEWAY-CONNECTION-TOKENS.JSON",
+        "GATEWAY-CONNECTION-TOKENS.JSON.CORRUPT-1",
+        ".room-link-grant-secret",
+    )
+    for name in secret_names:
+        (home / name).write_text("SECRET-FIXTURE\n", encoding="utf-8")
+
+    names = _names(client, home)
+    assert "notes.txt" in names
+    for name in secret_names:
+        assert name not in names, f"{name} leaked into /api/files listing"
+        assert _route_codes(client, home / name) == [403, 403, 403], name
+        written = client.post("/api/fs/write-text", json={"path": str(home / name), "content": "x"})
+        assert written.status_code == 403, (name, written.text)
+
+
 def test_an_unrelated_projects_backend_migration_names_are_ordinary_files(forced_files_client, monkeypatch):
     """Outside a Hermes home the two names are a project's own: listed, read, downloaded and written as any file
     (nothing changes for a user who never migrated)."""
@@ -1426,3 +1456,57 @@ def test_a_heic_paste_over_the_pixel_cap_is_refused_before_decoding(monkeypatch)
         _rt_files._decode_chat_image_upload(ChatImageUpload(data_url=data_url))
     assert refused.value.status_code == 400
     assert load_calls == []
+
+
+def test_extra_auth_and_oauth_stores_blocked_across_guards(tmp_path, monkeypatch):
+    from agent import file_safety
+    from gateway.platforms import base as gw_base
+    from hermes_cli import web_server
+    from starlette.testclient import TestClient
+
+    home = tmp_path / "hermes_home"
+    for sub in ("shared", "google_chat_user_tokens", "google_chat_user_oauth_pending", "proxy"):
+        (home / sub).mkdir(parents=True)
+    project_proxy = tmp_path / "project" / "src" / "proxy"
+    project_proxy.mkdir(parents=True)
+    (project_proxy / "handler.ts").write_text("export const ok = true;\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(gw_base, "_HERMES_HOME", home)
+    monkeypatch.setattr(gw_base, "_HERMES_ROOT", home)
+    rel_paths = (
+        "nous_auth.json",
+        "shared/nous_auth.json",
+        "slack_tokens.json",
+        "google_chat_user_token.json",
+        "google_chat_user_client_secret.json",
+        "google_chat_user_oauth_pending.json",
+        "google_chat_user_tokens/alice_example_com.json",
+        "google_chat_user_oauth_pending/alice_example_com.json",
+        "proxy/management.token",
+        "proxy/ca.key",
+        "proxy/proxy.yaml",
+        "proxy/mappings.json",
+    )
+    for rel in rel_paths:
+        (home / rel).write_text("DUMMY-SECRET", encoding="utf-8")
+
+    previous_auth_required = getattr(web_server.app.state, "auth_required", None)
+    web_server.app.state.auth_required = False
+    client = TestClient(web_server.app)
+    client.headers[web_server._SESSION_HEADER_NAME] = web_server._SESSION_TOKEN
+    try:
+        for rel in rel_paths:
+            full = home / rel
+            assert client.get("/api/fs/read-text", params={"path": str(full)}).status_code == 403, rel
+            listed = {e["name"] for e in client.get("/api/fs/list", params={"path": str(full.parent)}).json()["entries"]}
+            assert full.name not in listed, rel
+            assert file_safety.get_read_block_error(str(full)), rel
+            assert gw_base.validate_media_delivery_path(str(full)) is None, rel
+        home_listed = {e["name"] for e in client.get("/api/fs/list", params={"path": str(home)}).json()["entries"]}
+        assert "proxy" not in home_listed
+        assert client.get("/api/fs/read-text", params={"path": str(project_proxy / "handler.ts")}).status_code == 200
+    finally:
+        if previous_auth_required is None:
+            delattr(web_server.app.state, "auth_required")
+        else:
+            web_server.app.state.auth_required = previous_auth_required

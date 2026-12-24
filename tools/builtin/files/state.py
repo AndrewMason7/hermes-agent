@@ -85,15 +85,22 @@ def _fmt_ts(ts: float) -> str:
 
 
 def _evict_oldest(container, cap: int) -> None:
-    """Pop entries until *container* is within *cap*."""
-    for _ in range(len(container) - cap):
-        try:
-            if isinstance(container, set):
+    """Pop entries until *container* is within *cap* (oldest-first for insertion-ordered dicts)."""
+    if cap <= 0:
+        container.clear()
+        return
+    overflow = len(container) - cap
+    if overflow <= 0:
+        return
+    if isinstance(container, set):
+        for _ in range(overflow):
+            try:
                 container.pop()
-            else:
-                container.pop(next(iter(container)))
-        except (StopIteration, KeyError):
-            break
+            except KeyError:
+                break
+        return
+    for key in list(container)[:overflow]:
+        container.pop(key, None)
 
 
 def _current_scope_key() -> str:
@@ -156,12 +163,13 @@ class FileLedger:
         finally:
             lock.release()
             with self._meta_lock:
-                users = self._path_lock_users[key] - 1
-                if users:
-                    self._path_lock_users[key] = users
-                else:
-                    self._path_lock_users.pop(key, None)
-                    self._path_locks.pop(key, None)
+                if self._path_locks.get(key) is lock:
+                    users = self._path_lock_users.get(key, 0) - 1
+                    if users > 0:
+                        self._path_lock_users[key] = users
+                    else:
+                        self._path_lock_users.pop(key, None)
+                        self._path_locks.pop(key, None)
 
     def _next_seq(self) -> int:
         self._seq += 1
@@ -169,6 +177,7 @@ class FileLedger:
 
     def _put_view(self, scope: str, task_id: str, path: str, view: View) -> None:
         agent_views = self._views[(scope, task_id)]
+        agent_views.pop(path, None)
         agent_views[path] = view
         _evict_oldest(agent_views, _MAX_PATHS_PER_AGENT)
 
@@ -211,6 +220,7 @@ class FileLedger:
         now = time.time()
         with self._state_lock:
             seq = self._next_seq()
+            self._writers.pop((s, path), None)
             self._writers[(s, path)] = (task_id, seq, now)
             _evict_oldest(self._writers, _MAX_GLOBAL_WRITERS)
             self._put_view(s, task_id, path, View(version=version, complete=True, seq=seq, read_ts=now))
@@ -228,6 +238,7 @@ class FileLedger:
         now = time.time()
         with self._state_lock:
             seq = self._next_seq()
+            self._writers.pop((s, path), None)
             self._writers[(s, path)] = (task_id, seq, now)
             _evict_oldest(self._writers, _MAX_GLOBAL_WRITERS)
             self._put_view(

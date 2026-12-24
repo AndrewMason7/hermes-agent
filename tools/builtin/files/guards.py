@@ -12,6 +12,7 @@ whole-file overwrite of content this task never saw or that changed since.
 
 import fnmatch
 import os
+import stat
 import unicodedata
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from tools.builtin.files.binary import (
     is_pdf_path,
     is_sqlite_sidecar,
 )
+from terminal_backends import hosted_scope as _hosted_scope
 from terminal_backends.workspace_paths import (
     _expand_tilde, _resolve_path_for_task, _ssh_path_escapes_home, _terminal_env_type_for_task)
 from tools.builtin.files.tracking import _file_version
@@ -95,7 +97,7 @@ def _resolved_or_raw(filepath: str, task_id: str) -> str:
     """Task-resolved path string, falling back to the raw input on resolution failure."""
     try:
         return str(_resolve_path_for_task(filepath, task_id))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return filepath
 
 
@@ -116,7 +118,13 @@ def _same_existing_file(path: str, other: str) -> bool:
         return False
 
 
-def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None:
+def _check_sensitive_path(
+    filepath: str,
+    task_id: str = "default",
+    *,
+    resolved: str | None = None,
+    expanded: str | None = None,
+) -> str | None:
     """Return an error message if the path targets a sensitive system location."""
     # NT/device-namespace guard on the RAW string, BEFORE the task-base join:
     # on POSIX a leading "\??\" reads as a relative segment and gets anchored
@@ -126,12 +134,27 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
     nt_err = get_nt_namespace_error(filepath, verb="Write")
     if nt_err:
         return nt_err
-    try:
-        expanded = _expand_tilde(filepath, task_id)
-    except ValueError as exc:  # a hosted ``~`` the sandbox gives no meaning to
-        return f"Refusing to write to {filepath}: {exc}"
-    candidates = (_resolved_or_raw(filepath, task_id), os.path.normpath(expanded))
-    if _ssh_path_escapes_home(candidates[0]) and _terminal_env_type_for_task(task_id) == "ssh":
+    env_type = _terminal_env_type_for_task(task_id)
+    if _hosted_scope.hosted_scope() is not None:
+        if expanded is None:
+            try:
+                expanded = _expand_tilde(filepath, task_id)
+            except ValueError as exc:  # a hosted ``~`` the sandbox gives no meaning to
+                return f"Refusing to write to {filepath}: {exc}"
+        resolved_candidate = resolved if resolved is not None else _resolved_or_raw(filepath, task_id)
+    elif _writes_host_filesystem(task_id):
+        if expanded is None:
+            expanded = _expand_tilde(filepath, task_id)
+        resolved_candidate = resolved if resolved is not None else _resolved_or_raw(filepath, task_id)
+    else:
+        # Non-host remote backend (SSH/Docker/Modal/device): never expand controller-host ``~``.
+        expanded = filepath
+        if env_type != "ssh" and filepath.startswith("~"):
+            resolved_candidate = os.path.normpath(filepath)
+        else:
+            resolved_candidate = resolved if resolved is not None else _resolved_or_raw(filepath, task_id)
+    candidates = (resolved_candidate, os.path.normpath(expanded))
+    if _ssh_path_escapes_home(candidates[0]) and env_type == "ssh":
         return (
             f"Refusing to write to {filepath}: it climbs above the SSH home and the remote "
             "home could not be detected, so its target cannot be checked. Pass an absolute path.")
@@ -194,8 +217,8 @@ def _protected_instruction_config() -> tuple[bool, list[str]]:
     ``security.protected_instruction_extra_patterns`` (fnmatch on basename). Config read
     failures keep the gate ON — fail-safe for a security boundary."""
     try:
-        from hermes_cli.config import load_config, cfg_get
-        cfg = load_config()
+        from hermes_cli.config import load_config_readonly, cfg_get  # health: allow PLC0415 -- avoid circular import with hermes_cli.config
+        cfg = load_config_readonly()
         enabled = cfg_get(cfg, "security", "protected_instruction_files", default=True)
         extra = cfg_get(cfg, "security", "protected_instruction_extra_patterns", default=[])
     except Exception:
@@ -207,9 +230,15 @@ def _protected_instruction_config() -> tuple[bool, list[str]]:
     return enabled, [str(p) for p in extra if p]
 
 
-def _protected_instruction_reason(filepath: str, task_id: str = "default",
-                                  *, enabled: bool | None = None,
-                                  extra_patterns: list[str] | None = None) -> str | None:
+def _protected_instruction_reason(
+    filepath: str,
+    task_id: str = "default",
+    *,
+    enabled: bool | None = None,
+    extra_patterns: list[str] | None = None,
+    resolved: str | None = None,
+    expanded: str | None = None,
+) -> str | None:
     """Return a short label when ``filepath`` targets a protected instruction file, else ``None``.
     Matches BOTH the normalized input and its realpath so no symlink direction escapes.
 
@@ -224,18 +253,33 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
 
     from terminal_backends.hosted_scope import hosted_scope, sandbox_lexical_path
     hosted = hosted_scope() is not None
+    on_host = _writes_host_filesystem(task_id)
+    if hosted:
+        if expanded is not None:
+            normalized = os.path.normpath(expanded)
+        else:
+            try:
+                normalized = os.path.normpath(_expand_tilde(filepath, task_id))
+            except ValueError:
+                normalized = os.path.normpath(filepath)  # a hosted ``~`` with no sandbox meaning: judged as written
+    elif on_host:
+        normalized = os.path.normpath(expanded if expanded is not None else _expand_tilde(filepath, task_id))
+    else:
+        normalized = os.path.normpath(filepath)  # remote backend: never expand controller-host ``~``
     try:
-        normalized = os.path.normpath(_expand_tilde(filepath, task_id))
-    except ValueError:
-        if not hosted:
-            raise
-        normalized = os.path.normpath(filepath)  # a hosted ``~`` with no sandbox meaning: judged as written
-    try:
-        anchored = str(_resolve_path_for_task(filepath, task_id))
-        lexical = sandbox_lexical_path(anchored)  # a hosted agent's sandbox path: never resolved here
-        resolved = lexical if lexical is not None else os.path.realpath(anchored)
+        if not on_host and not hosted and _terminal_env_type_for_task(task_id) != "ssh" and filepath.startswith("~"):
+            resolved = normalized
+        else:
+            anchored = resolved if resolved is not None else str(_resolve_path_for_task(filepath, task_id))
+            lexical = sandbox_lexical_path(anchored)  # a hosted agent's sandbox path: never resolved here
+            if lexical is not None:
+                resolved = lexical
+            elif not on_host:
+                resolved = os.path.normpath(anchored)
+            else:
+                resolved = os.path.realpath(anchored)
     except (OSError, ValueError, RuntimeError):
-        resolved = normalized if hosted else os.path.realpath(normalized)
+        resolved = normalized if not on_host else os.path.realpath(normalized)
 
     # Basenames and operator patterns gate EVERYWHERE, the Hermes home included:
     # the live SOUL.md / AGENTS.md and cron ``scripts/`` there steer the agent and
@@ -357,14 +401,28 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     return timed_out if timed else denied
 
 
-def _check_protected_instruction_write(paths: list[str], task_id: str = "default") -> str | None:
+def _check_protected_instruction_write(
+    paths: list[str],
+    task_id: str = "default",
+    *,
+    resolved_map: dict[str, str] | None = None,
+    expanded_map: dict[str, str] | None = None,
+) -> str | None:
     """Gate a write/patch touching protected instruction files. ONE protected file gates
     the ENTIRE multi-file patch (one prompt, all-or-nothing)."""
     enabled, extra = _protected_instruction_config()
     if not enabled:
         return None
-    reasons = [r for r in (_protected_instruction_reason(p, task_id, enabled=enabled, extra_patterns=extra)
-                           for p in paths) if r]
+    reasons = [
+        r for r in (
+            _protected_instruction_reason(
+                p, task_id, enabled=enabled, extra_patterns=extra,
+                resolved=resolved_map.get(p) if resolved_map else None,
+                expanded=expanded_map.get(p) if expanded_map else None,
+            )
+            for p in paths
+        ) if r
+    ]
     if not reasons:
         return None
     return _request_protected_instruction_approval(reasons, task_id)
@@ -379,7 +437,12 @@ _APPROVAL_WRITE_CLASSES = {
 }
 
 
-def _check_approval_required_write(paths: list[str], task_id: str = "default") -> str | None:
+def _check_approval_required_write(
+    paths: list[str],
+    task_id: str = "default",
+    *,
+    resolved_map: dict[str, str] | None = None,
+) -> str | None:
     """Gate a write/patch touching an approval-required path (``~/.ssh/config`` can steer
     execution via ``ProxyCommand``; shell rc files run at login). Routine gate: once/session/always,
     honors --yolo, fail-closed without an interactive/gateway channel. Each class is gated under
@@ -391,7 +454,10 @@ def _check_approval_required_write(paths: list[str], task_id: str = "default") -
 
     # Resolve against the task's cwd, not the process's: a gateway-hosted turn runs in a
     # process whose cwd is not the session workspace, so a relative path would miss the gate.
-    resolved_paths = [_resolved_or_raw(p, task_id) for p in paths]
+    resolved_paths = [
+        resolved_map[p] if (resolved_map and p in resolved_map) else _resolved_or_raw(p, task_id)
+        for p in paths
+    ]
     by_key: dict[str, list[str]] = {}
     for p, resolved in zip(paths, resolved_paths):
         if key := write_approval_key(resolved):
@@ -464,7 +530,12 @@ def _get_container_mirror_prefix_for_task(task_id: str = "default") -> str | Non
     return None
 
 
-def _check_cross_profile_path(filepath: str, task_id: str = "default") -> str | None:
+def _check_cross_profile_path(
+    filepath: str,
+    task_id: str = "default",
+    *,
+    resolved: str | None = None,
+) -> str | None:
     """Soft-guard: warn when ``filepath`` lands on a host-side or Docker sandbox MIRROR of
     Hermes state (a write the host never reads). Not profile isolation — that guard was
     removed; ``cross_profile=True`` keeps bypassing this one for replay compat. Fails open."""
@@ -472,14 +543,19 @@ def _check_cross_profile_path(filepath: str, task_id: str = "default") -> str | 
         from agent.file_safety import get_container_mirror_warning, get_sandbox_mirror_warning
     except Exception:
         return None
-    resolved = _resolved_or_raw(filepath, task_id)
-    warning = get_sandbox_mirror_warning(resolved)
+    resolved_path = resolved if resolved is not None else _resolved_or_raw(filepath, task_id)
+    warning = get_sandbox_mirror_warning(resolved_path)
     if warning is not None:
         return warning
-    return get_container_mirror_warning(resolved, mirror_prefix=_get_container_mirror_prefix_for_task(task_id))
+    return get_container_mirror_warning(resolved_path, mirror_prefix=_get_container_mirror_prefix_for_task(task_id))
 
 
-def _target_regular_file_state(filepath: str, task_id: str = "default") -> str:
+def _target_regular_file_state(
+    filepath: str,
+    task_id: str = "default",
+    *,
+    resolved: str | None = None,
+) -> str:
     """Is a REGULAR file at *filepath* present where the write will execute
     (the task's backend, not the controller's disk — #122662)?
 
@@ -488,10 +564,11 @@ def _target_regular_file_state(filepath: str, task_id: str = "default") -> str:
     ``"unavailable"`` and callers must fail closed.
     """
     from tools.builtin.files.tool import _file_ops_uses_host_paths, _get_file_ops
-    try:
-        resolved = str(_resolve_path_for_task(filepath, task_id))
-    except Exception:
-        resolved = None
+    if resolved is None:
+        try:
+            resolved = str(_resolve_path_for_task(filepath, task_id))
+        except Exception:
+            resolved = None
     try:
         file_ops = _get_file_ops(task_id)
     except Exception:
@@ -501,17 +578,20 @@ def _target_regular_file_state(filepath: str, task_id: str = "default") -> str:
         # ``_expand_tilde`` fallback — probe exactly that string.
         probe = _expand_tilde(filepath, task_id) if resolved is None else resolved
         try:
-            return "exists" if Path(probe).is_file() else "absent"
-        except OSError:
+            st = os.stat(probe)
+            return "exists" if stat.S_ISREG(st.st_mode) else "absent"
+        except (FileNotFoundError, NotADirectoryError):
             return "absent"
+        except OSError:
+            return "unavailable"
     try:
         # Backend writes land on ``_expand_path(_resolved or path)``: the
         # backend's own home for a tilde fallback, never the host's.
         _size, status = file_ops._probe_regular_file(file_ops._expand_path(resolved or filepath))
     except Exception:
         return "unavailable"
-    if status in ("ok", "bad_size"):
-        # bad_size: ``[ -f ]`` succeeded, only ``wc`` was unparseable.
+    if status in ("ok", "bad_size", "unreadable"):
+        # bad_size / unreadable: ``[ -f ]`` succeeded, only reading/sizing failed.
         return "exists"
     if status in ("missing", "not_regular"):
         # not_regular: no REGULAR file at the path (dir/FIFO/dangling link) —
@@ -520,7 +600,12 @@ def _target_regular_file_state(filepath: str, task_id: str = "default") -> str:
     return "unavailable"
 
 
-def _check_binary_document_write(filepath: str, task_id: str = "default") -> str | None:
+def _check_binary_document_write(
+    filepath: str,
+    task_id: str = "default",
+    *,
+    resolved: str | None = None,
+) -> str | None:
     """Reject text-tool writes that would corrupt a binary document (read_file showed
     EXTRACTED text, so the model may write it back). Opaque document formats and
     SQLite sidecars (-wal/-shm/-journal) are always rejected; .pdf and every other
@@ -534,8 +619,13 @@ def _check_binary_document_write(filepath: str, task_id: str = "default") -> str
     write_file/patch. A plain-text write can never produce a valid OOXML/OLE/ODF container, so that write
     silently destroys the document (port of nearai/ironclaw#7109).
     """
-    ext = os.path.splitext(filepath)[1].lower()
-    if has_opaque_document_extension(filepath):
+    candidates = [filepath]
+    resolved_path = resolved if resolved is not None else _resolved_or_raw(filepath, task_id)
+    if resolved_path != filepath:
+        candidates.append(resolved_path)
+    opaque_hit = next((p for p in candidates if has_opaque_document_extension(p)), None)
+    if opaque_hit is not None:
+        ext = os.path.splitext(opaque_hit)[1].lower()
         return (
             f"Refusing to write plain text to binary document '{filepath}' ({ext}). "
             "A text write cannot produce a valid document container and would "
@@ -546,7 +636,9 @@ def _check_binary_document_write(filepath: str, task_id: str = "default") -> str
     # A -wal/-shm/-journal path is never a legitimate text target, even when
     # no sidecar exists yet: a checkpointed db has none on disk, and a garbage
     # WAL dropped next to a live database is picked up on the next open.
-    if is_sqlite_sidecar(filepath):
+    sidecar_hit = next((p for p in candidates if is_sqlite_sidecar(p)), None)
+    if sidecar_hit is not None:
+        ext = os.path.splitext(sidecar_hit)[1].lower()
         return (
             f"Refusing to write plain text to binary SQLite sidecar '{filepath}' ({ext}). "
             "A -wal/-shm/-journal file holds raw database pages that SQLite "
@@ -557,9 +649,11 @@ def _check_binary_document_write(filepath: str, task_id: str = "default") -> str
     # with text destroys it — the model only ever saw extracted or mojibake
     # text. Creating a NEW file with such an extension stays allowed: raw PDF
     # syntax is text-authorable and text fixtures named ``*.db`` exist.
-    pdf = is_pdf_path(filepath)
-    if pdf or has_binary_extension(filepath):
-        state = _target_regular_file_state(filepath, task_id)
+    pdf = any(is_pdf_path(p) for p in candidates)
+    binary_hit = next((p for p in candidates if is_pdf_path(p) or has_binary_extension(p)), None)
+    if binary_hit is not None:
+        ext = os.path.splitext(binary_hit)[1].lower()
+        state = _target_regular_file_state(filepath, task_id, resolved=resolved)
         if state == "exists":
             if pdf:
                 return (
@@ -675,3 +769,69 @@ def _looks_like_read_file_line_numbered_content(content: str) -> bool:
 def _is_internal_file_tool_content(content: str) -> bool:
     """Return True when content is file-tool display text, not intended file bytes."""
     return _is_internal_file_status_text(content) or _looks_like_read_file_line_numbered_content(content)
+
+
+def _resolve_guard_paths(
+    paths: list[str], task_id: str,
+) -> tuple[dict[str, str | None], dict[str, str], dict[str, str]]:
+    """Resolve each path once for guards, locks, and ledger.
+
+    Returns ``(resolved_or_none_map, resolved_or_raw_map, expanded_map)``.
+    Skips pre-resolution for NT namespace prefixes (rejected on raw string) and
+    never expands controller-host ``~`` for non-host remote backends.
+    """
+    hosted = _hosted_scope.hosted_scope() is not None
+    on_host = _writes_host_filesystem(task_id)
+    env_tag = _terminal_env_type_for_task(task_id) if (not on_host and not hosted) else None
+    resolved_none: dict[str, str | None] = {}
+    resolved_raw: dict[str, str] = {}
+    expanded_map: dict[str, str] = {}
+    for p in dict.fromkeys(paths):
+        if get_nt_namespace_error(p, verb="Write"):
+            resolved_none[p] = None
+            continue
+        if hosted or on_host:
+            try:
+                expanded_map[p] = _expand_tilde(p, task_id)
+            except (OSError, ValueError, RuntimeError):
+                pass
+        elif env_tag not in ("ssh", "device") and p.startswith("~"):
+            resolved_none[p] = None
+            continue
+        else:
+            expanded_map[p] = p
+        try:
+            r = str(_resolve_path_for_task(p, task_id))
+            resolved_none[p] = r
+            resolved_raw[p] = r
+        except (OSError, ValueError, RuntimeError):
+            resolved_none[p] = None
+            resolved_raw[p] = p
+    return resolved_none, resolved_raw, expanded_map
+
+
+def _write_precheck_error(
+    paths: list[str],
+    content_paths: list[str],
+    task_id: str,
+    cross_profile: bool,
+    *,
+    resolved_map: dict[str, str] | None = None,
+    expanded_map: dict[str, str] | None = None,
+) -> str | None:
+    """Run the shared write/patch guards in order; return the first error string."""
+    for p in paths:
+        r = resolved_map.get(p) if resolved_map else None
+        exp = expanded_map.get(p) if expanded_map else None
+        err = _check_sensitive_path(p, task_id, resolved=r, expanded=exp) or (
+            None if cross_profile else _check_cross_profile_path(p, task_id, resolved=r))
+        if err:
+            return err
+    for p in content_paths:
+        r = resolved_map.get(p) if resolved_map else None
+        err = _check_binary_document_write(p, task_id, resolved=r)
+        if err:
+            return err
+    return (_check_protected_instruction_write(
+                paths, task_id, resolved_map=resolved_map, expanded_map=expanded_map)
+            or _check_approval_required_write(paths, task_id, resolved_map=resolved_map))

@@ -8,13 +8,26 @@ never mutate the agent's tool schemas or cached system prompt.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Mapping, Optional
 
-from hermes_cli.gateway_connections import read_registry
+from hermes_cli.gateway_connections import read_registry, store_path
 from hermes_cli.gateway_connections_normalize import RESERVED_DEVICE_NAMES
 from hermes_cli.gateway_connections_ssh_transport import SshReachError, validate_key_path, validate_ssh_target
 
 logger = logging.getLogger(__name__)
+
+_MISSING_SIG: tuple[int, int, int] = (-1, -1, -1)
+# Cache keyed by resolved store path -> ((st_mtime_ns, st_size, st_ino), machines_tuple).
+_machines_cache: dict[str, tuple[tuple[int, int, int], tuple[dict[str, Any], ...]]] = {}
+
+
+def _registry_stat_sig(path: str) -> tuple[int, int, int]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return _MISSING_SIG
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
 def _machine_entry(entry: Mapping[str, Any]) -> Optional[dict[str, Any]]:
@@ -39,7 +52,21 @@ def _machine_entry(entry: Mapping[str, Any]) -> Optional[dict[str, Any]]:
 
 
 def list_agent_machines() -> tuple[dict[str, Any], ...]:
-    """Enabled SSH machines from the shared gateway-connections registry, sorted by id."""
+    """Enabled SSH machines from the shared gateway-connections registry, sorted by id.
+
+    Cached by ``(path, st_mtime_ns, st_size, st_ino)`` of ``gateway-connections.json``."""
+    try:
+        path = str(store_path())
+        sig = _registry_stat_sig(path)
+    except Exception:
+        logger.debug("Could not stat saved machines registry", exc_info=True)
+        return ()
+    cached = _machines_cache.get(path)
+    if cached is not None and cached[0] == sig:
+        return tuple(dict(m) for m in cached[1])
+    if sig == _MISSING_SIG:
+        _machines_cache[path] = (sig, ())
+        return ()
     try:
         registry = read_registry()
     except Exception:
@@ -50,7 +77,9 @@ def list_agent_machines() -> tuple[dict[str, Any], ...]:
         if isinstance(entry, Mapping) and (item := _machine_entry(entry)) is not None
     ]
     rows.sort(key=lambda item: item["id"])
-    return tuple(rows)
+    result = tuple(rows)
+    _machines_cache[path] = (sig, result)
+    return tuple(dict(m) for m in result)
 
 
 def agent_machines(agent: Any) -> tuple[dict[str, Any], ...]:

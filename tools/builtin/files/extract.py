@@ -4,7 +4,6 @@ optional ``firecrawl-anydoc`` package (imports as ``anydoc``) is installed. Malf
 documents raise :class:`ExtractionError`; callers fall back to text/binary handling."""
 
 import contextlib
-import functools
 import importlib
 import itertools
 import json
@@ -13,6 +12,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -115,6 +115,12 @@ def _temp_copy(data: bytes, suffix: str) -> Generator[str, None, None]:
 def extract_document_text(path: str) -> str:
     ext = _extension(path)
     if ext in _STDLIB_EXTRACTORS:
+        try:
+            size = os.path.getsize(path)
+        except OSError as exc:
+            raise ExtractionError(str(exc)) from exc
+        if ext in {".ipynb", ".docx", ".xlsx"}:
+            _check_size(size, MAX_DOCUMENT_BYTES)
         return _STDLIB_EXTRACTORS[ext](path)
     if ext in ANYDOC_EXTENSIONS:
         return _extract_anydoc(path)
@@ -190,7 +196,8 @@ def _finalize_anydoc_text(text: Any, path: str, pdf_note: Callable[[], str]) -> 
     return (pdf_note() if Path(path).suffix.lower() == ".pdf" else "") + text.rstrip("\n") + "\n"
 
 
-def _ocr_scanned_pdf(mod: Any, path: str, exc: BaseException) -> str:
+def _ocr_scanned_pdf(mod: Any, path: str, exc: BaseException, *,
+                     display_path: Optional[str] = None) -> str:
     """anydoc >= 0.2 scanned-pages signal: hosted OCR when a route exists, else teach recovery."""
     pages = list(getattr(exc, "pages", []) or [])
     enabled, api_key, api_url = _hosted_ocr_config()
@@ -201,7 +208,7 @@ def _ocr_scanned_pdf(mod: Any, path: str, exc: BaseException) -> str:
             return mod.to_markdown(path, ocr="hosted", **extra).rstrip("\n") + "\n"
         except Exception as hosted_exc:
             hosted_error = f"{type(hosted_exc).__name__}: {hosted_exc}"
-    return _needs_ocr_warning(path, pages, hosted_error)  # whole doc is scans: the warning IS it
+    return _needs_ocr_warning(display_path or path, pages, hosted_error)  # whole doc is scans: the warning IS it
 
 
 def _extract_anydoc(path: str) -> str:
@@ -232,6 +239,13 @@ def _extract_anydoc_bytes(data: bytes, path: str) -> str:
     try:
         text = mod.to_markdown_bytes(data)
     except Exception as exc:
+        needs_ocr = getattr(mod, "NeedsOcrError", None)
+        if needs_ocr is not None and isinstance(exc, needs_ocr):
+            enabled, _key, _url = _hosted_ocr_config()
+            if enabled:
+                with contextlib.suppress(OSError), _temp_copy(data, Path(path).suffix or ".pdf") as temp_path:
+                    return _ocr_scanned_pdf(mod, temp_path, exc, display_path=path)
+            return _needs_ocr_warning(path, list(getattr(exc, "pages", []) or []))
         raise ExtractionError(f"{type(exc).__name__}: {exc}") from exc
     return _finalize_anydoc_text(text, path, lambda: _pdf_coverage_note_from_bytes(data, path))
 
@@ -244,22 +258,94 @@ PDF_COVERAGE_MIN_EMPTY, PDF_COVERAGE_MIN_RATIO, PDF_COVERAGE_ABSOLUTE_EMPTY = 2,
 PDF_PAGE_SCAN_TIMEOUT = 20.0
 PDF_GAP_MAP_MAX_ENTRIES = 20  # cap so alternating text/scan pages can't balloon the warning
 _GAP_CONTEXT_CHARS = 60
+_MAX_PDFTOTEXT_BYTES = 10 * 1024 * 1024
 
 
-def _pdf_page_texts(path: str) -> Optional[list[str]]:
-    """Per-page extracted text, or None when undeterminable."""
+def _run_pdftotext(args: list[str], *, input_bytes: Optional[bytes] = None) -> Optional[list[str]]:
+    """Run ``pdftotext`` with timeout and output caps; feeds ``input_bytes`` on a writer
+    thread when piping via stdin so large PDFs cannot deadlock full pipe buffers."""
     if shutil.which("pdftotext") is None:
         return None
+    stdin_arg = subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL
     try:
-        proc = subprocess.run(
-            ["pdftotext", path, "-"], stdin=subprocess.DEVNULL, capture_output=True, timeout=PDF_PAGE_SCAN_TIMEOUT, check=False)
-    except (OSError, subprocess.SubprocessError):
+        proc = subprocess.Popen(
+            args,
+            stdin=stdin_arg, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
         return None
-    out = proc.stdout.decode("utf-8", errors="replace") if proc.returncode == 0 else ""
+    timed_out = threading.Event()
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+    def _feed_stdin() -> None:
+        pipe = proc.stdin
+        if pipe is None or input_bytes is None:
+            return
+        try:
+            pipe.write(input_bytes)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                pipe.close()
+
+    timer = threading.Timer(PDF_PAGE_SCAN_TIMEOUT, _on_timeout)
+    timer.daemon = True
+    timer.start()
+    writer: Optional[threading.Thread] = None
+    if input_bytes is not None:
+        writer = threading.Thread(target=_feed_stdin, daemon=True)
+        writer.start()
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        stdout = proc.stdout
+        if stdout is None:
+            return None
+        while True:
+            chunk = stdout.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_PDFTOTEXT_BYTES:
+                proc.kill()
+                proc.wait(timeout=5)
+                return None
+            chunks.append(chunk)
+        proc.wait(timeout=PDF_PAGE_SCAN_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            proc.kill()
+            proc.wait(timeout=2)
+        return None
+    finally:
+        timer.cancel()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if writer is not None:
+            writer.join(timeout=1.0)
+    if timed_out.is_set() or proc.returncode != 0:
+        return None
+    out = b"".join(chunks).decode("utf-8", errors="replace")
     pages = out.split("\f") if out else []
     if pages and not pages[-1].strip():
         pages.pop()  # trailing form-feed artifact
     return pages or None
+
+
+def _pdf_page_texts(path: str) -> Optional[list[str]]:
+    """Per-page extracted text, or None when undeterminable."""
+    safe_path = f"./{path}" if path.startswith("-") else path
+    return _run_pdftotext(["pdftotext", "--", safe_path, "-"])
+
+
+def _pdf_page_texts_from_bytes(data: bytes) -> Optional[list[str]]:
+    """Per-page extracted text from in-memory PDF bytes via ``pdftotext - -``."""
+    return _run_pdftotext(["pdftotext", "-", "-"], input_bytes=data)
 
 
 def _gap_map(counts: list[int], texts: list[str], empty: list[int]) -> str:
@@ -284,10 +370,8 @@ def _gap_map(counts: list[int], texts: list[str], empty: list[int]) -> str:
     return "\n".join(lines)
 
 
-def _pdf_coverage_note(path: str, display_path: Optional[str] = None) -> str:
-    """Warning header when many pages yielded no text, else ''. ``display_path`` (default ``path``,
-    which may be a host temp file) is what the recovery command shows."""
-    texts = _pdf_page_texts(path)
+def _format_pdf_coverage_note(texts: Optional[list[str]], shown: str) -> str:
+    """Warning header when many pages yielded no text, else ''."""
     if not texts or len(texts) < 2:
         return ""
     counts = [len(page.strip()) for page in texts]
@@ -297,7 +381,6 @@ def _pdf_coverage_note(path: str, display_path: Optional[str] = None) -> str:
     enough = n_empty / total >= PDF_COVERAGE_MIN_RATIO or n_empty >= PDF_COVERAGE_ABSOLUTE_EMPTY
     if n_empty < PDF_COVERAGE_MIN_EMPTY or not enough:
         return ""
-    shown = display_path or path
     return (
         "[EXTRACTION COVERAGE WARNING: "
         f"{len(empty)} of {total} pages in this PDF yielded no text. "
@@ -314,11 +397,15 @@ def _pdf_coverage_note(path: str, display_path: Optional[str] = None) -> str:
         "ranges.]\n")
 
 
+def _pdf_coverage_note(path: str, display_path: Optional[str] = None) -> str:
+    """Warning header when many pages yielded no text, else ''. ``display_path`` (default ``path``,
+    which may be a host temp file) is what the recovery command shows."""
+    return _format_pdf_coverage_note(_pdf_page_texts(path), display_path or path)
+
+
 def _pdf_coverage_note_from_bytes(data: bytes, display_path: str) -> str:
-    """Coverage note for backend PDF bytes via a host temp copy (pdftotext needs a path)."""
-    with contextlib.suppress(OSError), _temp_copy(data, ".pdf") as temp_path:
-        return _pdf_coverage_note(temp_path, display_path=display_path)
-    return ""
+    """Coverage note for backend PDF bytes streamed directly into ``pdftotext - -``."""
+    return _format_pdf_coverage_note(_pdf_page_texts_from_bytes(data), display_path)
 
 
 def _joined(lines: list[str], empty_error: str) -> str:
@@ -419,10 +506,13 @@ def _extract_notebook(path: str, *, display_path: Optional[str] = None) -> str:
     if isinstance(raw_cells, list):
         cells = [(f".cells[{i}].outputs", cell) for i, cell in enumerate(raw_cells)]
     else:  # nbformat v3: cells live under worksheets
+        worksheets = nb.get("worksheets")
+        if not isinstance(worksheets, list):
+            worksheets = []
         cells = [
             (f".worksheets[{wi}].cells[{ci}].outputs", cell)
-            for wi, ws in enumerate(nb.get("worksheets", [])) if isinstance(ws, dict)
-            for ci, cell in enumerate(ws.get("cells", []))]
+            for wi, ws in enumerate(worksheets) if isinstance(ws, dict)
+            for ci, cell in enumerate(ws.get("cells") if isinstance(ws.get("cells"), list) else [])]
     if not cells:
         raise ExtractionError("Notebook contains no cells")
     # Backend bytes are parsed through a disposable host copy; recovery commands
@@ -444,18 +534,59 @@ def _extract_notebook(path: str, *, display_path: Optional[str] = None) -> str:
     return _joined(out, "Notebook contains no readable cells")
 
 
+_MAX_ZIP_MEMBERS = 10_000
+
+
 @contextlib.contextmanager
 def _open_zip(path: str, kind: str) -> Generator[zipfile.ZipFile, None, None]:
     """Open an OOXML package; bad-zip/OS failures (body included) become ExtractionError."""
     try:
         with zipfile.ZipFile(path) as zf:
+            if len(zf.infolist()) > _MAX_ZIP_MEMBERS:
+                raise ExtractionError(f"{kind} archive exceeds safe member limit ({_MAX_ZIP_MEMBERS:,} entries)")
             yield zf
     except (zipfile.BadZipFile, OSError) as exc:
         bad_zip = isinstance(exc, zipfile.BadZipFile)
         raise ExtractionError(f"Not a valid {kind}: {exc}" if bad_zip else str(exc)) from exc
 
 
-def _zip_xml(zf: zipfile.ZipFile, name: str, optional: bool = False) -> Any:
+_MAX_ZIP_MEMBER_BYTES = 25 * 1024 * 1024
+_MAX_ZIP_TOTAL_BYTES = 100 * 1024 * 1024
+_MAX_EXTRACTED_TEXT_CHARS = 10 * 1024 * 1024
+
+
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    name: str,
+    *,
+    max_member_bytes: int = _MAX_ZIP_MEMBER_BYTES,
+    budget: Optional[list[int]] = None,
+) -> bytes:
+    """Read a zip member with strict decompressed size bounds to prevent zip bombs."""
+    info = zf.getinfo(name)
+    remaining = budget[0] if budget is not None else _MAX_ZIP_TOTAL_BYTES
+    limit = min(max_member_bytes, remaining)
+    if info.file_size > limit or limit <= 0:
+        raise ExtractionError(
+            f"Archive member '{name}' exceeds safe decompressed size limit ({info.file_size} > {max(limit, 0)} bytes)"
+        )
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as fp:
+        while True:
+            chunk = fp.read(min(65536, limit - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ExtractionError(f"Archive member '{name}' exceeds safe decompressed size limit ({limit} bytes)")
+            chunks.append(chunk)
+    if budget is not None:
+        budget[0] = max(0, budget[0] - total)
+    return b"".join(chunks)
+
+
+def _zip_xml(zf: zipfile.ZipFile, name: str, optional: bool = False, *, budget: Optional[list[int]] = None) -> Any:
     """Parse a package part; ``optional`` parts yield an empty element when absent or malformed."""
     # Call-time: read_file imports this module for every file, and a session left running across an update
     # keeps an environment that may predate the dependency; only the OOXML paths may need it.
@@ -465,7 +596,7 @@ def _zip_xml(zf: zipfile.ZipFile, name: str, optional: bool = False) -> Any:
     from defusedxml.common import DefusedXmlException
 
     try:
-        return SafeET.fromstring(zf.read(name))
+        return SafeET.fromstring(_read_zip_member_bounded(zf, name, budget=budget))
     except (KeyError, ET.ParseError, DefusedXmlException) as exc:
         if optional:
             return ET.Element("missing")
@@ -476,17 +607,37 @@ def _zip_xml(zf: zipfile.ZipFile, name: str, optional: bool = False) -> Any:
 
 
 def _extract_docx(path: str) -> str:
+    budget = [_MAX_ZIP_TOTAL_BYTES]
     with _open_zip(path, "DOCX") as zf:
-        root = _zip_xml(zf, "word/document.xml")
+        root = _zip_xml(zf, "word/document.xml", budget=budget)
     w = f"{{{_NS_W}}}"
+    p_tag, t_tag, rt_tag = f"{w}p", f"{w}t", f"{w}rt"
     breaks = {f"{w}tab": "\t", f"{w}br": "\n", f"{w}cr": "\n"}
     lines: list[str] = []
-    for para in root.iter(f"{w}p"):
-        # w:rt is the ruby (phonetic) guide over w:rubyBase; it annotates the text, it is not text.
-        guide = {n for rt in para.iter(f"{w}rt") for n in rt.iter()}
-        text = "".join(
-            (n.text or "") if n.tag == f"{w}t" else breaks.get(n.tag, "")
-            for n in para.iter() if n not in guide)
+    emitted_chars = 0
+    for para in root.iter(p_tag):
+        # Collect only this paragraph's own text runs without descending into nested <w:p>
+        # (prevents O(depth * N) quadratic amplification on nested paragraphs) or <w:rt> ruby guides.
+        parts: list[str] = []
+        stack = list(reversed(para))
+        while stack:
+            node = stack.pop()
+            tag = node.tag
+            if tag == p_tag or tag == rt_tag:
+                continue
+            if tag == t_tag:
+                if node.text:
+                    parts.append(node.text)
+            elif tag in breaks:
+                parts.append(breaks[tag])
+            if len(node):
+                stack.extend(reversed(node))
+        text = "".join(parts)
+        emitted_chars += len(text) + 1
+        if emitted_chars > _MAX_EXTRACTED_TEXT_CHARS:
+            raise ExtractionError(
+                f"DOCX extracted text exceeds safe output size limit ({_MAX_EXTRACTED_TEXT_CHARS:,} chars)"
+            )
         lines.extend(text.split("\n"))
     return _joined(lines, "DOCX contains no extractable text")
 
@@ -503,33 +654,56 @@ def _extract_xlsx(path: str) -> str:
     from defusedxml.common import DefusedXmlException
 
     s, r, pr = f"{{{_NS_S}}}", f"{{{_NS_REL}}}", f"{{{_NS_PKG_REL}}}"
+    budget = [_MAX_ZIP_TOTAL_BYTES]
+    char_budget = [_MAX_EXTRACTED_TEXT_CHARS]
     with _open_zip(path, "XLSX") as zf:
         names = set(zf.namelist())
-        sst = _zip_xml(zf, "xl/sharedStrings.xml", optional=True)
+        sst = _zip_xml(zf, "xl/sharedStrings.xml", optional=True, budget=budget)
         shared = [_xlsx_string_text(item, s) for item in sst.iter(f"{s}si")]
-        rels_root = _zip_xml(zf, "xl/_rels/workbook.xml.rels", optional=True)
+        rels_root = _zip_xml(zf, "xl/_rels/workbook.xml.rels", optional=True, budget=budget)
         rels = {rel.get("Id", ""): rel.get("Target", "")
                 for rel in rels_root.iter(f"{pr}Relationship") if rel.get("Id")}
         out: list[str] = []
-        for sheet in _zip_xml(zf, "xl/workbook.xml").iter(f"{s}sheet"):
+        for sheet in _zip_xml(zf, "xl/workbook.xml", budget=budget).iter(f"{s}sheet"):
             target = rels.get(sheet.get(f"{r}id", ""), "").lstrip("/")
             part = posixpath.normpath(target if target.startswith("xl/") else f"xl/{target}")
             if sheet.get("state", "visible") in {"hidden", "veryHidden"} or part not in names:
                 continue
-            with contextlib.suppress(ET.ParseError, DefusedXmlException):
-                lines = _sheet_lines(zf.read(part), shared)
-                out += [f"# ── Sheet: {sheet.get('name', 'Sheet')} ──", *(lines or ["(empty)"]), ""]
+            sheet_name = sheet.get("name", "Sheet")
+            try:
+                lines = _sheet_lines(
+                    _read_zip_member_bounded(zf, part, budget=budget),
+                    shared,
+                    char_budget=char_budget,
+                )
+            except DefusedXmlException as exc:
+                suffix = " (no visible sheets extracted)" if not out else ""
+                raise ExtractionError(
+                    f"Refused XML (entity declarations) in {part}: {exc}{suffix}"
+                ) from exc
+            except ET.ParseError as exc:
+                out += [f"# ── Sheet: {sheet_name} ──", f"[Malformed XML in sheet {part}: {exc}]", ""]
+                continue
+            out += [f"# ── Sheet: {sheet_name} ──", *(lines or ["(empty)"]), ""]
     return _joined(out, "XLSX has no visible sheets with content")
 
 
 def _col_index(ref: str) -> int:
-    """0-based column of a cell ref: ``A1`` -> 0, ``AB7`` -> 27 (bijective base-26 letters)."""
-    idx = functools.reduce(lambda acc, ch: acc * 26 + ord(ch.upper()) - ord("A") + 1,
-                           itertools.takewhile(str.isalpha, ref), 0)
-    return max(idx - 1, 0)
+    """0-based column of a cell ref: ``A1`` -> 0, ``AB7`` -> 27 (bijective ASCII A-Z)."""
+    idx = 0
+    for ch in ref:
+        if "A" <= ch <= "Z":
+            idx = idx * 26 + ord(ch) - 64
+        elif "a" <= ch <= "z":
+            idx = idx * 26 + ord(ch) - 96
+        else:
+            break
+    return idx - 1 if idx else 0
 
 
-def _sheet_lines(xml_bytes: bytes, shared: list[str]) -> list[str]:
+def _sheet_lines(
+    xml_bytes: bytes, shared: list[str], *, char_budget: Optional[list[int]] = None,
+) -> list[str]:
     """Every row as tab-separated text, after a notice when the sheet is too wide to show whole."""
     # health: allow PLC0415 -- call-time, see _zip_xml
     from defusedxml import ElementTree as SafeET
@@ -537,12 +711,19 @@ def _sheet_lines(xml_bytes: bytes, shared: list[str]) -> list[str]:
     root = SafeET.fromstring(xml_bytes)
     s = f"{{{_NS_S}}}"
     rows: list[dict[int, str]] = []
+    parsed_budget = char_budget[0] if char_budget is not None else None
     for row in root.iter(f"{s}row"):
         cells: dict[int, str] = {}
         col = -1
         for cell in row.iter(f"{s}c"):
             col = _col_index(cell.get("r", "")) if cell.get("r") else col + 1
             if value := _cell_value(cell, shared, s):
+                if parsed_budget is not None:
+                    parsed_budget -= len(value) + 1
+                    if parsed_budget < 0:
+                        raise ExtractionError(
+                            f"XLSX extracted text exceeds safe output size limit ({_MAX_EXTRACTED_TEXT_CHARS:,} chars)"
+                        )
                 cells[col] = value
         rows.append(cells)
     while rows and not any(value.strip() for value in rows[-1].values()):
@@ -553,10 +734,25 @@ def _sheet_lines(xml_bytes: bytes, shared: list[str]) -> list[str]:
     kept = min(width, _MAX_XLSX_COLS, max(256, _MAX_XLSX_GRID_CELLS // len(rows)))
     lines = []
     if width > kept:
-        lines.append(f"[Only the first {kept:,} of this sheet's {width:,} columns are shown; {width - kept:,} are "
-                     "missing below. Read the file with Python (e.g. openpyxl) for the others.]")
+        notice = (f"[Only the first {kept:,} of this sheet's {width:,} columns are shown; {width - kept:,} are "
+                  "missing below. Read the file with Python (e.g. openpyxl) for the others.]")
+        if char_budget is not None:
+            char_budget[0] -= len(notice) + 1
+            if char_budget[0] < 0:
+                raise ExtractionError(
+                    f"XLSX extracted text exceeds safe output size limit ({_MAX_EXTRACTED_TEXT_CHARS:,} chars)"
+                )
+        lines.append(notice)
     for cells in rows:
         last = max((col for col in cells if col < kept), default=-1)
+        if char_budget is not None:
+            # Charge empty-column tab padding and the row newline before joining so sparse rows cannot bypass budget.
+            line_len = (last + sum(len(value) for c, value in cells.items() if c < kept) + 1) if last >= 0 else 1
+            char_budget[0] -= line_len
+            if char_budget[0] < 0:
+                raise ExtractionError(
+                    f"XLSX extracted text exceeds safe output size limit ({_MAX_EXTRACTED_TEXT_CHARS:,} chars)"
+                )
         lines.append("\t".join(cells.get(col, "") for col in range(last + 1)))
     return lines
 
@@ -581,6 +777,47 @@ _SQLITE_MAGIC = b"SQLite format 3\x00"
 _SQLITE_PREVIEW_ROWS = 5
 _SQLITE_MAX_TABLES = 200
 _SQLITE_CELL_CHARS = 80
+_SQLITE_PROGRESS_TIMEOUT_SECONDS = 5.0
+_SQLITE_PROGRESS_INTERVAL = 10_000
+
+
+def _is_sqlite_lock_or_perm_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in (
+        "locked", "busy", "readonly", "read-only", "permission", "unable to open", "authorization",
+    ))
+
+
+def _sqlite_stale_wal_warning(path: str, exc: BaseException) -> Optional[str]:
+    wal_path = Path(f"{path}-wal")
+    try:
+        size = wal_path.stat().st_size if wal_path.is_file() else 0
+    except OSError:
+        return None
+    if size <= 0:
+        return None
+    return (
+        f"[WARNING: Opened SQLite DB in immutable mode after read-only open failed ({exc}); "
+        f"a non-empty WAL sidecar ({wal_path.name}, {size:,} bytes) exists and recent writes "
+        "may be missing.]"
+    )
+
+
+def _connect_sqlite_ro(path: str) -> tuple[Any, Optional[str]]:
+    """Open SQLite in read-only mode, falling back to ``immutable=1`` only on lock/permission errors."""
+    base_uri = Path(path).resolve().as_uri()
+    con = None
+    try:
+        con = sqlite3.connect(base_uri + "?mode=ro", uri=True, timeout=1.0)
+        con.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+        return con, None
+    except sqlite3.OperationalError as exc:
+        if con is not None:
+            con.close()
+        if not _is_sqlite_lock_or_perm_error(exc):
+            raise ExtractionError(f"SQLite read failed: {exc}") from exc
+        imm_con = sqlite3.connect(base_uri + "?mode=ro&immutable=1", uri=True)
+        return imm_con, _sqlite_stale_wal_warning(path, exc)
 
 
 def _extract_sqlite(path: str) -> str:
@@ -591,15 +828,20 @@ def _extract_sqlite(path: str) -> str:
     with open(path, "rb") as fh:
         if fh.read(len(_SQLITE_MAGIC)) != _SQLITE_MAGIC:
             raise ExtractionError("not a SQLite database (magic bytes do not match)")
-    # Read-only URI: never create or mutate; immutable=1 also skips WAL/journal sidecars so a live
-    # database that another process has open is still readable without taking locks.
-    uri = Path(path).resolve().as_uri() + "?mode=ro&immutable=1"
-    con = sqlite3.connect(uri, uri=True)
+    # Prefer ?mode=ro so live WAL sidecars are visible; fall back to immutable=1 only on lock/perm errors.
+    con, wal_warning = _connect_sqlite_ro(path)
     try:
+        deadline = time.monotonic() + _SQLITE_PROGRESS_TIMEOUT_SECONDS
+        con.set_progress_handler(
+            lambda: 1 if time.monotonic() > deadline else 0,
+            _SQLITE_PROGRESS_INTERVAL,
+        )
         objs = con.execute(
             "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type DESC, name"
         ).fetchall()
         out = ["# SQLite database", ""]
+        if wal_warning:
+            out += [wal_warning, ""]
         tables = [o for o in objs if o[0] == "table"]
         others = [o for o in objs if o[0] != "table"]
         out.append(f"{len(tables)} table(s), {len(others)} index/view/trigger(s)")
@@ -633,6 +875,14 @@ def _sqlite_cell(value: Any) -> str:
         return "NULL"
     if isinstance(value, (bytes, bytearray)):
         return f"<blob {len(value)} bytes>"
+    if isinstance(value, str):
+        clipped = len(value) > _SQLITE_CELL_CHARS
+        text = value[:_SQLITE_CELL_CHARS].replace("|", "\\|").replace("\n", " ")
+        if len(text) > _SQLITE_CELL_CHARS:
+            return text[:_SQLITE_CELL_CHARS - 1] + "…"
+        return (text[:_SQLITE_CELL_CHARS - 1] + "…") if clipped else text
+    if isinstance(value, int) and value.bit_length() > 1000:
+        return f"<int ~{value.bit_length()} bits>"
     text = str(value).replace("|", "\\|").replace("\n", " ")
     return text if len(text) <= _SQLITE_CELL_CHARS else text[:_SQLITE_CELL_CHARS - 1] + "…"
 

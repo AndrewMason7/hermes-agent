@@ -4,11 +4,14 @@
 constants and in-process linters are pure functions importable from this module.
 """
 
+import collections
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 import tomllib
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -21,6 +24,7 @@ from agent.lsp.workspace import is_trusted_workspace, operator_workspace_roots
 from hermes_cli._subprocess_compat import windows_hide_flags
 import hermes_cli.config as _hermes_config
 import hermes_constants
+from pm import paths as _pm_paths
 from terminal_backends.local import _IS_WINDOWS, _msys_to_windows_path, hermes_subprocess_env
 from tools.builtin.files.models import ExecuteResult, LintResult
 from utils.text import strip_ansi
@@ -28,20 +32,43 @@ from utils.text import strip_ansi
 if TYPE_CHECKING:
     from tools.builtin.files.operations import Shell
 
+_PYTHON_LINT_CACHE_CAP = 128
+_PYTHON_LINT_CACHE_LOCK = threading.Lock()
+_PYTHON_LINT_CACHE: collections.OrderedDict[bytes, tuple[bool, str]] = collections.OrderedDict()
+
+_ORIG_WITH_HERMES_NODE_PATH = hermes_constants.with_hermes_node_path
+_MANAGED_NODE_CACHE_LOCK = threading.Lock()
+_MANAGED_NODE_CACHE: dict[tuple[str, tuple[int, ...]], tuple[str, dict[str, str], dict[str, Optional[str]]]] = {}
+_MANAGED_NODE_CACHE_CAP = 16
+
 # Shell linters by extension (external toolchain). ``.tsx`` is deliberately absent:
 # it hits the "No linter" skip and LSP covers it when enabled.
+# ``node --check`` and ``rustfmt --check`` accept ``--`` to end option parsing;
+# ``tsc`` rejects ``--`` (TS5023) and ``go vet`` still parses ``-vettool=`` after
+# ``--``, so all paths also pass through ``_safe_cli_path`` (prefixes ``./`` for
+# leading ``-`` or ``@``).
 LINTERS = {
-    '.js': 'node --check {file} 2>&1',
+    '.js': 'node --check -- {file} 2>&1',
     '.ts': 'npx --no-install tsc --noEmit {file} 2>&1',
     '.go': 'go vet {file} 2>&1',
-    '.rs': 'rustfmt --check {file} 2>&1',
+    '.rs': 'rustfmt --check -- {file} 2>&1',
 }
 
 # Node linters Hermes runs on the host (local backend) under its PM-managed Node,
 # never the user's: the terminal PATH puts the user's dirs first, and ``npx tsc``
 # re-execs ``env node`` through that PATH. ``--no-install``: with no ``tsc``
 # available locally the lint is skipped; a write never fetches a package.
-_MANAGED_NODE_LINTERS = {'.js': ('node', '--check'), '.ts': ('npx', '--no-install', 'tsc', '--noEmit')}
+_MANAGED_NODE_LINTERS = {
+    '.js': ('node', '--check', '--'),
+    '.ts': ('npx', '--no-install', 'tsc', '--noEmit'),
+}
+
+
+def _safe_cli_path(path: str) -> str:
+    """Prefix relative paths starting with ``-`` or ``@`` with ``./`` so linters and
+    ``cat`` never interpret filenames as flags or response files (e.g. ``node --require=``,
+    ``go vet -vettool=``, ``rustfmt --help``, ``tsc @args``)."""
+    return f"./{path}" if path.startswith(("-", "@")) else path
 
 # Per-file shell linters that flood phantom errors on real projects (single-file
 # ``tsc`` ignores tsconfig, ``go vet`` fails outside a module, ``rustfmt --check``
@@ -130,15 +157,29 @@ def _lint_python_inproc(content: str) -> tuple[bool, str]:
     """Compile without executing: parsing alone misses errors such as break outside a loop.
 
     Check the original bytes so Python honors the file's encoding declaration.
+    Caches results by SHA-256 so ``delta()`` skips redundant ``compile(pre_content)``.
     """
+    raw = content.encode("utf-8", "surrogateescape")
+    digest = hashlib.sha256(raw).digest()
+    with _PYTHON_LINT_CACHE_LOCK:
+        cached = _PYTHON_LINT_CACHE.get(digest)
+        if cached is not None:
+            _PYTHON_LINT_CACHE.move_to_end(digest)
+            return cached
     try:
-        compile(content.encode("utf-8", "surrogateescape"), "<edit>", "exec", dont_inherit=True)
-        return True, ""
+        compile(raw, "<edit>", "exec", dont_inherit=True)
+        result = (True, "")
     except SyntaxError as e:
         loc = f" (line {e.lineno}, column {e.offset})" if e.lineno else ""
-        return False, f"{type(e).__name__}: {e.msg}{loc}"
+        result = (False, f"{type(e).__name__}: {e.msg}{loc}")
     except Exception as e:
-        return False, f"{type(e).__name__}: {e}"
+        result = (False, f"{type(e).__name__}: {e}")
+    with _PYTHON_LINT_CACHE_LOCK:
+        _PYTHON_LINT_CACHE[digest] = result
+        _PYTHON_LINT_CACHE.move_to_end(digest)
+        while len(_PYTHON_LINT_CACHE) > _PYTHON_LINT_CACHE_CAP:
+            _PYTHON_LINT_CACHE.popitem(last=False)
+    return result
 
 
 # In-process linters, preferred over shell linters (no subprocess). Each returns
@@ -170,7 +211,7 @@ class Linter:
         inproc = LINTERS_INPROC.get(ext)
         if inproc is not None:
             if content is None:
-                read_result = self.shell.run(f"cat {self.shell.quote(path)} 2>/dev/null")
+                read_result = self.shell.run(f"cat -- {self.shell.quote(_safe_cli_path(path))} 2>/dev/null")
                 if read_result.exit_code != 0:
                     return LintResult(skipped=True, message=f"Failed to read {path} for lint")
                 content = read_result.stdout or ""
@@ -205,7 +246,8 @@ class Linter:
             if not self.shell.has_command(base_cmd):
                 return LintResult(skipped=True, message=f"{base_cmd} not available")
             # Native Windows binaries need C:/... not MSYS /c/... (→ phantom ENOENT).
-            result = self.shell.run(linter_cmd.replace("{file}", self.shell.quote_native(path)), timeout=30)
+            safe_path = _safe_cli_path(path)
+            result = self.shell.run(linter_cmd.replace("{file}", self.shell.quote_native(safe_path)), timeout=30)
         if result.exit_code != 0 and _looks_like_linter_unusable(base_cmd, result.stdout):
             cleaned = strip_ansi(result.stdout).strip()
             # Collapse to one line — the npx banner is multi-line ASCII art.
@@ -213,19 +255,71 @@ class Linter:
             return LintResult(skipped=True, message=f"{base_cmd} not usable: {first_line[:200]}")
         return LintResult(success=result.exit_code == 0, output=result.stdout.strip())
 
+    @staticmethod
+    def _pm_tools_cache_key() -> tuple[str, tuple[int, ...]]:
+        home = str(hermes_constants.get_hermes_home())
+        mtimes: list[int] = []
+        for p in (_pm_paths.store_root(), _pm_paths.facts_path()):
+            try:
+                mtimes.append(os.stat(p).st_mtime_ns)
+            except OSError:
+                mtimes.append(0)
+        return home, tuple(mtimes)
+
+    @classmethod
+    def _resolve_managed_node_tool(cls, tool: str) -> tuple[Optional[str], dict[str, str]]:
+        """Resolve ``(executable, env)`` for a PM-managed Node tool, calling
+        ``with_hermes_node_path`` at most once and caching on ``(HERMES_HOME, pm_tools_mtime_ns)``."""
+        base_env = hermes_subprocess_env()
+        base_path = base_env.get("PATH", "")
+        if hermes_constants.with_hermes_node_path is not _ORIG_WITH_HERMES_NODE_PATH:
+            node_env = hermes_constants.with_hermes_node_path({**base_env, "PATH": ""})
+            pm_path = node_env.get("PATH", "")
+            executable = shutil.which(tool, path=pm_path) if pm_path else None
+            if executable is None:
+                return None, node_env
+            run_path = f"{pm_path}{os.pathsep}{base_path}" if (pm_path and base_path) else (pm_path or base_path)
+            return executable, {**node_env, "PATH": run_path}
+
+        cache_key = cls._pm_tools_cache_key()
+        with _MANAGED_NODE_CACHE_LOCK:
+            cached = _MANAGED_NODE_CACHE.get(cache_key)
+        if cached is not None:
+            pm_path, extra_env, exes = cached
+            if tool in exes:
+                executable = exes[tool]
+            else:
+                executable = shutil.which(tool, path=pm_path) if pm_path else None
+                with _MANAGED_NODE_CACHE_LOCK:
+                    if cache_key in _MANAGED_NODE_CACHE:
+                        _MANAGED_NODE_CACHE[cache_key][2][tool] = executable
+        else:
+            node_env = hermes_constants.with_hermes_node_path({"PATH": ""})
+            pm_path = node_env.get("PATH", "")
+            extra_env = {k: v for k, v in node_env.items() if k != "PATH"}
+            executable = shutil.which(tool, path=pm_path) if pm_path else None
+            with _MANAGED_NODE_CACHE_LOCK:
+                if len(_MANAGED_NODE_CACHE) >= _MANAGED_NODE_CACHE_CAP:
+                    _MANAGED_NODE_CACHE.pop(next(iter(_MANAGED_NODE_CACHE)))
+                _MANAGED_NODE_CACHE[cache_key] = (pm_path, extra_env, {tool: executable})
+        if executable is None:
+            return None, {}
+        run_path = f"{pm_path}{os.pathsep}{base_path}" if (pm_path and base_path) else (pm_path or base_path)
+        return executable, {**base_env, **extra_env, "PATH": run_path}
+
     def _run_managed_node_linter(self, ext: str, path: str) -> Optional[ExecuteResult]:
         """Run the ``ext`` Node linter on the host under PM's Node; None when PM has none."""
-
         tool, *args = _MANAGED_NODE_LINTERS[ext]
-        executable = shutil.which(tool, path=hermes_constants.with_hermes_node_path({"PATH": ""})["PATH"])
+        executable, run_env = self._resolve_managed_node_tool(tool)
         if executable is None:
             return None
         cwd = self.shell.cwd
         if _IS_WINDOWS:
             path, cwd = _msys_to_windows_path(path), cwd and _msys_to_windows_path(cwd)
+        safe_path = _safe_cli_path(path)
         try:
             proc = subprocess.run(
-                [executable, *args, path], cwd=cwd or None, env=hermes_constants.with_hermes_node_path(hermes_subprocess_env()),
+                [executable, *args, safe_path], cwd=cwd or None, env=run_env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace", timeout=30, creationflags=windows_hide_flags(), check=False)
         except subprocess.TimeoutExpired:
@@ -278,6 +372,12 @@ class Linter:
         """True iff a language server claims ``ext``: decides whether pre-write content is worth capturing."""
         return _lsp_handles_extension(ext, local=self._lsp_local_only())
 
+    def _anchor_path(self, path: str) -> str:
+        """Resolve a relative path against ``self.shell.cwd`` rather than process cwd."""
+        if os.path.isabs(path):
+            return os.path.abspath(path)
+        return os.path.abspath(os.path.join(self.shell.cwd or os.getcwd(), path))
+
     def _has_ancestor_tsconfig(self, path: str) -> bool:
         """True iff a tsconfig.json exists in ``path``'s directory or any ancestor.
         Host-side walk, local backend only: on a remote backend this answers False so
@@ -285,7 +385,7 @@ class Linter:
         if not self._lsp_local_only():
             return False
         try:
-            d = os.path.dirname(os.path.abspath(path))
+            d = os.path.dirname(self._anchor_path(path))
             while not os.path.isfile(os.path.join(d, "tsconfig.json")):
                 parent = os.path.dirname(d)
                 if parent == d:
@@ -315,7 +415,7 @@ class Linter:
         verdict about the file is dropped only once it changes outside the file tools
         (``agent.lsp.deferred.pop_notes``)."""
         if self._lsp_local_only():
-            _lsp_deferred.record_write(os.path.abspath(path), content)
+            _lsp_deferred.record_write(self._anchor_path(path), content)
 
     def lsp_diagnostics(self, path: str, *, pre_content: Optional[str] = None,
                         post_content: Optional[str] = None, started: Optional[float] = None,

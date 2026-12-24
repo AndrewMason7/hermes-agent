@@ -26,6 +26,7 @@ from typing import Any
 
 from agent.coding_context import project_facts_for
 from agent.verification_evidence import mark_workspace_edited
+from terminal_backends import workspace_paths as _workspace_paths
 from terminal_backends.hosted_scope import current_sandbox_key, hosted_scope
 from terminal_backends.workspace_paths import _authoritative_workspace_root, _resolve_path_for_task
 from tools.builtin.files import state as file_state
@@ -153,7 +154,7 @@ def _check_not_found_cache(op: str, resolved_str: str, task_id: str) -> str | No
         if time.monotonic() - ts > _NOT_FOUND_TTL_SECONDS:
             _pop_not_found(op, resolved_str, task_id)
             return None
-    if not _on_host(resolved_str) or os.path.exists(resolved_str):
+    if not _on_host(resolved_str, task_id) or os.path.exists(resolved_str):
         with _read_tracker_lock:
             _pop_not_found(op, resolved_str, task_id)
         return None
@@ -219,11 +220,11 @@ def _bump_consecutive(task_data: dict, key: tuple) -> int:
     return task_data["consecutive"]
 
 
-def _view_metadata_drifted(path: str, view: file_state.View) -> bool:
+def _view_metadata_drifted(path: str, view: file_state.View, task_id: str = "default") -> bool:
     prefix = file_state.version_metadata_prefix(view.version)
     if prefix is None:
         return False
-    meta = _file_metadata(path)
+    meta = _file_metadata(path, task_id)
     if meta is None:
         return True
     return ":".join(str(x) for x in meta) != prefix
@@ -248,7 +249,10 @@ def reset_file_dedup(task_id: str | None = None):
                 task_data["dedup_hits"].clear()
             task_data.setdefault("dedup_generation_reads", set()).clear()
 
-    file_state.get_ledger().drop_views_matching(_view_metadata_drifted, task_id=task_id)
+    file_state.get_ledger().drop_views_matching(
+        lambda p, v: _view_metadata_drifted(p, v, task_id or "default"),
+        task_id=task_id,
+    )
 
 
 def notify_other_tool_call(task_id: str = "default"):
@@ -280,13 +284,15 @@ def _invalidate_dedup_for_path(filepath: str, task_id: str) -> None:
         _pop_not_found("search", resolved, task_id)
 
 
-def _on_host(resolved: str) -> bool:
-    """Whether *resolved* names a file on this host (false under a hosted sandbox scope)."""
-    return hosted_scope() is None
+def _on_host(resolved: str, task_id: str = "default") -> bool:
+    """Whether *resolved* names a file on this host (false under hosted scopes or remote backends)."""
+    if hosted_scope() is not None:
+        return False
+    return _workspace_paths._terminal_env_type_for_task(task_id) == "local"
 
 
-def _file_metadata(resolved: str) -> tuple | None:
-    if not _on_host(resolved):
+def _file_metadata(resolved: str, task_id: str = "default") -> tuple | None:
+    if not _on_host(resolved, task_id):
         return None
     try:
         st = os.stat(resolved)
@@ -295,9 +301,27 @@ def _file_metadata(resolved: str) -> tuple | None:
         return None
 
 
-def _file_version(resolved: str) -> tuple | None:
+def _snapshot_with_known_sha(
+    resolved: str,
+    sha256_hex: str,
+    *,
+    expected_size: int | None = None,
+) -> tuple | None:
+    """Build a version snapshot using ``os.stat`` + an already-verified SHA-256 hex digest."""
+    try:
+        st = os.stat(resolved)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if expected_size is not None and st.st_size != expected_size:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, bytes.fromhex(sha256_hex))
+
+
+def _file_version(resolved: str, task_id: str = "default") -> tuple | None:
     """Byte snapshot tuple ``(dev, ino, size, mtime_ns, ctime_ns, sha256_bytes)`` on the host."""
-    if not _on_host(resolved):
+    if not _on_host(resolved, task_id):
         return None
     try:
         if not stat.S_ISREG(os.stat(resolved).st_mode):
@@ -333,6 +357,18 @@ def _note_read_coverage(
     """
     coverage = task_data.setdefault("read_coverage", {})
     entry: dict[str, Any] | None = coverage.get(resolved)
+    if start > end:
+        if entry is None or entry["version"] != version:
+            return False, bool(redacted)
+        merged = entry["ranges"]
+        complete = (
+            bool(merged)
+            and isinstance(total_lines, int)
+            and total_lines > 0
+            and merged[0][0] <= 1
+            and merged[0][1] >= total_lines
+        )
+        return complete, bool(entry["redacted"] or redacted)
     if entry is None or entry["version"] != version or len(entry["ranges"]) > _READ_COVERAGE_RANGES_CAP:
         entry = {"version": version, "ranges": [], "redacted": False}
         coverage[resolved] = entry
@@ -354,6 +390,32 @@ def _note_read_coverage(
     return complete, bool(entry["redacted"])
 
 
+_PROJECT_FACTS_CACHE_LOCK = threading.Lock()
+_PROJECT_FACTS_CACHE: dict[tuple[str, int], tuple[float, Any]] = {}
+_PROJECT_FACTS_CACHE_CAP = 128
+_PROJECT_FACTS_TTL_SECONDS = 10.0
+
+
+def _cached_project_facts_for(parent_dir: str) -> Any:
+    """Bounded ``(parent_dir, dir_mtime_ns)`` cache for ``project_facts_for``."""
+    try:
+        mtime_ns = os.stat(parent_dir).st_mtime_ns
+    except OSError:
+        return project_facts_for(parent_dir)
+    key = (parent_dir, mtime_ns)
+    now = time.monotonic()
+    with _PROJECT_FACTS_CACHE_LOCK:
+        entry = _PROJECT_FACTS_CACHE.get(key)
+        if entry is not None and now - entry[0] <= _PROJECT_FACTS_TTL_SECONDS:
+            return entry[1]
+    facts = project_facts_for(parent_dir)
+    with _PROJECT_FACTS_CACHE_LOCK:
+        if len(_PROJECT_FACTS_CACHE) >= _PROJECT_FACTS_CACHE_CAP:
+            _evict_oldest(_PROJECT_FACTS_CACHE, _PROJECT_FACTS_CACHE_CAP - 1)
+        _PROJECT_FACTS_CACHE[key] = (now, facts)
+    return facts
+
+
 def _mark_verification_stale(
     task_id: str,
     resolved_paths: list[str],
@@ -361,12 +423,12 @@ def _mark_verification_stale(
 ) -> None:
     """Best-effort note that successful edits made prior verification stale."""
     paths = [p for p in resolved_paths if p]
-    if not paths or not _on_host(paths[0]):
+    if not paths or not _on_host(paths[0], task_id):
         return
     try:
         parents = [str(Path(p).parent) for p in paths]
         cwd = (
-            next((c for c in parents if project_facts_for(c)), None)
+            next((c for c in parents if _cached_project_facts_for(c)), None)
             or _authoritative_workspace_root(task_id)
             or parents[0]
         )

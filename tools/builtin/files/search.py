@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional
 
+from agent.file_safety import get_nt_namespace_error, get_read_block_error
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from gateway.status import get_process_start_time
 from hermes_cli._subprocess_compat import agent_job_prefix
@@ -536,17 +537,19 @@ def _parse_search_output(result, output_mode: str, limit: int, offset: int,
             truncated=len(lines) > offset + limit or bool(limit_reason), limit_reason=limit_reason,
             warning=warning, **skip)
     if output_mode == "count":
-        counts = {}
-        for line in lines[:offset + limit]:
+        all_counts: dict[str, int] = {}
+        for line in lines:
             if ':' in line:
                 path, n = line.rsplit(':', 1)
                 try:
-                    counts[path] = int(n)
+                    all_counts[path] = int(n)
                 except ValueError:
-                    pass
+                    continue
+        items = list(all_counts.items())
+        page = dict(items[offset:offset + limit])
         return SearchResult(
-            counts=dict(list(counts.items())[offset:]), total_count=sum(counts.values()),
-            truncated=len(lines) > offset + limit or bool(limit_reason), limit_reason=limit_reason,
+            counts=page, total_count=sum(all_counts.values()),
+            truncated=len(items) > offset + limit or bool(limit_reason), limit_reason=limit_reason,
             warning=warning, **skip)
     matches = []
     for line in lines:
@@ -577,6 +580,15 @@ def _posix_roots(roots: list[str]) -> bool:
         not re.match(r"^[A-Za-z]:[\\/]", root) and "\\" not in root for root in roots)
 
 
+def _is_dotfile_pattern(pattern: str) -> bool:
+    """True when a glob targets a dotfile/dotdir segment (e.g. ``.*``, ``.env*``, ``**/.foo``),
+    not an extension glob like ``*.py``."""
+    for segment in (pattern or "").replace("\\", "/").split("/"):
+        if segment not in ("", ".", "..") and segment.startswith("."):
+            return True
+    return False
+
+
 def _find_literal_path_expressions(roots: list[str]) -> list[str]:
     """Escape each search root for find's ``-path`` test, which matches its PATTERN
     (glob) against the path find echoes — the operand verbatim. The operand reaches
@@ -594,6 +606,7 @@ class Searcher:
     def __init__(self, shell: "Shell") -> None:
         self.shell = shell
         self._rg_modified_capability: dict[str, Optional[str]] = {}
+        self._last_hidden_probe_empty: Optional[tuple[str, str, Optional[str]]] = None
 
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
@@ -906,27 +919,52 @@ class Searcher:
                     hint_parts.append("Similar paths: " + ", ".join(candidates[:5]))
         return SearchResult(error=". ".join(hint_parts), total_count=0)
 
+    def _resolve_guard_path(self, path: str) -> str:
+        """Anchor relative paths against ``self.shell.cwd`` for read-guard checks."""
+        if self.shell.host_fs:
+            expanded = os.path.expanduser(path)
+            if not os.path.isabs(expanded):
+                expanded = os.path.join(self.shell.cwd or os.getcwd(), expanded)
+            return os.path.abspath(expanded)
+        cwd = self.shell.cwd or ""
+        if not posixpath.isabs(path) and cwd:
+            return posixpath.normpath(posixpath.join(cwd, path))
+        return path
+
     def _try_multi_path_search(self, pattern: str, path: str, target: str,
                                file_glob: Optional[str], limit: int, offset: int,
                                output_mode: str, context: int,
                                order: str = "discovery") -> Optional[SearchResult]:
         """Recover a not-found ``path`` that is really several paths in one string.
         Commas explicitly delimit paths (internal spaces preserved); without commas
-        split on whitespace. Search every existing part, merge, and note skipped
-        parts. None when it doesn't look like a multi-path string."""
+        split on whitespace. Search every existing allowed part, merge, and note
+        skipped/blocked parts. None when it doesn't look like a multi-path string."""
         if "," in path:
             parts = [part.strip() for part in path.split(",") if part.strip()]
         else:
             parts = path.split()
         if len(parts) < 2:
             return None
-        existing, missing, unresolved = [], [], []
+        existing, missing, unresolved, blocked = [], [], [], []
         for p in parts:
+            if get_nt_namespace_error(p, verb="Search"):
+                blocked.append(p)
+                continue
             expanded = self.shell.expand_path(p)
+            if (get_nt_namespace_error(expanded, verb="Search")
+                    or get_read_block_error(self._resolve_guard_path(expanded), allow_project_env=True)):
+                blocked.append(p)
+                continue
             probe = self._path_exists_probe(expanded)
             # With the session directory gone a part that needs it is not "missing": it was never looked up.
             (unresolved if probe.cwd_error else existing if "exists" in probe.stdout else missing).append(expanded)
         if not existing:
+            if blocked and not missing and not unresolved:
+                return SearchResult(
+                    error=f"Search blocked for path(s): {', '.join(blocked[:3])}"
+                          + (f" (+{len(blocked) - 3} more)" if len(blocked) > 3 else ""),
+                    total_count=0,
+                )
             return None
         if target == "files":
             # One global traversal across roots so modified ordering and pagination
@@ -952,6 +990,10 @@ class Searcher:
             note += "; skipped missing: " + ", ".join(missing[:3])
             if len(missing) > 3:
                 note += f" (+{len(missing) - 3} more)"
+        if blocked:
+            note += "; blocked: " + ", ".join(blocked[:3])
+            if len(blocked) > 3:
+                note += f" (+{len(blocked) - 3} more)"
         if unresolved:
             note += ("; not looked up, the session's working directory no longer exists: "
                      + ", ".join(unresolved[:3]))
@@ -996,30 +1038,38 @@ class Searcher:
         if not rg_executable:
             return None
         rg = self._quote_executable(rg_executable)
+        expanded_path = self.shell.expand_path(path)
         has_meta = bool(re.search(r"[.\[\](){}?*+^$\\|]", pattern))
         glob_expr = f" --glob {self.shell.quote(file_glob)}" if file_glob else ""
         for flags, template in self._ZERO_MATCH_PROBES:
             if flags == "-F" and not has_meta:
                 continue
+            is_hidden_probe = flags.startswith("--hidden")
             # The hidden/ignored probe keeps --no-ignore so project-local ignored
             # files stay diagnosable, but prunes heavyweight trees before rg recurses.
-            if flags.startswith("--hidden"):
+            if is_hidden_probe:
                 glob_expr_probe = f"{glob_expr} {self._search_prune_glob_args()}"
             else:
                 glob_expr_probe = glob_expr
-            probe_words = [rg, flags, "--count-matches", glob_expr_probe,
+            probe_words = [rg, "--no-config", flags, "--count-matches", glob_expr_probe,
                            "-e", self.shell.quote(pattern, translate_path=False), "--", self.shell.quote_native(path)]
             probe = self._run_rg_bounded(probe_words, 50, timeout=30)
-            total, per_file = 0, []
-            for line in (probe.stdout or "").strip().splitlines():
+            lines = (probe.stdout or "").splitlines()
+            total, per_file, raw_hits = 0, [], 0
+            for line in lines:
                 p, _sep, n = line.rpartition(":")
                 if n.isdigit():
+                    raw_hits += int(n)
+                    if get_read_block_error(self._resolve_guard_path(p), allow_project_env=True):
+                        continue
                     total += int(n)
                     per_file.append(p)
             if total > 0:
                 extra = len(per_file) - 5
                 paths = ", ".join(per_file[:5]) + (f" (+{extra} more)" if extra > 0 else "")
                 return template.format(total=total, n=len(per_file), paths=paths)
+            if is_hidden_probe and probe.exit_code in (0, 1) and len(lines) < 50 and raw_hits == 0:
+                self._last_hidden_probe_empty = (pattern, expanded_path, file_glob)
         return None
 
     def hidden_match_counts(self, pattern: str, path: str, file_glob: Optional[str]) -> Optional[dict[str, int]]:
@@ -1027,12 +1077,16 @@ class Searcher:
         trees still pruned), from one bounded count-only rg run; None without rg or past the bound.
         A complete result compares it with its own files to say whether the default skip hid
         anything, the question models otherwise answer by re-running the search with grep."""
+        path = self.shell.expand_path(path)  # the same backend root the primary search used (~ included)
+        cached_empty = self._last_hidden_probe_empty
+        self._last_hidden_probe_empty = None
+        if cached_empty == (pattern, path, file_glob):
+            return {}
         rg_executable = self.shell.resolve_command('rg')
         if not rg_executable:
             return None
-        path = self.shell.expand_path(path)  # the same backend root the primary search used (~ included)
         glob_expr = f" --glob {self.shell.quote(file_glob)}" if file_glob else ""
-        words = [self._quote_executable(rg_executable), "--hidden --no-ignore --count --with-filename",
+        words = [self._quote_executable(rg_executable), "--no-config", "--hidden --no-ignore --count --with-filename",
                  f"{glob_expr} {self._search_prune_glob_args()}",
                  "-e", self.shell.quote(pattern, translate_path=False), "--", self.shell.quote_native(path)]
         bound = 1000
@@ -1079,26 +1133,65 @@ class Searcher:
 
     def _filter_hidden_descendants(self, paths: list[str], root: Path) -> list[str]:
         """Drop hidden descendants while allowing an explicit hidden search root."""
-        normalized_root = root.resolve()
+        host_fs = self.shell.host_fs
+        if host_fs:
+            normalized_root = root.resolve()
+            norm_root_str = str(normalized_root)
+            raw_root_str = os.path.normpath(str(root))
+            prefixes = tuple(dict.fromkeys(
+                p.rstrip("/\\") + os.sep for p in (norm_root_str, raw_root_str) if p
+            ))
+        else:
+            cwd = self.shell.cwd or ""
+            raw_root = str(root)
+            if not posixpath.isabs(raw_root) and cwd:
+                raw_root = posixpath.join(cwd, raw_root)
+            normalized_remote_root = posixpath.normpath(raw_root)
         filtered = []
         for item_path in paths:
-            try:
-                rel_parts = Path(item_path).resolve().relative_to(normalized_root).parts
-            except ValueError:
-                rel_parts = Path(item_path).parts
+            if host_fs:
+                rel_parts: Optional[tuple[str, ...]] = None
+                for prefix in prefixes:
+                    if item_path.startswith(prefix):
+                        tail = item_path[len(prefix):]
+                        parts = tuple(p for p in tail.replace("\\", "/").split("/") if p)
+                        if ".." not in parts:
+                            rel_parts = parts
+                            break
+                if rel_parts is None:
+                    try:
+                        rel_parts = Path(item_path).resolve().relative_to(normalized_root).parts
+                    except ValueError:
+                        rel_parts = Path(item_path).parts
+            else:
+                cwd = self.shell.cwd or ""
+                norm_item = posixpath.normpath(
+                    item_path if posixpath.isabs(item_path) or not cwd else posixpath.join(cwd, item_path)
+                )
+                try:
+                    rel = posixpath.relpath(norm_item, normalized_remote_root)
+                except ValueError:
+                    rel = item_path
+                rel_parts = () if rel == "." else tuple(rel.split("/"))
             if any(part not in {".", ".."} and part.startswith(".") for part in rel_parts):
                 continue
             filtered.append(item_path)
         return filtered
 
-    def _filter_gitignored_paths(self, paths: list[str], root: str) -> list[str]:
+    def _filter_gitignored_paths(self, paths: list[str], root: str, *,
+                                 max_kept: Optional[int] = None) -> list[str]:
         """Drop paths ignored by git when *root* is inside a git worktree.
+
+        When *max_kept* is set, checks in bounded chunks so discovery/pre-sorted
+        callers stop once enough non-ignored paths are collected.
 
         ``-c core.fsmonitor=false`` is a security override, not a preference: git runs
         the program named by the searched repo's own ``core.fsmonitor`` config, and a
         command-line ``-c`` outranks the repo config (#137582)."""
         if not paths:
             return paths
+        if max_kept is not None and max_kept <= 0:
+            return []
 
         escaped_root = self.shell.quote(root)
         lookup_cwd = self.shell.lookup_cwd()  # ``git -C <root>``: the answer does not depend on the session directory
@@ -1107,20 +1200,52 @@ class Searcher:
             cwd=lookup_cwd, timeout=10,
         )
         if probe.exit_code != 0:
-            return paths
+            return paths[:max_kept] if max_kept is not None else paths
 
-        result = self.shell.run(
-            f"git -c core.fsmonitor=false -C {escaped_root} check-ignore --stdin",
-            cwd=lookup_cwd, timeout=10,
-            stdin_data="\n".join(paths),
-        )
-        ignored = set(result.stdout.splitlines())
-        return [item_path for item_path in paths if item_path not in ignored]
+        if max_kept is None or len(paths) <= 200:
+            result = self.shell.run(
+                f"git -c core.fsmonitor=false -C {escaped_root} check-ignore --stdin",
+                cwd=lookup_cwd, timeout=10,
+                stdin_data="\n".join(paths),
+            )
+            ignored = set(result.stdout.splitlines())
+            kept = [item_path for item_path in paths if item_path not in ignored]
+            return kept[:max_kept] if max_kept is not None else kept
+
+        kept = []
+        for start in range(0, len(paths), 200):
+            chunk = paths[start:start + 200]
+            result = self.shell.run(
+                f"git -c core.fsmonitor=false -C {escaped_root} check-ignore --stdin",
+                cwd=lookup_cwd, timeout=10,
+                stdin_data="\n".join(chunk),
+            )
+            ignored = set(result.stdout.splitlines())
+            for item_path in chunk:
+                if item_path not in ignored:
+                    kept.append(item_path)
+                    if len(kept) >= max_kept:
+                        return kept
+        return kept
 
     def _sort_paths_by_mtime(self, paths: list[str]) -> list[str]:
         """Sort paths newest-first using metadata from the active backend."""
         if len(paths) < 2:
             return paths
+
+        if self.shell.host_fs:
+            mtimes = []
+            for item in paths:
+                try:
+                    mtimes.append(os.lstat(item).st_mtime)
+                except OSError:
+                    mtimes.append(0.0)
+            return [
+                item
+                for _, item in sorted(
+                    zip(mtimes, paths), key=lambda pair: pair[0], reverse=True
+                )
+            ]
 
         script = (
             'while IFS= read -r item || [ -n "$item" ]; do '
@@ -1129,7 +1254,37 @@ class Searcher:
             "printf '%s\\n' \"${mtime:-0}\"; "
             "done"
         )
-        result = self.shell.run(script, cwd=self.shell.lookup_cwd(), timeout=60, stdin_data="\n".join(paths))
+        # Try batched GNU/BSD stat first; fall back to the portable per-line loop if unavailable.
+        quoted_chunks = []
+        chunk_size = 200
+        batch_mtimes: dict[str, float] = {}
+        batch_ok = True
+        lookup_cwd = self.shell.lookup_cwd()
+        for start in range(0, len(paths), chunk_size):
+            chunk = paths[start:start + chunk_size]
+            quoted_chunks = [self.shell.quote(item) for item in chunk]
+            joined = " ".join(quoted_chunks)
+            res = self.shell.run(
+                f"stat -c '%Y %n' -- {joined} 2>/dev/null || stat -f '%m %N' -- {joined} 2>/dev/null",
+                cwd=lookup_cwd, timeout=30,
+            )
+            if not res.stdout:
+                batch_ok = False
+                break
+            for line in res.stdout.splitlines():
+                ts, sep, name = line.partition(" ")
+                if sep:
+                    try:
+                        batch_mtimes[name] = float(ts)
+                    except ValueError:
+                        batch_ok = False
+                        break
+            if not batch_ok:
+                break
+        if batch_ok and batch_mtimes:
+            return sorted(paths, key=lambda item: batch_mtimes.get(item, 0.0), reverse=True)
+
+        result = self.shell.run(script, cwd=lookup_cwd, timeout=60, stdin_data="\n".join(paths))
 
         mtimes = []
         for line in result.stdout.splitlines()[:len(paths)]:
@@ -1147,8 +1302,24 @@ class Searcher:
             )
         ]
 
+    @staticmethod
+    def _parse_find_dir_entries(stdout: str) -> tuple[list[tuple[float, str]], bool]:
+        """Parse find directory lines; returns ``(entries, all_timestamped)``."""
+        entries: list[tuple[float, str]] = []
+        all_timestamped = True
+        for line in stdout.strip().split('\n'):
+            if not line:
+                continue
+            parts = line.split(' ', 1)
+            if len(parts) == 2 and parts[0].replace('.', '').isdigit():
+                entries.append((float(parts[0]), parts[1]))
+            else:
+                all_timestamped = False
+                entries.append((0.0, line))
+        return entries, bool(entries) and all_timestamped
+
     def _search_directories_with_find(
-        self, pattern: str, path: str, fetch_limit: int
+        self, pattern: str, path: str, fetch_limit: int, *, order: str = "discovery"
     ) -> tuple[list[str], Optional[str]]:
         """Return matching descendant directories using find, if available.
 
@@ -1166,45 +1337,58 @@ class Searcher:
         if fetch_limit <= 0 or not has_find:
             return [], None
 
-        escaped_path = self.shell.quote(path)
+        find_path = f"./{path}" if path.startswith("-") else path
+        escaped_path = self.shell.quote(find_path)
         escaped_pattern = self.shell.quote(pattern)
         q_roots = [escaped_path]
         hidden_prune = self._hidden_prune_expr(q_roots)
-        cmd = (
-            f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d "
-            f"! -name '.*' -name {escaped_pattern} -printf '%T@ %p\\n' "
-            f"2>/dev/null | sort -rn"
-        )
-        result = self.shell.run(cmd, cwd=lookup_cwd, timeout=30)
-        if result.cwd_error:  # find never ran: the wrapper's message is not a list of directories
-            return [], None
-        stdout, limit_reason = _search_stdout_and_limit(result)
-
-        if not stdout.strip() and not limit_reason:
-            # Try without -printf (BSD find compatibility -- macOS)
-            cmd_simple = (
+        if order == "modified":
+            cmd = (
+                f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d "
+                f"! -name '.*' -name {escaped_pattern} -printf '%T@ %p\\n' 2>/dev/null"
+            )
+            result = self.shell.run(cmd, cwd=lookup_cwd, timeout=30)
+            if result.cwd_error:  # find never ran: the wrapper's message is not a list of directories
+                return [], None
+            stdout, limit_reason = _search_stdout_and_limit(result)
+            # Only fall back to BSD find (-print) when GNU find -printf actually failed
+            # (non-zero exit or stderr mentioning -printf), never on rc == 0 empty output.
+            stderr_text = getattr(result, "stderr", "") or ""
+            if (result.exit_code != 0 or "-printf" in stderr_text) and not stdout.strip() and not limit_reason:
+                cmd_simple = (
+                    f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d "
+                    f"! -name '.*' -name {escaped_pattern} -print 2>/dev/null"
+                )
+                result = self.shell.run(cmd_simple, cwd=lookup_cwd, timeout=30)
+                if result.cwd_error:
+                    return [], None
+                stdout, limit_reason = _search_stdout_and_limit(result)
+        else:
+            cmd = (
                 f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d "
                 f"! -name '.*' -name {escaped_pattern} -print 2>/dev/null"
             )
-            result = self.shell.run(cmd_simple, cwd=lookup_cwd, timeout=30)
+            result = self.shell.run(cmd, cwd=lookup_cwd, timeout=30)
+            if result.cwd_error:  # find never ran: the wrapper's message is not a list of directories
+                return [], None
             stdout, limit_reason = _search_stdout_and_limit(result)
 
-        dirs = []
-        for line in stdout.strip().split('\n'):
-            if not line:
-                continue
-            parts = line.split(' ', 1)
-            if len(parts) == 2 and parts[0].replace('.', '').isdigit():
-                dirs.append(parts[1])
-            else:
-                dirs.append(line)
+        entries, all_timestamped = self._parse_find_dir_entries(stdout)
+        if not entries:
+            return [], limit_reason
+        if order == "modified" and all_timestamped:
+            entries.sort(key=lambda pair: pair[0], reverse=True)
+        dirs = [item_path for _ts, item_path in entries]
 
-        if dirs:
-            # An explicitly selected hidden root keeps its (hidden) subtree;
-            # any other hidden descendants stay invisible, matching rg.
-            if self._root_under_hidden_dir(path):
-                dirs = self._filter_hidden_descendants(dirs, Path(path))
-            dirs = self._filter_gitignored_paths(dirs, path)
+        # An explicitly selected hidden root keeps its (hidden) subtree;
+        # any other hidden descendants stay invisible, matching rg.
+        if self._root_under_hidden_dir(path):
+            dirs = self._filter_hidden_descendants(dirs, Path(path))
+        if order == "discovery":
+            return self._filter_gitignored_paths(dirs, path, max_kept=fetch_limit)[:fetch_limit], limit_reason
+        if all_timestamped:
+            return self._filter_gitignored_paths(dirs, path, max_kept=fetch_limit)[:fetch_limit], limit_reason
+        dirs = self._filter_gitignored_paths(dirs, path)
         return self._sort_paths_by_mtime(dirs)[:fetch_limit], limit_reason
 
     def _search_files(self, pattern: str, path: str | list[str], limit: int, offset: int,
@@ -1347,15 +1531,35 @@ class Searcher:
                 return SearchResult(error=capability_error)
         rg = self._quote_executable(rg_executable)
         sort_arg = " --sortr=modified" if order == "modified" else ""
+        folded_pat = (pattern or "").casefold()
+        include_hidden_ignored = (
+            ".env" in folded_pat
+            or _is_dotfile_pattern(pattern or "")
+            or any(tok in folded_pat for tok in (".pem", ".key", ".p12", ".pfx", "id_rsa", "id_ed25519", "secret", "cert", "auth.json"))
+        )
+        prune_args = self._search_prune_glob_args()
+        hidden_env_args = " --hidden --no-ignore" if include_hidden_ignored else ""
         root_args = " ".join(self.shell.quote_native(root) for root in command_roots)
         cd_prefix = f"cd {self.shell.quote(scoped_common)} && " if scoped_common else ""
         # ``--`` terminates options so a dash-prefixed root is never parsed as a flag.
-        rg_cmd = (f"{rg} --files{sort_arg} -g {self.shell.quote(glob_pattern)}"
-                  f"{exclusion_args} -- {root_args}")
+        # Prune globs must follow ``-g <pattern>`` because rg evaluates globs in order
+        # (last match wins), so ``-g '*'`` would otherwise re-include pruned dirs.
+        prune_suffix = f" {prune_args}" if prune_args else ""
+        rg_cmd = (f"{rg} --files --no-config{sort_arg}{hidden_env_args} -g {self.shell.quote(glob_pattern)}"
+                  f"{prune_suffix}{exclusion_args} -- {root_args}")
         result = self._run_rg_bounded([rg_cmd], fetch_limit, timeout=60, native_ok=not scoped_common,
                                       merge_stderr=True,
                                       shell_prefix=f"set -o pipefail; {cd_prefix}")
         stdout, limit_reason = _search_stdout_and_limit(result)
+        if not include_hidden_ignored and not stdout.strip() and result.exit_code in (0, 1):
+            fallback_cmd = (f"{rg} --files --no-config{sort_arg} --hidden --no-ignore "
+                            f"-g {self.shell.quote(glob_pattern)}{prune_suffix}{exclusion_args} -- {root_args}")
+            fb_result = self._run_rg_bounded([fallback_cmd], fetch_limit, timeout=60, native_ok=not scoped_common,
+                                             merge_stderr=True,
+                                             shell_prefix=f"set -o pipefail; {cd_prefix}")
+            fb_stdout, fb_limit_reason = _search_stdout_and_limit(fb_result)
+            if fb_stdout.strip():
+                result, stdout, limit_reason = fb_result, fb_stdout, fb_limit_reason
         # Files-mode transport mixes stderr into stdout, but file paths may contain
         # spaces — the content-mode shape matcher (_SEARCH_OUTPUT_RE) would drop
         # them as "diagnostics". rg/grep diagnostic lines always begin with
@@ -1398,14 +1602,18 @@ class Searcher:
         # as a coherent page. Only the single-root path supplements (a multi-root
         # walk is already the merged view across roots).
         if limit_reason != "search_timeout" and isinstance(path, str):
-            dirs, directory_limit_reason = self._search_directories_with_find(glob_pattern, path, fetch_limit)
+            dirs, directory_limit_reason = self._search_directories_with_find(
+                glob_pattern, path, fetch_limit, order=order
+            )
             if dirs:
                 existing = set(all_files)
-                merged_entries = self._sort_paths_by_mtime(
-                    all_files + [d for d in dirs if d not in existing])
-                # Under exact modified order rg is authoritative for files;
-                # the merged view keeps the newest-first contract globally.
-                all_files = merged_entries
+                merged = all_files + [d for d in dirs if d not in existing]
+                if order == "modified":
+                    # Under exact modified order rg is authoritative for files;
+                    # the merged view keeps the newest-first contract globally.
+                    all_files = self._sort_paths_by_mtime(merged)
+                else:
+                    all_files = merged
                 limit_reason = limit_reason or directory_limit_reason
         if permission_only and not all_files:
             return SearchResult(files=[], total_count=0,
@@ -1418,6 +1626,7 @@ class Searcher:
     def _search_content(self, pattern: str, path: str, file_glob: Optional[str],
                         limit: int, offset: int, output_mode: str, context: int) -> SearchResult:
         """Content search: rg, else grep; attaches zero-match steering hints."""
+        self._last_hidden_probe_empty = None
         used_rg = self.shell.has_command('rg')
         if used_rg:
             result = self._search_with_rg(pattern, path, file_glob, limit, offset, output_mode, context,
@@ -1436,6 +1645,8 @@ class Searcher:
                 hint = None
             if hint:
                 result.warning = hint if not result.warning else f"{result.warning} {hint}"
+            elif self._last_hidden_probe_empty is not None:
+                result._hidden_probe_empty = True  # type: ignore[attr-defined]
         # rg auto-enables --multiline for \n patterns, so the line-oriented
         # explanation only applies to the grep fallback.
         if used_rg:
@@ -1471,7 +1682,7 @@ class Searcher:
         rg_executable = rg_executable or self.shell.resolve_command("rg")
         if not rg_executable:
             return SearchResult(error="Content search requires ripgrep (rg).")
-        cmd_parts = [self._quote_executable(rg_executable), "--line-number", "--no-heading", "--with-filename"]
+        cmd_parts = [self._quote_executable(rg_executable), "--no-config", "--line-number", "--no-heading", "--with-filename"]
         # Giant-single-line containment (cline#13525): a match inside a multi-MB
         # single-line dump makes rg emit the ENTIRE line (``head -n`` counts lines).
         # --max-columns bounds each printed line at the rg layer; --max-columns-preview
@@ -1487,6 +1698,11 @@ class Searcher:
             cmd_parts.extend(["-C", str(context)])
         cmd_parts.extend(self._rg_exclusion_globs(path))
         if file_glob:
+            if ".env" in file_glob.casefold():
+                cmd_parts.extend(["--hidden", "--no-ignore"])
+                prune = self._search_prune_glob_args()
+                if prune:
+                    cmd_parts.append(prune)
             cmd_parts.extend(["--glob", self.shell.quote(file_glob)])
         if output_mode in _OUTPUT_MODE_FLAGS:
             cmd_parts.append(_OUTPUT_MODE_FLAGS[output_mode])
@@ -1522,7 +1738,7 @@ class Searcher:
         for m in long_rows:
             path, rg_path = self.shell.quote(m.path), self.shell.quote_native(m.path)  # rg is native
             reads.append(
-                f"o=$({rg} -n -o -b -E none --max-columns 64 -e {pat} -- {rg_path} 2>/dev/null | grep -m1 '^{m.line_number}:'"
+                f"o=$({rg} --no-config -n -o -b -E none --max-columns 64 -e {pat} -- {rg_path} 2>/dev/null | grep -m1 '^{m.line_number}:'"
                 f" | cut -d: -f2); case \"$o\" in ''|*[!0-9]*) ;; *) s=$((o > {span} ? o - {span} : 0)); "
                 f"echo $((o - s)); tail -c +$((s + 1)) -- {path} 2>/dev/null | head -c {2 * span} | base64;; esac")
         segments, _, _ = self.shell.fenced_read(*reads)
@@ -1586,7 +1802,9 @@ class Searcher:
         (#18473: grep's ``--exclude-dir='.*'`` would drop the root). Trade-off: find folds
         grep's exit code, so a hard grep error surfaces as an empty result."""
         grep_parts = self._grep_cmd(["grep", "-nHE"], pattern, output_mode, context)
-        q_root = self.shell.quote(path or ".")
+        raw_root = path or "."
+        find_root = f"./{raw_root}" if raw_root.startswith("-") else raw_root
+        q_root = self.shell.quote(find_root)
         # ``-H``: follow a symlink handed in as the OPERAND (and only the operand). Without
         # it ``find <link> -type f`` tests the link itself and hands grep nothing, so a
         # symlinked root answered a confident ``total_count: 0`` on every platform (#116270).

@@ -593,3 +593,83 @@ def test_v4a_addition_only_hunk_with_context_hint_and_disambiguation(tmp_path):
     assert "def first():\n    x = 1" in text
     assert "def second():\n    x = 2" in text
 
+
+@pytest.mark.platforms("posix")
+def test_patch_and_write_refuse_fifos_and_dirs_and_clean_up_failed_temp(tmp_path):
+    """Regressions:
+    - patch_replace must reject FIFOs, directories, and dangling symlinks without hanging on remote/non-host backends.
+    - write_file must reject directories (without leaking .hermes-tmp.* names) and FIFOs (without replacing them via mv -f),
+      while still writing regular files and valid symlinks through.
+    - Failed shell _atomic_write must clean up its .hermes-tmp.* file (#110170 / #157940).
+    """
+    import os
+    import signal
+    import stat
+
+    def _timeout(_sig, _frame):
+        raise AssertionError("Operation blocked on FIFO instead of failing immediately")
+
+    old_handler = signal.signal(signal.SIGALRM, _timeout)
+    try:
+        ops_native = ShellFileOperations(LocalEnvironment(str(tmp_path)))
+        ops_shell = ShellFileOperations(LocalEnvironment(str(tmp_path)))
+        ops_shell._native_read_enabled = lambda: False
+
+        adir = tmp_path / "adir"
+        adir.mkdir()
+        fifo = tmp_path / "afifo"
+        os.mkfifo(fifo)
+        dangling = tmp_path / "dangling"
+        dangling.symlink_to(tmp_path / "nonexistent_target")
+        reg = tmp_path / "regular.txt"
+        reg.write_text("hello\n", encoding="utf-8")
+        link_to_reg = tmp_path / "link_to_reg"
+        link_to_reg.symlink_to(reg)
+
+        for label, ops in (("native", ops_native), ("shell", ops_shell)):
+            signal.alarm(5)
+            # patch_replace refuses FIFO, directory, dangling symlink, and missing path immediately.
+            p_fifo = ops.patch_replace(str(fifo), "a", "b")
+            assert not p_fifo.success and "not a regular file" in (p_fifo.error or ""), (label, p_fifo)
+            p_dir = ops.patch_replace(str(adir), "a", "b")
+            assert not p_dir.success and "not a regular file" in (p_dir.error or ""), (label, p_dir)
+            p_dang = ops.patch_replace(str(dangling), "a", "b")
+            assert not p_dang.success and "not a regular file" in (p_dang.error or ""), (label, p_dang)
+            p_miss = ops.patch_replace(str(tmp_path / "nope.txt"), "a", "b")
+            assert not p_miss.success and "File not found" in (p_miss.error or ""), (label, p_miss)
+
+            # write_file refuses directory (without leaking .hermes-tmp.*) and FIFO (preserving FIFO mode).
+            w_dir = ops.write_file(str(adir), "nope")
+            assert w_dir.error and "is a directory" in w_dir.error and ".hermes-tmp." not in w_dir.error, (label, w_dir)
+            w_fifo = ops.write_file(str(fifo), "nope")
+            assert w_fifo.error and "not a regular file" in w_fifo.error, (label, w_fifo)
+            assert stat.S_ISFIFO(os.lstat(fifo).st_mode), f"{label} write_file replaced FIFO!"
+            signal.alarm(0)
+
+            # Valid regular file and symlink-to-regular still work.
+            assert ops.write_file(str(link_to_reg), f"via-{label}\n").error is None
+            assert link_to_reg.is_symlink() and reg.read_text(encoding="utf-8") == f"via-{label}\n"
+            assert ops.patch_replace(str(reg), f"via-{label}", f"patched-{label}").success is True
+
+        # Invoke the real shell _atomic_write script with a failing mv to prove trap cleanup works.
+        ro_target_dir = tmp_path / "trap_dir"
+        ro_target_dir.mkdir()
+        target = ro_target_dir / "file.txt"
+        fake_bin = tmp_path / "fake_bin"
+        fake_bin.mkdir()
+        fake_mv = fake_bin / "mv"
+        fake_mv.write_text("#!/bin/sh\necho 'simulated mv failure' >&2\nexit 1\n", encoding="utf-8")
+        fake_mv.chmod(0o755)
+        orig_exec = ops_shell._exec
+        ops_shell._exec = lambda cmd, **kw: orig_exec(f'PATH="{fake_bin}:$PATH"; export PATH; {cmd}', **kw)
+        try:
+            fail_res = ops_shell._atomic_write(str(target), "should clean up\n")
+        finally:
+            ops_shell._exec = orig_exec
+        assert fail_res.exit_code != 0
+        leftovers = [p.name for p in ro_target_dir.iterdir() if p.name.startswith(".hermes-tmp.")]
+        assert leftovers == [], f"Leaked temp file(s): {leftovers}"
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old_handler)
+

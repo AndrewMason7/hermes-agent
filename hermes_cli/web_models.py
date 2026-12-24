@@ -132,6 +132,7 @@ class FileTicketRequest(BaseModel):
     path: str
     profile: Optional[str] = None
     session_id: Optional[str] = None
+    device: Optional[str] = None
 
 class ModelAssignment(BaseModel):
     """POST /api/model/set — assign a provider/model to a slot.

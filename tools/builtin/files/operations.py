@@ -32,8 +32,8 @@ from agent.file_safety import get_write_denied_error
 from tools.builtin.files.models import (
     ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings,
-    _strip_bom, _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination,
-    page_chunks, settle_tail, skip_dense_prefix, tail_offset, tail_start)
+    _strip_bom, _strip_terminal_fence_leaks, format_directory_listing, format_ls_fallback,
+    normalize_read_pagination, page_chunks, settle_tail, tail_offset, tail_start)
 from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS
 from tools.builtin.files.search import Searcher, _bundled_rg
 from tools.builtin.files.v4a import OperationType, apply_v4a_operations, parse_v4a_patch
@@ -151,10 +151,17 @@ IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico'}
 # `wc -c` prints only digits, so this can never collide with a real size.
 NOT_REGULAR_SENTINEL = "__hermes_not_regular__"
 
+# Echoed by the read probe when the path is a directory so read_file_tool can list it
+# on non-host backends (device="user", SSH, containers) without opening FIFOs or devices.
+DIRECTORY_SENTINEL = "__hermes_directory__"
+
 # Echoed by the compound read/write probes when the path does not exist. A
 # compound command only reports its *last* exit status, so the missing-file
 # signal that ``_probe_regular_file`` carries in ``exit 1`` travels in-band.
 MISSING_SENTINEL = "__hermes_missing__"
+
+# Echoed by the read probe when the file exists as a regular file but cannot be read.
+UNREADABLE_SENTINEL = "__hermes_unreadable__"
 
 _READ_SENTINEL_PREFIX = "__HERMES_RF_"
 _WRITE_SENTINEL_PREFIX = "__HERMES_WF_"
@@ -536,10 +543,10 @@ class ShellFileOperations(FileOperations):
 
     def _cat(self, path: str) -> ExecuteResult:
         """``cat`` the file with stderr silenced (missing file → non-zero exit)."""
-        return self.shell.run(f"cat {self.shell.quote(path)} 2>/dev/null")
+        return self.shell.run(f"cat -- {self.shell.quote(path)} 2>/dev/null")
 
     def _head(self, path: str, nbytes: int) -> ExecuteResult:
-        return self.shell.run(f"head -c {nbytes} {self.shell.quote(path)} 2>/dev/null")
+        return self.shell.run(f"head -c {nbytes} -- {self.shell.quote(path)} 2>/dev/null")
 
     def _fenced_read(self, body: str, *more: str) -> tuple[Optional[list[str]], Optional[int], ExecuteResult]:
         return self.shell.fenced_read(body, *more)
@@ -565,7 +572,7 @@ class ShellFileOperations(FileOperations):
         backend noise decoded into it decides whether a file is editable at all.
         """
         segments, read_rc, _ = self._fenced_read(
-            f"head -c {length} {self._escape_shell_arg(path)} 2>/dev/null | base64")
+            f"{{ head -c {length} | base64; }} 2>/dev/null < {self._escape_shell_arg(path)}")
         if segments is None or read_rc != 0:
             return None
         return self._decode_base64_sample(segments[0])
@@ -791,7 +798,18 @@ class ShellFileOperations(FileOperations):
     def _escape_native_tool_arg(self, arg: str) -> str:
         return self.shell.quote_native(arg)
 
-    def _atomic_write(self, path: str, content: str) -> ExecuteResult:
+    def _python_path(self, path: str) -> str:
+        """Path formatted for inline Python snippets running on the backend."""
+        if getattr(self.env, "uses_windows_native_paths", False):
+            return msys_drive_to_windows(path)
+        return path
+
+    @staticmethod
+    def _parent_dir(path: str) -> str:
+        """Parent directory of *path*, handling Windows drive paths on POSIX controllers."""
+        return _native_io.parent_dir(path)
+
+    def _atomic_write(self, path: str, content: str, *, hash_sentinel: Optional[str] = None) -> ExecuteResult:
         """Write ``content`` atomically: stdin → temp file in the SAME directory →
         ``mv -f`` (same-FS rename; cross-device ``mv`` is copy+unlink, NOT atomic).
         ``mkdir -p`` folded in. Exit 0 = swap happened; non-zero = original intact.
@@ -809,46 +827,9 @@ class ShellFileOperations(FileOperations):
             error = _native_io.atomic_write(self._native_path(path), content.encode("utf-8", "surrogateescape"))
             return ExecuteResult(stdout=error or "", exit_code=1 if error else 0)
         q_path = self._escape_shell_arg(path)
-        q_parent = self._escape_shell_arg(os.path.dirname(path) or ".")
+        q_parent = self._escape_shell_arg(self._parent_dir(path))
         tmpl = self._escape_shell_arg(".hermes-tmp.XXXXXX")
-        script = (
-            "set -e; "
-            # One shell script, fully quoted. Notes: - `mkdir -p "$d"` is folded in here so the parent
-            # directory is created in the same subprocess that writes the temp file — saves one entire
-            # subprocess spawn vs. a separate mkdir call. - `mktemp` lands the temp in the target's own dir
-            # (-p) so `mv` is same-FS atomic; we fall back to a PID-stamped name if the backend lacks mktemp
-            # (rare; busybox/macOS/Linux all ship it). - `chmod --reference` is GNU-only, so we read the
-            # octal mode with `stat` (GNU `-c%a` or BSD `-f%Lp`) and `chmod` it explicitly; silent
-            # best-effort — a perms-copy failure must not abort the write (the file then lands at mktemp's
-            # 0600, same as pre-fix). - brand-new targets get `chmod "=rw"` — the POSIX who-less symbolic
-            # form, which sets rw minus the process umask (e.g. 0644 under umask 022) instead of mktemp's
-            # hardcoded 0600 (#70856). Deliberately NOT shell arithmetic on `$(umask)`: zsh (reachable via
-            # _find_bash's $SHELL fallback) parses leading-zero constants as decimal and silently computes a
-            # garbage mode, while `chmod "=rw"` is spec-identical in bash/dash/ash/zsh and degrades to 0600
-            # (pre-fix behavior) if an exotic chmod rejects it. - `trap ... EXIT` guarantees the temp is
-            # removed on every error path (cat failure, mv failure, signal) but NOT after a successful mv
-            # (the temp no longer exists by then). - we `cat >` the temp, then `mv -f` it over the target.
-            f"d={q_parent}; t={q_path}; "
-            'if [ -L "$t" ]; then '
-            'rt="$(readlink -f "$t" 2>/dev/null || realpath "$t" 2>/dev/null || true)"; '
-            '[ -n "$rt" ] && { t="$rt"; d="$(dirname "$t")"; }; '
-            "fi; "
-            'mkdir -p "$d"; '
-            'tmp="$(mktemp -p "$d" ' + tmpl + ' 2>/dev/null '
-            '|| mktemp "$d/.hermes-tmp.$$.XXXXXX" 2>/dev/null '
-            '|| { tmp="$d/.hermes-tmp.$$"; : > "$tmp" && echo "$tmp"; })"; '
-            '[ -n "$tmp" ] || { echo "atomic write: could not create temp file" >&2; exit 1; }; '
-            "trap 'rm -f \\\"$tmp\\\"' EXIT; "
-            'if [ -e "$t" ]; then '
-            'm="$(stat -c%a "$t" 2>/dev/null || stat -f%Lp "$t" 2>/dev/null || true)"; '
-            '[ -n "$m" ] && chmod "$m" "$tmp" 2>/dev/null || true; '
-            "fi; "
-            'cat > "$tmp"; '
-            # new file: umask-default perms instead of mktemp's 0600 (#70856). Runs AFTER cat so a
-            # write-masking umask can't EACCES the stream; quoted "=rw" so zsh doesn't =word-expand it.
-            'if [ ! -e "$t" ]; then chmod "=rw" "$tmp" 2>/dev/null || true; fi; '
-            'mv -f "$tmp" "$t"; '
-            "trap - EXIT")
+        script = _native_io.atomic_write_shell_script(q_parent, q_path, tmpl, hash_sentinel=hash_sentinel)
         return self._exec(script, stdin_data=content)
 
     def _file_has_bom(self, path: str, pre_content: Optional[str] = None) -> bool:
@@ -872,6 +853,76 @@ class ShellFileOperations(FileOperations):
             f"Cannot read '{path}': not a regular file (directory, dangling symlink, "
             "FIFO, socket, or device). Reading it could block indefinitely."))
 
+    @staticmethod
+    def _directory_result(path: str) -> ReadResult:
+        """ReadResult marking a directory for ``read_file_tool`` while keeping a safe error
+        for callers that invoke ``read_file`` directly."""
+        res = ShellFileOperations._not_regular_error(path)
+        res._is_directory = True
+        return res
+
+    def _is_directory(self, path: str) -> bool:
+        arg = self._escape_shell_arg(path)
+        res = self._exec(f"[ -d {arg} ] && echo {DIRECTORY_SENTINEL}")
+        return _strip_terminal_fence_leaks(res.stdout).strip() == DIRECTORY_SENTINEL
+
+    def list_directory(self, path: str, *, structured: bool,
+                       max_chars: Optional[int] = None, offset: int = 1,
+                       limit: Optional[int] = None) -> Optional[dict]:
+        """List a directory over the shell backend using the same schema as host ``directory_listing``."""
+        expanded = self._expand_path(path)
+        snippet = (
+            "import json, os, stat, sys, time\n"
+            f"p = {json.dumps(self._python_path(expanded))}\n"
+            "items = []\n"
+            "try:\n"
+            "    with os.scandir(p) as it:\n"
+            "        for entry in it:\n"
+            "            try:\n"
+            "                st = entry.stat(follow_symlinks=False)\n"
+            "            except OSError:\n"
+            "                continue\n"
+            "            m = st.st_mode\n"
+            "            if stat.S_ISDIR(m): kind = 'dir'\n"
+            "            elif stat.S_ISLNK(m): kind = 'link'\n"
+            "            elif stat.S_ISREG(m): kind = 'file'\n"
+            "            else: kind = 'other'\n"
+            "            item = {'name': entry.name, 'type': kind, 'size': st.st_size, "
+            "'mtime': time.strftime('%Y-%m-%d %H:%M', time.localtime(st.st_mtime))}\n"
+            "            if kind == 'link':\n"
+            "                try: item['target'] = os.readlink(entry.path)\n"
+            "                except OSError: item['target'] = '?'\n"
+            "            items.append(item)\n"
+            "    print('HERMES_DIR:OK')\n"
+            "    print(json.dumps(items, ensure_ascii=True))\n"
+            "except Exception:\n"
+            "    print('HERMES_DIR:ERR')\n"
+        )
+        res = self._exec_python_snippet(snippet)
+        if res.exit_code != 0 and "python3" in (res.stdout or ""):
+            res = self._exec_python_snippet(snippet, py="python")
+        stdout = _strip_terminal_fence_leaks(res.stdout or "")
+        marker = stdout.find("HERMES_DIR:OK")
+        if res.exit_code == 0 and marker >= 0:
+            payload = stdout[marker + len("HERMES_DIR:OK"):].strip()
+            try:
+                items = json.loads(payload.split("\n", 1)[0] if "\n" in payload else payload)
+                if isinstance(items, list):
+                    return format_directory_listing(expanded, items, structured=structured, max_chars=max_chars, offset=offset, limit=limit)
+            except (ValueError, KeyError, TypeError):
+                pass
+        # Fallback for minimal containers without Python: plain ls -la output.
+        arg = self._escape_shell_arg(expanded)
+        ls_res = self._exec(f"ls -la -- {arg} 2>/dev/null")
+        if ls_res.exit_code == 0:
+            raw_output = _strip_terminal_fence_leaks(ls_res.stdout or "")
+            return format_ls_fallback(expanded, raw_output, max_chars=max_chars, offset=offset, limit=limit)
+        return None
+
+    def probe_path_status(self, path: str) -> tuple[int, str]:
+        """Return ``(file_size, status)`` for *path* without triggering directory listings."""
+        return self._probe_regular_file(self._expand_path(path))
+
     def _probe_regular_file(self, path: str) -> tuple[int, str]:
         """Byte size of a REGULAR file: ``(file_size, status)`` with status ``"ok"``,
         ``"missing"``, ``"not_regular"``, ``"bad_size"`` (unparseable ``wc``),
@@ -882,17 +933,25 @@ class ShellFileOperations(FileOperations):
         is a stat (symlinks followed) so it answers without touching content. A dangling
         symlink is ``not_regular``, never ``missing``: the entry exists, and a writer
         told the path is free would follow the link and create its target."""
+        if self._native_read_enabled():
+            native_probe = _native_io.probe_regular_file_native(self._native_path(path))
+            if native_probe is not None:
+                return native_probe
         arg = self._escape_shell_arg(path)
         # A missing path ECHOES its sentinel: a non-zero exit with no sentinel means the shell itself did
         # not run (container still starting, removed out-of-band, transport down) — not a missing file.
         # Reporting that as "File not found" made the model trust a false negative for the whole session.
         stat_result = self._exec(
-            f"if [ -f {arg} ]; then wc -c < {arg} 2>/dev/null; "
+            f"if [ -f {arg} ]; then "
+            f"if [ ! -r {arg} ]; then echo {UNREADABLE_SENTINEL}; "
+            f"else wc -c < {arg} 2>/dev/null; fi; "
             f"elif [ -e {arg} ] || [ -L {arg} ]; then echo {NOT_REGULAR_SENTINEL}; "
             f"else echo {MISSING_SENTINEL}; fi")
         stat_output = _strip_terminal_fence_leaks(stat_result.stdout).strip()
         if stat_output == MISSING_SENTINEL:
             return 0, "missing"
+        if stat_output == UNREADABLE_SENTINEL:
+            return 0, "unreadable"
         if stat_output == NOT_REGULAR_SENTINEL:
             return 0, "not_regular"
         if stat_result.exit_code != 0:
@@ -970,7 +1029,7 @@ class ShellFileOperations(FileOperations):
             return None
         snippet = (
             "import sys, json, os\n"
-            f"p = {json.dumps(path)}\n"
+            f"p = {json.dumps(self._python_path(path))}\n"
             f"offset = {int(offset)}\n"
             f"limit = {int(limit)}\n"
             f"MAX = {self._UTF16_MAX_BYTES}\n"
@@ -1075,6 +1134,10 @@ class ShellFileOperations(FileOperations):
             marker = _strip_terminal_fence_leaks(output).strip()
             if marker == MISSING_SENTINEL:
                 return self._read_file_missing(path, offset, limit)
+            if marker == UNREADABLE_SENTINEL:
+                return ReadResult(error=f"Cannot read '{path}': permission denied (file is not readable).")
+            if marker == DIRECTORY_SENTINEL:
+                return self._directory_result(path)
             if marker == NOT_REGULAR_SENTINEL:
                 return self._not_regular_error(path)
             logger.debug(
@@ -1106,6 +1169,10 @@ class ShellFileOperations(FileOperations):
         except ValueError:
             file_size = 0
 
+        if read_rc != 0:
+            detail = _strip_terminal_fence_leaks(page_seg).strip()
+            return ReadResult(error=f"Failed to read file '{path}': {detail or f'exit {read_rc}'}")
+
         # Byte-layer binary detection when base64 was available, else the legacy
         # text heuristic over a plain sample (one extra round-trip, shells without base64).
         sample_bytes = self._decode_base64_sample(sample_seg) if sample_rc == 0 else None
@@ -1120,8 +1187,6 @@ class ShellFileOperations(FileOperations):
         if is_binary:
             return self._read_binary_file(path, offset, limit, file_size, sample_bytes)
 
-        if read_rc != 0:
-            return ReadResult(error=f"Failed to read file: {_strip_terminal_fence_leaks(page_seg)}")
         read_output = _strip_terminal_fence_leaks(page_seg)
         try:
             total_lines = int(_strip_terminal_fence_leaks(wc_seg).strip())
@@ -1192,15 +1257,6 @@ class ShellFileOperations(FileOperations):
 
         from tools.results import get_max_line_length
         clamp = 4 * get_max_line_length() + 1
-        end_line = offset + limit - 1
-
-        page: list[bytes] = []
-        total_lines = 0
-        lineno = 1              # the line currently being scanned
-        kept = bytearray()      # first ``clamp`` bytes of that line
-        have_partial = False    # that line has bytes but no newline yet
-        last_byte = b""
-        digest = hashlib.sha256()
         try:
             with open(full, "rb") as fh:
                 sample = fh.read(1000)
@@ -1209,59 +1265,30 @@ class ShellFileOperations(FileOperations):
                 binary = self._native_binary_page(path, sample, offset, limit, file_size, tail)
                 if binary is not None:
                     return binary
-                for prefix, chunk in page_chunks(fh, file_size, tail, sample):
-                    digest.update(chunk)
-                    last_byte = chunk[-1:]
-                    if prefix:
-                        total_lines += chunk.count(b"\n")
-                        lineno = total_lines + 1
-                        offset, end_line = lineno, lineno + limit - 1
-                        continue
-                    pos, n = 0, len(chunk)
-                    if cnt := skip_dense_prefix(chunk, offset - lineno):
-                        total_lines += cnt
-                        lineno += cnt
-                        have_partial = not chunk.endswith(b"\n")
-                        continue
-                    while pos < n:
-                        if lineno > end_line:
-                            # Count the unread suffix in bulk, including the chunk
-                            # where the page ends. The digest still covers every byte.
-                            total_lines += chunk.count(b"\n", pos)
-                            break
-                        nl = chunk.find(b"\n", pos)
-                        in_page = offset <= lineno
-                        if nl < 0:
-                            if in_page and len(kept) < clamp:
-                                kept += chunk[pos:pos + (clamp - len(kept))]
-                            have_partial = True
-                            break
-                        if in_page:
-                            if len(kept) < clamp:
-                                kept += chunk[pos:min(nl, pos + (clamp - len(kept)))]
-                            page.append(bytes(kept) + b"\n")
-                        kept = bytearray()
-                        have_partial = False
-                        total_lines += 1
-                        lineno += 1
-                        pos = nl + 1
+                if tail is not None and file_size == 0 and sample:
+                    # Pseudo-files like /proc/version report st_size == 0 with content; let
+                    # read_tail fall back to the counted non-tail read.
+                    return ReadResult()
+                page, offset, end_line, total_lines, bytes_read, last_byte, digest_bytes = (
+                    _native_io.scan_page_stream(
+                        page_chunks(fh, file_size, tail, sample), offset, limit, clamp,
+                    )
+                )
         except OSError:
             return self._read_file_sequential(path, offset, limit)
         except EOFError:  # truncated under the read; fall back to the counted path
             return ReadResult()
-        if have_partial and offset <= lineno <= end_line:
-            # ``sed`` prints a final line that lacks a newline; ``cut`` adds one.
-            page.append(bytes(kept) + b"\n")
 
-        read_output = _strip_terminal_fence_leaks(b"".join(page).decode("utf-8", errors="replace"))
+        read_output = b"".join(page).decode("utf-8", errors="replace")
+        effective_size = bytes_read if file_size == 0 and bytes_read > 0 else file_size
         result = self._assemble_read_result(
             read_output, offset=offset, end_line=end_line, total_lines=total_lines,
-            file_size=file_size,
-            file_ends_with_newline=(last_byte == b"\n") if file_size else None)
+            file_size=effective_size,
+            file_ends_with_newline=(last_byte == b"\n") if effective_size else None)
         if tail is not None and tail_start(result.total_lines, tail, 1) != offset:
             return ReadResult()  # Line count changed after locating the suffix; retry via the counted path.
         result._tail_offset = offset if tail is not None else None
-        result._snapshot = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, digest.digest())
+        result._snapshot = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, digest_bytes)
         return result
 
     @staticmethod
@@ -1274,35 +1301,18 @@ class ShellFileOperations(FileOperations):
 
     def _read_probe_cmd(self, path: str, offset: int, end_line: int,
                         line_clamp_bytes: int, sentinel: str) -> str:
-        """One shell command answering every question ``read_file`` asks: six
-        segments each closed by a ``sentinel`` line — byte size, base64 of the first
-        1000 bytes, the ``sed | cut`` page, ``wc -l``, whether the last byte is a
-        newline, then the base64 and page pipeline statuses. Probes run only inside
-        ``[ -f ]`` (stat-not-open, like ``_probe_regular_file``) so a FIFO/device never
-        reaches ``head``/``sed``. A missing path echoes ``MISSING_SENTINEL`` (a compound
-        command only reports its last status). Every stage silences stderr: the local
-        backend merges stderr into stdout and a stray diagnostic would land inside a
-        segment. The byte clamp is ``4 * max_line_length + 1``; see ``_read_file_sequential``."""
-        arg = self._escape_shell_arg(path)
-        mark = f"echo {sentinel}"
-        return (
-            f"if [ -f {arg} ]; then "
-            f"wc -c < {arg} 2>/dev/null; {mark}; "
-            f"head -c 1000 {arg} 2>/dev/null | base64 2>/dev/null; __hs=$?; {mark}; "
-            f"sed -n '{offset},{end_line}p' {arg} 2>/dev/null"
-            f" | cut -b1-{line_clamp_bytes} 2>/dev/null; __hr=$?; {mark}; "
-            f"wc -l < {arg} 2>/dev/null; {mark}; "
-            f"tail -c 1 {arg} 2>/dev/null | wc -l; {mark}; "
-            f'echo "$__hs $__hr"; '
-            f"elif [ -e {arg} ] || [ -L {arg} ]; then echo {NOT_REGULAR_SENTINEL}; "
-            f"else echo {MISSING_SENTINEL}; fi")
+        """One shell command answering every question ``read_file`` asks."""
+        return _native_io.read_probe_shell_script(
+            self._escape_shell_arg(path), offset, end_line, line_clamp_bytes, sentinel,
+            unreadable_sentinel=UNREADABLE_SENTINEL, directory_sentinel=DIRECTORY_SENTINEL,
+            not_regular_sentinel=NOT_REGULAR_SENTINEL, missing_sentinel=MISSING_SENTINEL)
 
     def _read_file_missing(self, path: str, offset: int, limit: int) -> ReadResult:
-        """Not-found recovery shared by every read path. Unicode-equivalent spellings
-        (NFC/NFD, confusable spaces/quotes) render identically, so the model can never
-        discover the byte mismatch by retyping — retrying is the tool's job. No
-        equivalent spelling → suggest similar files."""
-        variant = self._unicode_variant_match(path)
+        """Not-found recovery shared by every read path: one ``ls -1`` feeds both
+        unicode-variant matching and similar-file suggestions."""
+        dir_path = os.path.dirname(path) or "."
+        entries = self._list_dir_entries(dir_path)
+        variant = self._unicode_variant_match(path, entries=entries)
         if variant is not None:
             result = self.read_file(variant, offset=offset, limit=limit)
             note = (
@@ -1312,7 +1322,7 @@ class ShellFileOperations(FileOperations):
                 "characters).")
             result.hint = f"{note} {result.hint}" if result.hint else note
             return result
-        return self._suggest_similar_files(path)
+        return self._suggest_similar_files(path, entries=entries)
 
     def _read_binary_file(self, path: str, offset: int, limit: int,
                           file_size: int, sample_bytes: Optional[bytes]) -> ReadResult:
@@ -1339,9 +1349,18 @@ class ShellFileOperations(FileOperations):
         if status == "missing":
             return self._read_file_missing(path, offset, limit)
         if status == "not_regular":
+            if self._is_directory(path):
+                return self._directory_result(path)
             return self._not_regular_error(path)
+        if status == "unreadable":
+            return ReadResult(error=f"Cannot read '{path}': permission denied (file is not readable).")
         if status not in ("ok", "bad_size"):
             return self._env_unavailable_error(path, status)
+        if status == "bad_size":
+            readable = self._exec(
+                f"[ -r {self._escape_shell_arg(path)} ] || echo {UNREADABLE_SENTINEL}")
+            if _strip_terminal_fence_leaks(readable.stdout).strip() == UNREADABLE_SENTINEL:
+                return ReadResult(error=f"Cannot read '{path}': permission denied (file is not readable).")
         if self._is_image(path):  # never inlined — redirect to the vision tool
             return self._image_redirect_result(file_size)
         is_binary, sample_bytes = self._detect_binary(path)
@@ -1358,8 +1377,7 @@ class ShellFileOperations(FileOperations):
         line_clamp_bytes = 4 * get_max_line_length() + 1
         end_line = offset + limit - 1
         read_result = self._exec(
-            f"sed -n '{offset},{end_line}p' {self._escape_shell_arg(path)}"
-            f" | cut -b1-{line_clamp_bytes}")
+            f"{{ sed -n '{offset},{end_line}p' | cut -b1-{line_clamp_bytes}; }} < {self._escape_shell_arg(path)}")
         if read_result.exit_code != 0:
             return ReadResult(error=f"Failed to read file: {read_result.stdout}")
         read_output = _strip_terminal_fence_leaks(read_result.stdout)
@@ -1374,7 +1392,7 @@ class ShellFileOperations(FileOperations):
         # artifact (see _assemble_read_result); probe the last byte just for that case.
         file_ends_with_newline: Optional[bool] = None
         if not total_lines > end_line and read_output.endswith('\n'):
-            tail_result = self._exec(f"tail -c 1 {self._escape_shell_arg(path)} | wc -l")
+            tail_result = self._exec(f"tail -c 1 -- {self._escape_shell_arg(path)} | wc -l")
             if tail_result.exit_code == 0:
                 file_ends_with_newline = _strip_terminal_fence_leaks(tail_result.stdout).strip() != "0"
         return self._assemble_read_result(
@@ -1422,72 +1440,79 @@ class ShellFileOperations(FileOperations):
             file_size=file_size, truncated=truncated, hint=hint,
             truncated_lines=True if truncated_lines else None)
 
-    def _unicode_variant_match(self, path: str) -> Optional[str]:
-        """On-disk spelling of a file whose name is unicode-equivalent to ``path``
-        (``filename_match_key``). Returns the entry only when EXACTLY one
-        matches — several candidates = homoglyph collision, guessing would read the
-        wrong file."""
-        dir_path = os.path.dirname(path) or "."
+    def _list_dir_entries(self, dir_path: str, *, limit_head: bool = False) -> list[str]:
+        """List directory entry names (native on local POSIX, else one shell call)."""
+        if self._native_read_enabled():
+            native_entries = _native_io.list_dir_entries_native(self._native_path(dir_path), limit_head=limit_head)
+            if native_entries is not None:
+                return native_entries
+        ls_result = self._exec(f"ls -1 -- {self._escape_shell_arg(dir_path)} 2>/dev/null" + (" | head -50" if limit_head else ""))
+        return [e for e in _strip_terminal_fence_leaks(ls_result.stdout).splitlines() if e] if ls_result.exit_code == 0 and ls_result.stdout.strip() else []
+
+    def _unicode_variant_match(self, path: str, entries: Optional[list[str]] = None) -> Optional[str]:
+        """On-disk spelling of a file whose name is unicode-equivalent to ``path``."""
         filename = os.path.basename(path)
         if not filename:
             return None
-        target = filename_match_key(filename)
-        ls_result = self._exec(f"ls -1 -- {self._escape_shell_arg(dir_path)} 2>/dev/null")
-        if ls_result.exit_code != 0 or not ls_result.stdout.strip():
-            return None
-        candidates = [
-            entry for entry in _strip_terminal_fence_leaks(ls_result.stdout).splitlines()
-            if entry and entry != filename and filename_match_key(entry) == target]
-        if len(candidates) == 1:
-            return os.path.join(dir_path, candidates[0]) if dir_path != "." or "/" in path else candidates[0]
-        return None
+        if entries is None:
+            entries = self._list_dir_entries(os.path.dirname(path) or ".")
+        return _native_io.find_unicode_variant_match(path, entries)
 
-    def _suggest_similar_files(self, path: str) -> ReadResult:
+    def _suggest_similar_files(self, path: str, entries: Optional[list[str]] = None) -> ReadResult:
         """"File not found" result listing up to 5 similar names from the same directory."""
         dir_path = os.path.dirname(path) or "."
         filename = os.path.basename(path)
-        basename_no_ext = os.path.splitext(filename)[0].lower()
-        ext = os.path.splitext(filename)[1].lower()
-        lower_name = filename.lower()
-        ls_result = self._exec(f"ls -1 -- {self._escape_shell_arg(dir_path)} 2>/dev/null | head -50")
-        scored: list = []  # (score, filepath) — higher is better
-        if ls_result.exit_code == 0 and ls_result.stdout.strip():
-            for f in ls_result.stdout.strip().split('\n'):
-                if not f:
-                    continue
-                lf = f.lower()
-                score = 0
-                if lf == lower_name:
-                    score = 100
-                elif os.path.splitext(f)[0].lower() == basename_no_ext:  # config.yml vs config.yaml
-                    score = 90
-                elif lf.startswith(lower_name) or lower_name.startswith(lf):
-                    score = 70
-                elif lower_name in lf:
-                    score = 60
-                elif lf in lower_name and len(lf) > 2:
-                    score = 40
-                elif ext and os.path.splitext(f)[1].lower() == ext:
-                    common = set(lower_name) & set(lf)
-                    if len(common) >= max(len(lower_name), len(lf)) * 0.4:
-                        score = 30
-                # Near-miss spelling (AGENT.md -> AGENTS.md) the substring checks miss.
-                if score == 0 and difflib.SequenceMatcher(None, lower_name, lf).ratio() >= 0.8:
-                    score = 50
-                if score > 0:
-                    scored.append((score, os.path.join(dir_path, f)))
-        scored.sort(key=lambda x: -x[0])
-        return ReadResult(error=f"File not found: {path}", not_found=True,
-                          similar_files=[fp for _, fp in scored[:5]])
+        if entries is None:
+            entries = self._list_dir_entries(dir_path, limit_head=True)
+        similar = _native_io.rank_similar_files(dir_path, filename, entries)
+        return ReadResult(error=f"File not found: {path}", not_found=True, similar_files=similar)
 
-    def read_file_raw(self, path: str) -> ReadResult:
-        """Whole file as a plain string (no pagination/line numbers/clamping)."""
-        path = self._expand_path(path)
-        file_size, status = self._probe_regular_file(path)
+    def _read_file_raw_native(self, path: str, *, suggest_similar: bool = True) -> Optional[ReadResult]:
+        """POSIX in-process fast path for ``read_file_raw``; returns None to use the shell path."""
+        status, payload = _native_io.read_file_raw_native(
+            self._native_path(path), _RAW_READ_MAX_BYTES,
+            is_image_fn=self._is_image, has_binary_ext_fn=has_binary_extension,
+            is_binary_bytes_fn=self._is_likely_binary_bytes,
+        )
+        if status == "fallback":
+            return None
         if status == "missing":
-            return self._suggest_similar_files(path)
+            return (self._suggest_similar_files(path) if suggest_similar
+                    else ReadResult(error=f"File not found: {path}", not_found=True))
         if status == "not_regular":
             return self._not_regular_error(path)
+        if status == "unreadable":
+            return ReadResult(error=f"Cannot read '{path}': permission denied (file is not readable).")
+        if status == "image":
+            return ReadResult(is_image=True, is_binary=True, file_size=payload["file_size"])
+        if status == "binary":
+            fsize, sample = payload["file_size"], payload["sample"]
+            return ReadResult(is_binary=True, file_size=fsize, error=describe_binary_file(sample, fsize))
+        if status == "too_large":
+            fsize = payload["file_size"]
+            return ReadResult(file_size=fsize, _too_large=True, error=(
+                f"File is too large ({fsize:,} bytes, limit is {_RAW_READ_MAX_BYTES:,}). "
+                "Read a range with offset/limit instead."))
+        data = payload["data"]
+        raw_content, _ = _strip_bom(data.decode("utf-8", "surrogateescape"))
+        return ReadResult(content=raw_content, file_size=payload["file_size"],
+                          _content_sha256=hashlib.sha256(data).hexdigest())
+
+    def read_file_raw(self, path: str, *, suggest_similar: bool = True) -> ReadResult:
+        """Whole file as a plain string (no pagination/line numbers/clamping)."""
+        path = self._expand_path(path)
+        if self._native_read_enabled():
+            native_result = self._read_file_raw_native(path, suggest_similar=suggest_similar)
+            if native_result is not None:
+                return native_result
+        file_size, status = self._probe_regular_file(path)
+        if status == "missing":
+            return (self._suggest_similar_files(path) if suggest_similar
+                    else ReadResult(error=f"File not found: {path}", not_found=True))
+        if status == "not_regular":
+            return self._not_regular_error(path)
+        if status == "unreadable":
+            return ReadResult(error=f"Cannot read '{path}': permission denied (file is not readable).")
         if status not in ("ok", "bad_size"):
             return self._env_unavailable_error(path, status)
         if self._is_image(path):
@@ -1522,6 +1547,8 @@ class ShellFileOperations(FileOperations):
             return ReadResult(error=f"File not found: {path}", not_found=True)
         if status == "not_regular":
             return self._not_regular_error(path)
+        if status == "unreadable":
+            return ReadResult(error=f"Cannot read '{path}': permission denied (file is not readable).")
         if status not in ("ok", "bad_size"):
             return self._env_unavailable_error(path, status)
         if status == "bad_size":
@@ -1530,15 +1557,19 @@ class ShellFileOperations(FileOperations):
             return ReadResult(
                 file_size=file_size,
                 error=f"File is too large ({file_size:,} bytes, limit is {max_bytes:,})")
-        encoded = self._exec(f"base64 < {self._escape_shell_arg(path)}")
-        if encoded.exit_code != 0:
-            return ReadResult(error=f"Failed to read binary file: {encoded.stdout}")
-        compact = "".join(_strip_terminal_fence_leaks(encoded.stdout).split())
-        try:
-            base64.b64decode(compact, validate=True)
-        except (ValueError, binascii.Error):
-            return ReadResult(error=f"Backend returned invalid binary data for: {path}")
-        return ReadResult(base64_content=compact, file_size=file_size, is_binary=True)
+        too_large = None if max_bytes is None else _TooLarge(
+            stdout=f"File is too large (over {max_bytes:,} bytes, limit is {max_bytes:,})",
+            exit_code=1)
+        data, failed = self._read_exact_shell(path, max_bytes, too_large)
+        if data is None:
+            if isinstance(failed, _TooLarge):
+                return ReadResult(
+                    file_size=file_size,
+                    error=f"File is too large (limit is {max_bytes:,})")
+            err_out = failed.stdout if failed is not None else "unknown error"
+            return ReadResult(error=f"Failed to read binary file: {err_out}")
+        compact = base64.b64encode(data).decode("ascii")
+        return ReadResult(base64_content=compact, file_size=len(data), is_binary=True)
 
     def entry_write_denied(self, path: str, verb: str) -> Optional[str]:
         """Why deleting or moving the directory entry ``path`` is refused, or None. An entry operation removes
@@ -1557,7 +1588,7 @@ class ShellFileOperations(FileOperations):
         # ``unlink(missing_ok=True)`` (a 3.7 remote interpreter lacks it).
         snippet = (
             "import shutil, pathlib, sys\n"
-            f"p = pathlib.Path({json.dumps(path)})\n"
+            f"p = pathlib.Path({json.dumps(self._python_path(path))})\n"
             "recursive = False\n"
             "try:\n"
             "    if p.is_dir() and not p.is_symlink():\n"
@@ -1591,7 +1622,7 @@ class ShellFileOperations(FileOperations):
                 return WriteResult(error=denied)
         src = self._expand_path(src)
         dst = self._expand_path(dst)
-        result = self._exec(f"mv {self._escape_shell_arg(src)} {self._escape_shell_arg(dst)}")
+        result = self._exec(f"mv -- {self._escape_shell_arg(src)} {self._escape_shell_arg(dst)}")
         if result.exit_code != 0:
             return WriteResult(error=f"Failed to move {src} -> {dst}: {result.stdout}")
         return WriteResult()
@@ -1632,24 +1663,9 @@ class ShellFileOperations(FileOperations):
             "NOT created or modified. Fix the content and retry."))
 
     def _write_probe_cmd(self, path: str, sentinel: str, body: Optional[str]) -> str:
-        """One shell command for the on-disk questions ``write_file`` asks. Two
-        segments closed by a ``sentinel`` line: base64 of the first three bytes (BOM
-        detection at the byte layer, same on-disk truth as ``_file_has_bom``), then
-        ``body``: ``"cat"`` for the full text when pre-content is wanted, ``"sample"``
-        for the 4 KB line-ending sample, or None for nothing. Gated on ``[ -f ]`` so a
-        FIFO/device never reaches ``head``/``cat``; a missing path echoes ``MISSING_SENTINEL``."""
-        arg = self._escape_shell_arg(path)
-        if body == "cat":
-            body_cmd = f"cat {arg} 2>/dev/null"
-        elif body == "sample":
-            body_cmd = f"head -c 4096 {arg} 2>/dev/null"
-        else:
-            body_cmd = ":"
-        return (
-            f"if [ -f {arg} ]; then "
-            f"head -c 3 {arg} 2>/dev/null | base64 2>/dev/null; echo {sentinel}; "
-            f"{body_cmd}; "
-            f"else echo {MISSING_SENTINEL}; fi")
+        """One shell command for the on-disk questions ``write_file`` asks."""
+        return _native_io.write_probe_shell_script(
+            self._escape_shell_arg(path), sentinel, body, missing_sentinel=MISSING_SENTINEL)
 
     def _probe_write_target(self, path: str, pre_content: Optional[str], want_pre: bool,
                             ) -> tuple[bool, Optional[str], Optional[str]]:
@@ -1734,17 +1750,29 @@ class ShellFileOperations(FileOperations):
             ending = _detect_line_ending(head.stdout) if head.exit_code == 0 and head.stdout else None
         return self._file_has_bom(path, pre_content), pre_content, ending
 
-    def _verify_written_hash(self, path: str, content_bytes: bytes) -> tuple[Optional[bool], Optional[WriteResult]]:
+    def _verify_written_hash(
+        self,
+        path: str,
+        content_bytes: bytes,
+        *,
+        expected_sha: Optional[str] = None,
+        inline_sha: Optional[str] = None,
+    ) -> tuple[Optional[bool], Optional[WriteResult]]:
         """Compare the on-disk sha256 to the intended bytes: ``(verified, error)``.
-        The explicit flag saves the model a confirming re-read; a mismatch is a hard
-        error. ``verified`` is None when the hash could not be taken."""
+        Uses ``inline_sha`` emitted by ``_atomic_write`` when available (0 extra RTTs);
+        mismatch is a hard error, absence falls back to native/shell hashing."""
+        expected = expected_sha if expected_sha is not None else hashlib.sha256(content_bytes).hexdigest()
         try:
-            disk_sha = _native_io.sha256_of(self._native_path(path)) if self._native_read_enabled() else None
-            hash_result = None if disk_sha else self._exec(f"sha256sum {self._escape_shell_arg(path)} 2>/dev/null")
-            if hash_result is not None and hash_result.exit_code == 0 and hash_result.stdout.strip():
-                disk_sha = hash_result.stdout.strip().split()[0]
+            disk_sha = inline_sha
+            if disk_sha is None and self._native_read_enabled():
+                disk_sha = _native_io.sha256_of(self._native_path(path))
+            if disk_sha is None:
+                segments, hash_rc, _ = self._fenced_read(
+                    _native_io.sha256_shell_script(self._escape_shell_arg(path)))
+                if segments is not None and hash_rc == 0:
+                    disk_sha = _native_io.parse_sha256_output(_strip_terminal_fence_leaks(segments[0]))
             if disk_sha:
-                if disk_sha != hashlib.sha256(content_bytes).hexdigest():
+                if disk_sha != expected:
                     return False, WriteResult(error=(
                         f"Post-write verification failed for {path}: on-disk "
                         "content hash differs from the intended write. The "
@@ -1755,7 +1783,8 @@ class ShellFileOperations(FileOperations):
             pass
         return None, None
 
-    def write_file(self, path: str, content: str, pre_content: Optional[str] = None) -> WriteResult:
+    def write_file(self, path: str, content: str, pre_content: Optional[str] = None,
+                   *, _skip_write_denied_check: bool = False) -> WriteResult:
         """Write content atomically, creating parent directories as needed.
 
         Order: deny list → lone-surrogate refusal → fail-closed syntax gate on the
@@ -1770,9 +1799,10 @@ class ShellFileOperations(FileOperations):
         """
         started = time.monotonic()
         path = self._expand_path(path)
-        denied = get_write_denied_error(path)
-        if denied:
-            return WriteResult(error=denied)
+        if not _skip_write_denied_check:
+            denied = get_write_denied_error(path)
+            if denied:
+                return WriteResult(error=denied)
         refused = self._reject_unencodable(path, content)
         if refused is not None:
             return refused
@@ -1805,10 +1835,18 @@ class ShellFileOperations(FileOperations):
         # this content, so these are the bytes on disk; the early rejection above
         # guarantees this cannot raise.
         content_bytes = content.encode("utf-8", "surrogateescape")
-        write_result = self._atomic_write(path, content)
+        expected_sha = hashlib.sha256(content_bytes).hexdigest()
+        hash_sentinel = None if self._native_read_enabled() else _new_sentinel(_WRITE_SENTINEL_PREFIX)
+        write_result = self._atomic_write(path, content, hash_sentinel=hash_sentinel)
         if write_result.exit_code != 0:
             return WriteResult(error=f"Failed to write file: {write_result.stdout}")
-        content_verified, verify_error = self._verify_written_hash(path, content_bytes)
+        inline_sha = (
+            _native_io.parse_fenced_sha256(write_result.stdout or "", hash_sentinel)
+            if hash_sentinel else None
+        )
+        content_verified, verify_error = self._verify_written_hash(
+            path, content_bytes, expected_sha=expected_sha, inline_sha=inline_sha
+        )
         if verify_error is not None:
             return verify_error
         self.linter.record_write(path, content)
@@ -1823,7 +1861,7 @@ class ShellFileOperations(FileOperations):
                 path, pre_content=pre_content, post_content=content, started=started, resolved=lsp_route) or None
         return WriteResult(
             bytes_written=len(content_bytes), dirs_created=dirs_created, verified=content_verified,
-            _content_sha256=hashlib.sha256(content_bytes).hexdigest(),
+            _content_sha256=expected_sha,
             lint=lint_result.to_dict() if lint_result else None, lsp_diagnostics=lsp_diagnostics)
 
     # --- PATCH (replace mode) -----------------------------------------------
@@ -1870,6 +1908,18 @@ class ShellFileOperations(FileOperations):
                 "The patch did not persist. Re-read the file and try again."))
         return None
 
+    def _check_patch_target(self, path: str) -> Optional[PatchResult]:
+        """Reject missing or non-regular targets before ``_read_exact_bytes`` opens them."""
+        status = (_native_io.check_regular_target(self._native_path(path))
+                  if self._native_read_enabled() else self._probe_regular_file(path)[1])
+        if status == "missing":
+            return PatchResult(error=f"File not found: {path}")
+        if status == "not_regular":
+            return PatchResult(error=self._not_regular_error(path).error)
+        if status == "unreadable":
+            return PatchResult(error=f"Cannot read '{path}': permission denied (file is not readable).")
+        return PatchResult(error=self._env_unavailable_error(path, status).error) if status not in (None, "ok", "bad_size") else None
+
     def patch_replace(self, path: str, old_string: str, new_string: str,
                       replace_all: bool = False) -> PatchResult:
         """Replace text in a file using fuzzy matching (``old_string`` must be
@@ -1878,6 +1928,9 @@ class ShellFileOperations(FileOperations):
         denied = get_write_denied_error(path)
         if denied:
             return PatchResult(error=denied)
+        target_err = self._check_patch_target(path)
+        if target_err is not None:
+            return target_err
         data, failed = self._read_exact_bytes(path)
         if data is None:
             return PatchResult(error=(failed.cwd_error if failed is not None else None) or f"Failed to read file: {path}")
@@ -1897,12 +1950,15 @@ class ShellFileOperations(FileOperations):
             return self._no_match_result(path, content, old_string, new_string, match_count, error)
         # Models send bare-LF old/new strings; the splice gave each replacement the
         # endings of the lines it replaced and left every other byte as it was.
-        write_result = self.write_file(path, new_content, pre_content=raw_content)
+        write_result = self.write_file(
+            path, new_content, pre_content=raw_content, _skip_write_denied_check=True
+        )
         if write_result.error:
             return PatchResult(error=f"Failed to write changes: {write_result.error}")
-        verify_error = self._verify_patch_persisted(path, new_content)
-        if verify_error is not None:
-            return verify_error
+        if not (write_result.verified is True and not self._native_read_enabled()):
+            verify_error = self._verify_patch_persisted(path, new_content)
+            if verify_error is not None:
+                return verify_error
         # write_file already ran the lint delta on these bytes (pre = the raw read).
         return PatchResult(
             success=True, diff=self._unified_diff(content, new_content, path), files_modified=[path],

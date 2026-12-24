@@ -40,6 +40,8 @@ class ReadResult:
     _content_sha256: Optional[str] = None
     # read_file_raw refused the file for exceeding its size cap: it exists, but no content came back.
     _too_large: bool = False
+    # Shell probe detected a directory so read_file_tool can list it without changing ReadResult.to_dict().
+    _is_directory: bool = False
 
     def to_dict(self) -> dict:
         return {k: v for k, v in self.__dict__.items() if not k.startswith("_") and v is not None and v != []}
@@ -516,7 +518,7 @@ def cell_read_fields(content: str, programmatic: bool, *, offset: int, limit: in
 def _dir_entry(entry: os.DirEntry) -> dict | None:
     try:
         st = entry.stat(follow_symlinks=False)
-    except FileNotFoundError:  # removed between scandir and stat
+    except OSError:  # removed between scandir and stat, or unreadable/ELOOP
         return None
     kind = next((name for test, name in _KINDS if test(st.st_mode)), "other")
     # Every kind carries its lstat size, as ``ls -la`` shows it: a "-" for a directory sent the
@@ -524,7 +526,12 @@ def _dir_entry(entry: os.DirEntry) -> dict | None:
     item = {"name": entry.name, "type": kind, "size": st.st_size,
             "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))}
     if kind == "link":
-        item["target"] = os.readlink(entry.path)
+        try:
+            item["target"] = os.readlink(entry.path)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            item["target"] = "?"
     return item
 
 
@@ -538,16 +545,19 @@ def _dir_row(item: dict) -> str:
     return f"{size:>10}  {item['mtime']}  {display}"
 
 
-def directory_listing(path: str, *, structured: bool, max_chars: int | None = None) -> dict:
-    """``ls -la`` for one directory: dirs first, then by name, capped at ``DIR_LISTING_MAX_ENTRIES``
-    and, when given, at ``max_chars`` in whole rows (the model's read budget).
-    ``structured`` (a cell's read) adds the same shown entries as a list of dicts."""
-    with os.scandir(path) as it:
-        items = [e for e in map(_dir_entry, it) if e is not None]
-    items.sort(key=lambda e: (e["type"] != "dir", e["name"]))
-    shown = items[:DIR_LISTING_MAX_ENTRIES]
-    dirs = sum(1 for e in items if e["type"] == "dir")
-    header = f"{path}: {len(items)} entries ({dirs} dirs, {len(items) - dirs} other). size  mtime  name"
+def format_directory_listing(
+    path: str, items: list[dict], *, structured: bool, max_chars: int | None = None,
+    offset: int = 1, limit: int | None = None,
+) -> dict:
+    """Format pre-collected directory entries using the shared ``read_file`` listing schema:
+    dirs first, then by name, paginated by 1-indexed ``offset``/``limit`` and capped at
+    ``DIR_LISTING_MAX_ENTRIES`` and optional ``max_chars``."""
+    sorted_items = sorted(items, key=lambda e: (e["type"] != "dir", e["name"]))
+    start = max(0, offset - 1)
+    cap = DIR_LISTING_MAX_ENTRIES if limit is None else min(DIR_LISTING_MAX_ENTRIES, max(1, limit))
+    shown = sorted_items[start:start + cap]
+    dirs = sum(1 for e in sorted_items if e["type"] == "dir")
+    header = f"{path}: {len(sorted_items)} entries ({dirs} dirs, {len(sorted_items) - dirs} other). size  mtime  name"
     rows, used = [header], len(header)
     for item in shown:
         row = _dir_row(item)
@@ -556,14 +566,68 @@ def directory_listing(path: str, *, structured: bool, max_chars: int | None = No
             shown = shown[:len(rows) - 1]
             break
         rows.append(row)
-    result = {"path": path, "is_directory": True, "total_entries": len(items), "content": "\n".join(rows)}
-    if len(items) > len(shown):
+    result: dict[str, Any] = {
+        "path": path,
+        "is_directory": True,
+        "total_entries": len(sorted_items),
+        "content": "\n".join(rows),
+    }
+    end = start + len(shown)
+    if end < len(sorted_items):
         result["truncated"] = True
-        result["hint"] = (f"Showing {len(shown)} of {len(items)} entries. Use search_files with "
-                          "target='files' and a glob to narrow it.")
+        if shown:
+            result["next_offset"] = end + 1
+            next_hint = f" Use offset={end + 1} to continue or search_files with target='files' and a glob to narrow it."
+        else:
+            next_hint = " Use search_files with target='files' and a glob to narrow it."
+        if start > 0 and shown:
+            result["hint"] = f"Showing entries {start + 1}-{end} of {len(sorted_items)}.{next_hint}"
+        else:
+            result["hint"] = f"Showing {len(shown)} of {len(sorted_items)} entries.{next_hint}"
     if structured:
         result["entries"] = shown
     return result
+
+
+def format_ls_fallback(
+    path: str, raw_output: str, *, max_chars: int | None = None,
+    offset: int = 1, limit: int | None = None,
+) -> dict:
+    """Paginate plain ``ls -la`` output when remote Python is unavailable."""
+    raw_content = raw_output.rstrip("\n")
+    lines = raw_content.splitlines()
+    start = max(0, offset - 1)
+    if offset > 1 or limit is not None:
+        sliced = lines[start:] if limit is None else lines[start:start + max(1, limit)]
+        content = "\n".join(sliced)
+        end = start + len(sliced)
+        truncated = end < len(lines)
+    else:
+        sliced, content, end, truncated = lines, raw_content, len(lines), False
+    if max_chars is not None and len(content) > max_chars:
+        content = content[:max_chars]
+        truncated = True
+    listing: dict[str, Any] = {"path": path, "is_directory": True, "content": content}
+    if truncated:
+        listing["truncated"] = True
+        if end < len(lines) and sliced:
+            listing["next_offset"] = end + 1
+    return listing
+
+
+def directory_listing(
+    path: str, *, structured: bool, max_chars: int | None = None,
+    offset: int = 1, limit: int | None = None,
+) -> dict:
+    """``ls -la`` for one directory: dirs first, then by name, paginated by 1-indexed
+    ``offset``/``limit``, capped at ``DIR_LISTING_MAX_ENTRIES`` and, when given, at
+    ``max_chars`` in whole rows (the model's read budget).
+    ``structured`` (a cell's read) adds the same shown entries as a list of dicts."""
+    with os.scandir(path) as it:
+        items = [e for e in map(_dir_entry, it) if e is not None]
+    return format_directory_listing(
+        path, items, structured=structured, max_chars=max_chars, offset=offset, limit=limit
+    )
 
 
 def skip_dense_prefix(chunk: bytes, remaining: int) -> int:
@@ -629,7 +693,7 @@ def settle_tail(file_ops, path: str, lines: int | None, offset: int, limit: int,
     """``(offset, result)`` for a tail read whose file changed between the count and the read
     (rotated or appended): the page's own ``total_lines`` names the right start, re-read once there,
     so a nonempty log never comes back as an empty or stale tail."""
-    if lines is None or result.error:
+    if lines is None or result.error or getattr(result, "_is_directory", False):
         return offset, result
     settled = tail_start(result.total_lines, lines, offset)
     if settled == offset:

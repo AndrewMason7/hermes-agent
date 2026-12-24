@@ -36,7 +36,9 @@ from agent.file_safety import (
 from hermes_cli import web_server_file_tickets as file_tickets
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_platform.resolver.git import resolve_usable_git
-from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, PROXY_TOKEN_FILE, SECRET_CACHE_STORES
+from hermes_cli.home_data_layout import (
+    CREDENTIAL_STORE_DIRS, EXTRA_AUTH_CREDENTIAL_FILES, GATEWAY_CONNECTION_STORE_RE, GATEWAY_CONNECTION_STORES,
+    HOME_ENV_FILES, IRON_PROXY_SUBPATHS, PROXY_TOKEN_FILE, ROOM_LINK_GRANT_SECRET_FILE, SECRET_CACHE_STORES)
 from hermes_cli.sqlite_safe_read import LiveConnectionError, offline_file_access
 from hermes_cli.staged_uploads import (
     ensure_profile_subdir, is_staged_upload, removed_on_failure, resolve_upload_home,
@@ -103,6 +105,7 @@ _SENSITIVE_MANAGED_FILE_BASENAMES = frozenset({
     "webhook_subscriptions.json", *HOME_ENV_FILES, "vault.key", "vault.json.enc",
     *(PurePosixPath(store).name for store in SECRET_CACHE_STORES),  # secret caches, Photon sidecar token
     PROXY_TOKEN_FILE,  # `hermes proxy start` caller token
+    *GATEWAY_CONNECTION_STORES, ROOM_LINK_GRANT_SECRET_FILE, *(PurePosixPath(s).name for s in EXTRA_AUTH_CREDENTIAL_FILES),
     *HOME_CREDENTIAL_FILES,  # ~/.netrc, ~/.npmrc, ~/.git-credentials, ... (file_safety's write guard)
 })
 
@@ -116,9 +119,9 @@ _SENSITIVE_MANAGED_FILE_BASENAMES = frozenset({
 # common (an Obsidian vault) to hide wherever it appears. A backend migration's
 # backups (and its record beside them) are refused only directly under a Hermes or
 # profile home (_HOME_ONLY_STORES): a project's own ``backend_migration/`` is not one.
-_HOME_ONLY_STORES = ("backend_migration", "backend_migration.json")
-_SENSITIVE_MANAGED_DIR_PARTS = tuple(
-    tuple(PurePosixPath(store).parts) for store in CREDENTIAL_STORE_DIRS if store not in ("vault", *_HOME_ONLY_STORES))
+_HOME_ONLY_STORES = ("backend_migration", "backend_migration.json", "proxy")
+_SENSITIVE_MANAGED_DIR_PARTS = (*tuple(tuple(PurePosixPath(s).parts) for s in CREDENTIAL_STORE_DIRS if s not in ("vault", *_HOME_ONLY_STORES)),
+                                *(tuple(PurePosixPath(p).parts) for p in IRON_PROXY_SUBPATHS))
 
 # OS/CLI credential trees (~/.ssh, ~/.aws, ~/.config/gh, ...) as lowercase component
 # sequences, matched as consecutive path components for the same reason: the default
@@ -133,6 +136,10 @@ def _is_sensitive_filename(name: str) -> bool:
     :func:`_is_sensitive_path`, which adds the credential-directory check."""
     lowered = name.lower()
     if lowered == ".env" or lowered.startswith(".env.") or lowered == ".envrc":
+        return True
+    if GATEWAY_CONNECTION_STORE_RE.fullmatch(lowered):
+        return True
+    if lowered.endswith((".pem", ".key", ".p12", ".pfx")):
         return True
     return lowered in _SENSITIVE_MANAGED_FILE_BASENAMES
 
@@ -527,6 +534,42 @@ def _remote_fs_backend(path: str, profile: Optional[str]):
     if _is_host_file(path, profile):
         return None
     return _fs_backend(profile)
+
+
+from hermes_cli.web_server_fs_device import (
+    build_remote_file_authority as _build_remote_file_authority,
+    device_endpoint_fingerprint as _device_endpoint_fingerprint,
+    device_fs_backend as _device_fs_backend_impl,
+    fallback_macos_device_for_path as _fallback_macos_device_for_path,
+    filter_remote_listing as _filter_remote_listing,
+    normalize_device_id as _normalize_device_id,
+    remote_download_target as _remote_download_target_impl,
+    remote_read_bytes as _remote_read_bytes_impl,
+    remote_stream_target as _remote_stream_target_impl,
+    ticketed_remote_target as _ticketed_remote_target,
+)
+
+
+def _device_fs_backend(device: str, profile: Optional[str] = None):
+    return _device_fs_backend_impl(device, profile, profile_home_fn=_fs_profile_home, raise_backend_error=_raise_fs_backend_error)
+
+
+def _resolve_fs_backend(path: str, profile: Optional[str] = None, device: Optional[str] = None):
+    device_id = _normalize_device_id(device)
+    if device_id is not None:
+        return _device_fs_backend(device_id, profile)
+    backend = _remote_fs_backend(path, profile)
+    fallback_id = None if backend is not None else _fallback_macos_device_for_path(path)
+    return backend if backend is not None else (_device_fs_backend(fallback_id, profile) if fallback_id else None)
+
+
+def _resolve_dir_fs_backend(profile: Optional[str] = None, device: Optional[str] = None, *, path: Optional[str] = None):
+    device_id = _normalize_device_id(device)
+    if device_id is not None:
+        return _device_fs_backend(device_id, profile)
+    backend = _fs_backend(profile)
+    fallback_id = None if (backend is not None or path is None) else _fallback_macos_device_for_path(path)
+    return backend if backend is not None else (_device_fs_backend(fallback_id, profile) if fallback_id else None)
 
 
 def _raise_fs_backend_error(exc: Exception) -> None:
@@ -1087,15 +1130,19 @@ async def issue_file_ticket(payload: FileTicketRequest, request: Request):
         # Capture the session/profile owner BEFORE looking up its cwd. The file
         # may be outside that home, but the ticket must still die with its owner.
         owner = await asyncio.to_thread(owner_home)
+        device_id = _normalize_device_id(payload.device)
         # Before the backend is chosen: an SSH profile's ticket checks its session too.
         session = await _fs_owned_session(payload.session_id, payload.profile)
         if payload.route == "download":
             authority = await _fs_download_authority(
                 request, payload.path, payload.profile, payload.session_id, owner, session,
+                device=device_id,
             )
         else:
             # An SSH profile's clip is captured on its SSH machine; a host-staged file on this host.
-            authority = await _remote_file_authority(payload.path, payload.profile, owner, _remote_stream_target)
+            authority = await _remote_file_authority(
+                payload.path, payload.profile, owner, _remote_stream_target, device=device_id,
+            )
             path = payload.path
             if authority is None and (payload.session_id is not None or path.lower().startswith("file:")):
                 path = str(await _fs_download_path(path, payload.profile, payload.session_id, session=session))
@@ -1103,7 +1150,7 @@ async def issue_file_ticket(payload: FileTicketRequest, request: Request):
                 authority = await asyncio.to_thread(capture)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="File ticket profile is unavailable") from exc
-    query = {"path": payload.path, "profile": payload.profile, "session_id": payload.session_id}
+    query = {"path": payload.path, "profile": payload.profile, "session_id": payload.session_id, "device": device_id}
     ticket = file_tickets.mint(
         payload.route, {key: value for key, value in query.items() if value is not None}, authority=authority,
         session_token=file_tickets.session_token_of(request),
@@ -1133,9 +1180,7 @@ async def download_managed_file(request: Request, path: str):
 
 @router.get("/api/files/stream")
 @router.head("/api/files/stream")
-async def stream_managed_file(
-    request: Request, path: str, profile: Optional[str] = None, session_id: Optional[str] = None,
-):
+async def stream_managed_file(request: Request, path: str, profile: Optional[str] = None, session_id: Optional[str] = None, device: Optional[str] = None):
     """Stream managed audio/video inline with HTTP Range support — Electron's
     media pipeline may reject an attachment response as an ``<audio>``/
     ``<video>`` source. Browser media elements authenticate with a reusable
@@ -1151,7 +1196,7 @@ async def stream_managed_file(
         target, size = await _ticketed_remote_target(authority, _remote_stream_target)
         return remote_media_response(request, authority.workspace, target, size, _fs_mime_type(Path(target)))
     if authority is None:
-        backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+        backend = await asyncio.to_thread(_resolve_fs_backend, path, profile, device)
         if backend is not None:
             target, size = await asyncio.to_thread(_remote_stream_target, backend, path)
             return remote_media_response(request, backend, target, size, _fs_mime_type(Path(target)))
@@ -1319,16 +1364,14 @@ def _fs_list_entries(target: Path) -> list[dict[str, Any]]:
 
 
 @router.get("/api/fs/list")
-async def fs_list(path: str, request: Request, profile: Optional[str] = None):
-    backend = await asyncio.to_thread(_fs_backend, profile)
+async def fs_list(path: str, request: Request, profile: Optional[str] = None, device: Optional[str] = None):
+    backend = await asyncio.to_thread(_resolve_dir_fs_backend, profile, device, path=path)
     if backend is not None:
         try:
             listing = await asyncio.to_thread(backend.list_dir, path, _FS_READDIR_HIDDEN)
         except Exception as exc:
             _raise_fs_backend_error(exc)
-        # Entry paths are the SSH host's own: hide its credential stores as the local scan does.
-        listing["entries"] = [e for e in listing["entries"] if not _is_sensitive_path(PurePosixPath(e["path"]))]
-        return listing
+        return _filter_remote_listing(backend, path, listing, is_sensitive_path=_is_sensitive_path)
     target = _agent_fs_path(path, profile_home=_fs_profile_home(profile))
     await asyncio.to_thread(_hosted_fs_read_guard, target, request)
     try:
@@ -1342,14 +1385,7 @@ async def fs_list(path: str, request: Request, profile: Optional[str] = None):
 
 
 @router.get("/api/fs/read-text")
-async def fs_read_text(
-    path: str,
-    request: Request = None,
-    profile: Optional[str] = None,
-    session_id: Optional[str] = None,
-    full: bool = False,
-    full_html: bool = False,
-):
+async def fs_read_text(path: str, request: Request = None, profile: Optional[str] = None, session_id: Optional[str] = None, device: Optional[str] = None, full: bool = False, full_html: bool = False):
     read_limit = (
         _FS_TEXT_SOURCE_MAX_BYTES
         if (full or (full_html and path.lower().endswith((".html", ".htm"))))
@@ -1357,7 +1393,7 @@ async def fs_read_text(
     )
     session = await _fs_owned_session(session_id, profile)
     # A staged paste or pick previews from this host, as read-data-url reads it back to send.
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await asyncio.to_thread(_resolve_fs_backend, path, profile, device)
     if backend is not None:
         try:
             data, size, target = await asyncio.to_thread(
@@ -1650,12 +1686,10 @@ def _is_html_preview_target(requested: str, resolved_target) -> bool:
 
 
 @router.get("/api/fs/read-data-url")
-async def fs_read_data_url(
-    path: str, request: Request, profile: Optional[str] = None, session_id: Optional[str] = None,
-):
+async def fs_read_data_url(path: str, request: Request, profile: Optional[str] = None, session_id: Optional[str] = None, device: Optional[str] = None):
     from hermes_cli.web_server import _FS_DATA_URL_MAX_BYTES
     session = await _fs_owned_session(session_id, profile)
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await asyncio.to_thread(_resolve_fs_backend, path, profile, device)
     if backend is not None:
         try:
             target, _size = await asyncio.to_thread(_remote_download_target, backend, path)
@@ -1788,12 +1822,10 @@ def _remote_stat_target(backend, path: str) -> tuple[str, int, str]:
 
 
 @router.get("/api/fs/stat")
-async def fs_stat(
-    path: str, request: Request, profile: Optional[str] = None, session_id: Optional[str] = None,
-):
+async def fs_stat(path: str, request: Request, profile: Optional[str] = None, session_id: Optional[str] = None, device: Optional[str] = None):
     """Return lightweight change metadata for a readable file without reading its bytes."""
     session = await _fs_owned_session(session_id, profile)
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await asyncio.to_thread(_resolve_fs_backend, path, profile, device)
     if backend is not None:
         target, size, stamp = await asyncio.to_thread(_remote_stat_target, backend, path)
         return JSONResponse(
@@ -1821,57 +1853,27 @@ def _if_none_match(request: Request) -> set[str]:
 
 
 def _remote_download_target(backend, path: str) -> tuple[str, int]:
-    """*path* resolved on the SSH workspace to a regular file a download may read, and its size."""
-    from hermes_cli.ssh_workspace_fs import SshWorkspaceFsError
-
-    try:
-        target, size = backend.inspect_file(path)
-    except SshWorkspaceFsError as exc:
-        _raise_fs_backend_error(exc)
-    _guard_remote_target_path(backend, path, target)
-    return target, size
+    return _remote_download_target_impl(backend, path, raise_backend_error=_raise_fs_backend_error, guard_target=_guard_remote_target_path)
 
 
 def _remote_read_bytes(backend, path: str, **limits) -> tuple[bytes, int, str]:
-    """*path* read from the SSH workspace once download's checks pass on the path it resolves to:
-    a link named ``notes.txt`` that points at ``~/.hermes/.env`` is refused before any byte moves."""
-    target, _size = _remote_download_target(backend, path)
-    return backend.read_bytes(target, **limits)
+    return _remote_read_bytes_impl(backend, path, raise_backend_error=_raise_fs_backend_error, guard_target=_guard_remote_target_path, **limits)
 
 
 def _remote_stream_target(backend, path: str) -> tuple[str, int]:
-    """*path* on the SSH workspace as media the stream route may serve, and its size: download's
-    checks, then the host stream's media-type check. No size cap: served one Range at a time."""
-    target, size = _remote_download_target(backend, path)
-    if PurePosixPath(target).suffix.lower() not in _STREAMABLE_MEDIA_EXTENSIONS:
-        raise HTTPException(status_code=415, detail="Unsupported media type")
-    return target, size
+    return _remote_stream_target_impl(backend, path, raise_backend_error=_raise_fs_backend_error, guard_target=_guard_remote_target_path, media_extensions=_STREAMABLE_MEDIA_EXTENSIONS)
 
 
 async def _remote_file_authority(
-    path: str, profile: Optional[str], owner: Path, inspect,
+    path: str, profile: Optional[str], owner: Path, inspect, *, device: Optional[str] = None,
 ) -> Optional[file_tickets.FileAuthority]:
-    """A ticket's authority for *path* on the profile's SSH workspace, checked by *inspect*
-    (download's or the stream's rules), or None when this host owns the path."""
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
-    if backend is None:
-        return None
-    target, _size = await asyncio.to_thread(inspect, backend, path)
-    authority = file_tickets.FileAuthority(PurePosixPath(target), (owner,), workspace=backend)
-    await asyncio.to_thread(authority.check_live)
-    return authority
+    return await _build_remote_file_authority(
+        path, profile, owner, inspect, device=device,
+        remote_fs_backend=_remote_fs_backend, resolve_fs_backend=_resolve_fs_backend,
+    )
 
 
-async def _ticketed_remote_target(authority: file_tickets.FileAuthority, inspect) -> tuple[str, int]:
-    """The SSH file a ticket captured, re-checked by *inspect* while its profile is still live."""
-    try:
-        await asyncio.to_thread(authority.check_live)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="File ticket profile or resource is unavailable") from exc
-    target, size = await asyncio.to_thread(inspect, authority.workspace, str(authority.target))
-    if target != str(authority.target):
-        raise HTTPException(status_code=403, detail="File ticket target changed")
-    return target, size
+
 
 
 def _remote_download_response(request: Optional[Request], backend, target: str, size: int) -> Response:
@@ -1887,13 +1889,13 @@ def _remote_download_response(request: Optional[Request], backend, target: str, 
 
 async def _fs_download_authority(
     request: Request, path: str, profile: Optional[str], session_id: Optional[str], owner: Path,
-    session: Optional[dict] = None,
+    session: Optional[dict] = None, *, device: Optional[str] = None,
 ) -> file_tickets.FileAuthority:
     """The file ``/api/fs/download`` serves for this query, captured for a download ticket: on the
-    profile's SSH workspace when it has one, else on this host under the same read rules."""
+    profile's SSH workspace (or saved SSH ``device``) when selected, else on this host under the same read rules."""
     from hermes_constants import named_profile_home
 
-    remote = await _remote_file_authority(path, profile, owner, _remote_download_target)
+    remote = await _remote_file_authority(path, profile, owner, _remote_download_target, device=device)
     if remote is not None:
         return remote
     local = await _fs_download_path(path, profile, session_id, session=session)
@@ -1938,16 +1940,15 @@ async def _ticketed_fs_download(
 
 @router.get("/api/fs/download")
 @router.head("/api/fs/download")
-async def fs_download(
-    path: str, request: Request = None, profile: Optional[str] = None, session_id: Optional[str] = None,
-):
-    """A workspace file as an attachment: from the profile's SSH workspace when it has one, else
-    from this host. A browser download link authenticates with a path-bound ``?ticket=``."""
+async def fs_download(path: str, request: Request = None, profile: Optional[str] = None, session_id: Optional[str] = None, device: Optional[str] = None):
+    """A workspace file as an attachment: from the selected saved SSH ``device`` or the profile's
+    SSH workspace when it has one, else from this host. A browser download link authenticates with
+    a path-bound ``?ticket=``."""
     session = await _fs_owned_session(session_id, profile)
     authority = getattr(getattr(request, "state", None), "file_ticket_authority", None)
     if authority is not None:
         return await _ticketed_fs_download(request, authority, profile)
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await asyncio.to_thread(_resolve_fs_backend, path, profile, device)
     if backend is not None:
         target, size = await asyncio.to_thread(_remote_download_target, backend, path)
         return _remote_download_response(request, backend, target, size)
@@ -1964,8 +1965,8 @@ async def fs_download(
 
 
 @router.get("/api/fs/git-root")
-async def fs_git_root(path: str, profile: Optional[str] = None):
-    backend = await asyncio.to_thread(_fs_backend, profile)
+async def fs_git_root(path: str, profile: Optional[str] = None, device: Optional[str] = None):
+    backend = await asyncio.to_thread(_resolve_dir_fs_backend, profile, device, path=path)
     if backend is not None:
         try:
             return {"root": await asyncio.to_thread(backend.git_root, path)}
@@ -1981,8 +1982,8 @@ async def fs_git_root(path: str, profile: Optional[str] = None):
 
 
 @router.get("/api/fs/default-cwd")
-async def fs_default_cwd(profile: Optional[str] = None):
-    backend = await asyncio.to_thread(_fs_backend, profile)
+async def fs_default_cwd(profile: Optional[str] = None, device: Optional[str] = None):
+    backend = await asyncio.to_thread(_resolve_dir_fs_backend, profile, device)
     if backend is not None:
         cwd = backend.cwd
         try:

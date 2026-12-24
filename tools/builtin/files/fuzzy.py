@@ -55,22 +55,39 @@ def _calculate_line_positions(content_lines: list[str], start_line: int,
     return start_pos, min(content_length, end_pos)
 
 
+def _line_offsets(content_lines: list[str]) -> list[int]:
+    """Prefix-sum start offset of every line in ``content_lines`` (trailing sentinel included)."""
+    offsets = [0]
+    pos = 0
+    for line in content_lines:
+        pos += len(line) + 1
+        offsets.append(pos)
+    return offsets
+
+
 def _window_spans(content: str, content_lines: list[str], n: int,
-                  accept: Callable[[int], bool]) -> list[Span]:
+                  accept: Callable[[int], bool], *,
+                  line_offsets: Optional[list[int]] = None) -> list[Span]:
     """Spans of every ``n``-line window starting at ``i`` for which ``accept(i)``."""
+    offsets = line_offsets if line_offsets is not None else _line_offsets(content_lines)
+    content_length = len(content)
     return [
-        _calculate_line_positions(content_lines, i, i + n, len(content))
+        (offsets[i], min(content_length, offsets[i + n] - 1))
         for i in range(len(content_lines) - n + 1) if accept(i)]
 
 
 def _match_transformed_lines(content: str, pattern: str,
-                             transform: Callable[[list[str]], list[str]]) -> list[Span]:
+                             transform: Callable[[list[str]], list[str]], *,
+                             content_lines: Optional[list[str]] = None,
+                             line_offsets: Optional[list[int]] = None) -> list[Span]:
     """Match ``pattern`` against ``content`` after applying ``transform`` to each line block."""
-    content_lines = content.split('\n')
+    if content_lines is None:
+        content_lines = content.split('\n')
     pattern_norm = transform(pattern.split('\n'))
     n = len(pattern_norm)
     return _window_spans(content, content_lines, n,
-                         lambda i: transform(content_lines[i:i + n]) == pattern_norm)
+                         lambda i: transform(content_lines[i:i + n]) == pattern_norm,
+                         line_offsets=line_offsets)
 
 
 def _strip_boundary(lines: list[str]) -> list[str]:
@@ -126,51 +143,29 @@ def _map_positions_norm_to_orig(orig_to_norm: list[int], norm_matches: list[Span
 
 def _map_normalized_positions(original: str, normalized: str,
                               normalized_matches: list[Span]) -> list[Span]:
-    """Best-effort span mapping for ``[ \\t]+`` -> ``' '`` whitespace collapsing."""
-    orig_to_norm = []  # orig_to_norm[i] = position in normalized
-    orig_idx = norm_idx = 0
-    while orig_idx < len(original) and norm_idx < len(normalized):
-        if original[orig_idx] == normalized[norm_idx]:
-            orig_to_norm.append(norm_idx)
-            orig_idx += 1
-            norm_idx += 1
-        elif original[orig_idx] in ' \t' and normalized[norm_idx] == ' ':
-            # Collapsed run: advance norm_idx only once the run is consumed.
-            orig_to_norm.append(norm_idx)
-            orig_idx += 1
-            if orig_idx < len(original) and original[orig_idx] not in ' \t':
-                norm_idx += 1
-        else:
-            # Extra whitespace in original, or a mismatch normalization should
-            # never produce — either way, pin to the current norm_idx.
-            orig_to_norm.append(norm_idx)
-            orig_idx += 1
-    orig_to_norm.extend([len(normalized)] * (len(original) - orig_idx))
+    """Exact span mapping for ``[ \\t]+`` -> ``' '`` whitespace collapsing.
 
-    norm_to_orig_start = {}
-    norm_to_orig_end = {}
-    for orig_pos, norm_pos in enumerate(orig_to_norm):
-        norm_to_orig_start.setdefault(norm_pos, orig_pos)
-        norm_to_orig_end[norm_pos] = orig_pos
+    A match starting at a non-space char right after a collapsed run starts AT
+    that non-space char (never swallowing extra leading whitespace); a match
+    starting or ending on a collapsed run's space covers the entire run.
+    """
+    run_starts: list[int] = []  # normalized index of each multi-char [ \t] run
+    shrunk = [0]                # cumulative characters collapsed before run k
+    for run in re.finditer(r'[ \t]{2,}', original):
+        run_starts.append(run.start() - shrunk[-1])
+        shrunk.append(shrunk[-1] + len(run.group()) - 1)
 
-    original_matches = []
-    for norm_start, norm_end in normalized_matches:
-        if norm_start in norm_to_orig_start:
-            orig_start = norm_to_orig_start[norm_start]
-        else:
-            orig_start = min(i for i, n in enumerate(orig_to_norm) if n >= norm_start)
-        if norm_end - 1 in norm_to_orig_end:
-            orig_end = norm_to_orig_end[norm_end - 1] + 1
-        else:
-            orig_end = orig_start + (norm_end - norm_start)
-        # Absorb trailing collapsed whitespace only when the normalized match
-        # itself ended in a space; otherwise the first whitespace after the
-        # match is a word boundary that must survive.
-        if norm_end < len(normalized) and normalized[norm_end - 1] == ' ':
-            while orig_end < len(original) and original[orig_end] in ' \t':
-                orig_end += 1
-        original_matches.append((orig_start, min(orig_end, len(original))))
-    return original_matches
+    def _start_to_orig(norm_pos: int) -> int:
+        return norm_pos + shrunk[bisect.bisect_left(run_starts, norm_pos)]
+
+    def _end_to_orig(norm_pos: int) -> int:
+        return norm_pos + shrunk[bisect.bisect_right(run_starts, norm_pos - 1)]
+
+    orig_len = len(original)
+    return [
+        (_start_to_orig(start), min(_end_to_orig(end), orig_len))
+        for start, end in normalized_matches
+    ]
 
 
 # ── Strategies ───────────────────────────────────────────────────────────
@@ -180,12 +175,25 @@ def _map_normalized_positions(original: str, normalized: str,
 def _strategy_exact(content: str, pattern: str) -> list[Span]:
     """Strategy 1: exact, non-overlapping occurrences (str.replace semantics —
     overlapping spans would corrupt the file under replace_all)."""
-    return [m.span() for m in re.finditer(re.escape(pattern), content)]
+    pat_len = len(pattern)
+    if pat_len == 0:
+        return [(i, i) for i in range(len(content) + 1)]
+    spans: list[Span] = []
+    pos = content.find(pattern)
+    while pos != -1:
+        end = pos + pat_len
+        spans.append((pos, end))
+        pos = content.find(pattern, end)
+    return spans
 
 
-def _strategy_line_trimmed(content: str, pattern: str) -> list[Span]:
+def _strategy_line_trimmed(content: str, pattern: str, *,
+                           content_lines: Optional[list[str]] = None,
+                           line_offsets: Optional[list[int]] = None) -> list[Span]:
     """Strategy 2: strip each line before comparing."""
-    return _match_transformed_lines(content, pattern, lambda ls: [l.strip() for l in ls])
+    return _match_transformed_lines(
+        content, pattern, lambda ls: [l.strip() for l in ls],
+        content_lines=content_lines, line_offsets=line_offsets)
 
 
 def _strategy_whitespace_normalized(content: str, pattern: str) -> list[Span]:
@@ -223,9 +231,13 @@ def _strategy_whitespace_collapsed(content: str, pattern: str) -> list[Span]:
     return [(to_original(start), to_original(end)) for start, end in matches]
 
 
-def _strategy_indentation_flexible(content: str, pattern: str) -> list[Span]:
+def _strategy_indentation_flexible(content: str, pattern: str, *,
+                                   content_lines: Optional[list[str]] = None,
+                                   line_offsets: Optional[list[int]] = None) -> list[Span]:
     """Strategy 4: ignore leading indentation entirely."""
-    return _match_transformed_lines(content, pattern, lambda ls: [l.lstrip() for l in ls])
+    return _match_transformed_lines(
+        content, pattern, lambda ls: [l.lstrip() for l in ls],
+        content_lines=content_lines, line_offsets=line_offsets)
 
 
 def _strategy_escape_normalized(content: str, pattern: str) -> list[Span]:
@@ -236,9 +248,13 @@ def _strategy_escape_normalized(content: str, pattern: str) -> list[Span]:
     return _strategy_exact(content, pattern_unescaped)
 
 
-def _strategy_trimmed_boundary(content: str, pattern: str) -> list[Span]:
+def _strategy_trimmed_boundary(content: str, pattern: str, *,
+                               content_lines: Optional[list[str]] = None,
+                               line_offsets: Optional[list[int]] = None) -> list[Span]:
     """Strategy 6: strip whitespace on the first and last lines only."""
-    return _match_transformed_lines(content, pattern, _strip_boundary)
+    return _match_transformed_lines(
+        content, pattern, _strip_boundary,
+        content_lines=content_lines, line_offsets=line_offsets)
 
 
 def _strategy_unicode_normalized(content: str, pattern: str) -> list[Span]:
@@ -254,7 +270,9 @@ def _strategy_unicode_normalized(content: str, pattern: str) -> list[Span]:
     return _map_positions_norm_to_orig(_build_orig_to_norm_map(content), norm_matches)
 
 
-def _strategy_block_anchor(content: str, pattern: str) -> list[Span]:
+def _strategy_block_anchor(content: str, pattern: str, *,
+                           content_lines: Optional[list[str]] = None,
+                           line_offsets: Optional[list[int]] = None) -> list[Span]:
     """Strategy 8: anchor on first+last lines, similarity-score the middle."""
     pattern_lines = _unicode_normalize(pattern).split('\n')
     if len(pattern_lines) < 2:
@@ -265,7 +283,9 @@ def _strategy_block_anchor(content: str, pattern: str) -> list[Span]:
 
     # Match on normalized lines; compute offsets from the ORIGINAL lines so
     # multi-char expansions (em-dash -> '--') don't shift positions.
-    norm_content_lines = _unicode_normalize(content).split('\n')
+    orig_lines = content_lines if content_lines is not None else content.split('\n')
+    norm_content = _unicode_normalize(content)
+    norm_content_lines = orig_lines if norm_content == content else norm_content.split('\n')
     potential_matches = {
         i for i in range(len(norm_content_lines) - n + 1)
         if norm_content_lines[i].strip() == first_line
@@ -282,37 +302,81 @@ def _strategy_block_anchor(content: str, pattern: str) -> list[Span]:
         content_middle = '\n'.join(norm_content_lines[i + 1:i + n - 1])
         return SequenceMatcher(None, content_middle, pattern_middle).ratio() >= threshold
 
-    return _window_spans(content, content.split('\n'), n, similar)
+    return _window_spans(content, orig_lines, n, similar, line_offsets=line_offsets)
 
 
-def _strategy_context_aware(content: str, pattern: str) -> list[Span]:
+def _strategy_context_aware(content: str, pattern: str, *,
+                            max_matches: Optional[int] = None,
+                            content_lines: Optional[list[str]] = None,
+                            line_offsets: Optional[list[int]] = None) -> list[Span]:
     """Strategy 9 (last resort): anchored per-line similarity, every non-blank line >= 0.80.
-    The anchor pre-filter bounds the scan; the all-lines rule stops coincidental matches."""
+    The anchor pre-filter bounds the scan; the all-lines rule stops coincidental matches.
+    Uses ``SequenceMatcher`` reuse, ``real_quick_ratio``/``quick_ratio`` pruning,
+    per-pattern-line memoization, O(1) prefix-sum spans, and optional ``max_matches``
+    short-circuiting to avoid quadratic/cubic blowups on large files."""
     pattern_lines = pattern.split('\n')
-    content_lines = content.split('\n')
+    if content_lines is None:
+        content_lines = content.split('\n')
     n = len(pattern_lines)
     if n > len(content_lines):
         return []
-    first_pat = pattern_lines[0].strip()
-    last_pat = pattern_lines[-1].strip()
+    stripped_content = [line.strip() for line in content_lines]
+    stripped_pattern = [line.strip() for line in pattern_lines]
+    first_pat = stripped_pattern[0]
+    last_pat = stripped_pattern[-1]
+    non_blank_inner = [
+        (k, p_line) for k, p_line in enumerate(stripped_pattern)
+        if p_line and 0 < k < n - 1
+    ]
 
-    def _sim(a: str, b: str) -> float:
+    # Cache b2j/fullbcount per pattern line and memoize similarity per unique candidate line.
+    matchers: dict[str, SequenceMatcher] = {}
+    caches: dict[str, dict[str, float]] = {}
+
+    def _sim(pat: str, cand: str) -> float:
+        if cand == pat:
+            return 1.0
+        cache = caches.get(pat)
+        if cache is None:
+            cache = {}
+            caches[pat] = cache
+        cached = cache.get(cand)
+        if cached is not None:
+            return cached
         # Even perfect containment cannot meet 0.80 unless 2*min/(a+b) >= 0.8.
-        if 3 * min(len(a), len(b)) < 2 * max(len(a), len(b)):
+        if 3 * min(len(cand), len(pat)) < 2 * max(len(cand), len(pat)):
+            cache[cand] = 0.0
             return 0.0
-        return 1.0 if a == b else SequenceMatcher(None, a, b).ratio()
+        matcher = matchers.get(pat)
+        if matcher is None:
+            matcher = SequenceMatcher(None, "", pat)
+            matchers[pat] = matcher
+        matcher.set_seq1(cand)
+        if matcher.real_quick_ratio() < 0.80 or matcher.quick_ratio() < 0.80:
+            cache[cand] = 0.0
+            return 0.0
+        score = matcher.ratio()
+        cache[cand] = score
+        return score
 
-    def accept(i: int) -> bool:
-        block_lines = content_lines[i:i + n]
-        if _sim(first_pat, block_lines[0].strip()) < 0.80:
-            return False
-        if _sim(last_pat, block_lines[-1].strip()) < 0.80:
-            return False
-        return all(
-            not p_line.strip() or _sim(p_line.strip(), c_line.strip()) >= 0.80
-            for p_line, c_line in zip(pattern_lines, block_lines))
+    # Precompute starting offset of every line once (O(L) instead of O(L) per match).
+    offsets = line_offsets if line_offsets is not None else _line_offsets(content_lines)
+    content_length = len(content)
 
-    return _window_spans(content, content_lines, n, accept)
+    matches: list[Span] = []
+    limit = len(content_lines) - n + 1
+    for i in range(limit):
+        if _sim(first_pat, stripped_content[i]) < 0.80:
+            continue
+        if n > 1 and _sim(last_pat, stripped_content[i + n - 1]) < 0.80:
+            continue
+        if all(_sim(p_line, stripped_content[i + k]) >= 0.80 for k, p_line in non_blank_inner):
+            start_pos = offsets[i]
+            end_pos = min(content_length, offsets[i + n] - 1)
+            matches.append((start_pos, end_pos))
+            if max_matches is not None and len(matches) >= max_matches:
+                break
+    return matches
 
 
 # Ordered chain: precise strategies first, similarity-based last.
@@ -421,6 +485,8 @@ def fuzzy_find_and_replace(content: str, old_string: str, new_string: str,
             "old_string is only whitespace — provide non-blank text to match. Set it "
             "to the exact existing text the replacement should replace (read the file "
             "first if unsure). Do not re-send this call unchanged.")
+    if old_string == new_string:
+        return content, 0, None, IDENTICAL_STRINGS_ERROR
     # All consumers, including validation and approval previews, must use the
     # same correction policy before a fuzzy strategy can match ambiguous text.
     from tools.builtin.files.escapes import AmbiguousEscapeDriftError, maybe_correct_escape_drift
@@ -451,12 +517,44 @@ def fuzzy_find_and_replace(content: str, old_string: str, new_string: str,
     return result
 
 
+_LINE_CACHED_STRATEGIES = frozenset({
+    "line_trimmed",
+    "indentation_flexible",
+    "trimmed_boundary",
+    "block_anchor",
+    "context_aware",
+})
+
+
 def _run_strategy_chain(content: str, old_string: str, new_string: str, replace_all: bool,
                         strategies: list[tuple[str, Callable[[str, str], list[Span]]]],
                         keep_line_endings: KeepEndings = False) -> Optional[tuple]:
     """Apply the first strategy in ``strategies`` that matches; None when none does."""
+    content_lines_cache: Optional[list[str]] = None
+    line_offsets_cache: Optional[list[int]] = None
     for strategy_name, strategy_fn in strategies:
-        matches = strategy_fn(content, old_string)
+        if strategy_name in _LINE_CACHED_STRATEGIES and strategy_fn in (
+            _strategy_line_trimmed,
+            _strategy_indentation_flexible,
+            _strategy_trimmed_boundary,
+            _strategy_block_anchor,
+            _strategy_context_aware,
+        ):
+            if content_lines_cache is None:
+                content_lines_cache = content.split('\n')
+                line_offsets_cache = _line_offsets(content_lines_cache)
+            if strategy_name == "context_aware" and not replace_all:
+                matches = _strategy_context_aware(
+                    content, old_string, max_matches=2,
+                    content_lines=content_lines_cache, line_offsets=line_offsets_cache)
+            else:
+                matches = strategy_fn(  # type: ignore[call-arg]
+                    content, old_string,
+                    content_lines=content_lines_cache, line_offsets=line_offsets_cache)
+        elif strategy_name == "context_aware" and not replace_all:
+            matches = _strategy_context_aware(content, old_string, max_matches=2)
+        else:
+            matches = strategy_fn(content, old_string)
         if not matches:
             continue
 
@@ -775,14 +873,37 @@ def _preserve_unicode_in_replacement(file_region: str, new_string: str,
         return new_string  # strategy shouldn't have fired; fall back
 
     file_orig_to_norm = _build_orig_to_norm_map(file_region)
+    orig_len = len(file_region)
+
+    def _emit_equal(i1: int, i2: int) -> str:
+        """Keep an original glyph only when its entire normalized expansion lies inside
+        ``[i1, i2)``; otherwise emit the matched normalized slice so edits inside
+        multi-char expansions (e.g. ``—`` -> ``--``, ``…`` -> ``...``) neither no-op
+        nor duplicate the glyph."""
+        if i1 >= i2:
+            return ""
+        s_idx = bisect.bisect_right(file_orig_to_norm, i1) - 1
+        out: list[str] = []
+        pos = i1
+        while pos < i2 and s_idx < orig_len:
+            c_start = file_orig_to_norm[s_idx]
+            c_end = file_orig_to_norm[s_idx + 1]
+            if c_start >= pos and c_end <= i2:
+                out.append(file_region[s_idx])
+                pos = c_end
+                s_idx += 1
+            else:
+                seg_end = min(c_end, i2)
+                out.append(norm_old[pos:seg_end])
+                pos = seg_end
+                if pos >= c_end:
+                    s_idx += 1
+        return "".join(out)
 
     result_parts: list[str] = []
     for tag, i1, i2, j1, j2 in opcodes:
         if tag == "equal":
-            # The original char owning norm index i1, even one inside a multi-char expansion (em-dash -> '--').
-            orig_start = bisect.bisect_right(file_orig_to_norm, i1) - 1
-            orig_end = _norm_end_to_orig(file_orig_to_norm, orig_start, i2)
-            result_parts.append(file_region[orig_start:orig_end])
+            result_parts.append(_emit_equal(i1, i2))
         elif tag != "delete":
             result_parts.append(new_string[j1:j2])
     return "".join(result_parts)
@@ -873,9 +994,34 @@ def find_closest_lines(old_string: str, content: str, context_lines: int = 2, ma
     if not anchor:
         return ""
 
-    scored = sorted(((SequenceMatcher(None, anchor, line.strip()).ratio(), i)
-                     for i, line in enumerate(content_lines) if line.strip()), key=lambda x: -x[0])
-    top = [s for s in scored if s[0] > 0.3][:max_results]
+    anchor_len = len(anchor)
+    matcher = SequenceMatcher(None, "", anchor)
+    score_cache: dict[str, float] = {}
+    scored: list[tuple[float, int]] = []
+    for i, line in enumerate(content_lines):
+        cand = line.strip()
+        if not cand:
+            continue
+        if cand == anchor:
+            score = 1.0
+        else:
+            cached = score_cache.get(cand)
+            if cached is None:
+                cand_len = len(cand)
+                if 20 * min(cand_len, anchor_len) < 3 * (cand_len + anchor_len):
+                    cached = 0.0
+                else:
+                    matcher.set_seq1(cand)
+                    if matcher.real_quick_ratio() <= 0.3 or matcher.quick_ratio() <= 0.3:
+                        cached = 0.0
+                    else:
+                        cached = matcher.ratio()
+                score_cache[cand] = cached
+            score = cached
+        if score > 0.3:
+            scored.append((score, i))
+    scored.sort(key=lambda x: -x[0])
+    top = scored[:max_results]
     if not top:
         return ""
 

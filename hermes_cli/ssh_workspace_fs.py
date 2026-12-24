@@ -126,43 +126,133 @@ class SshWorkspaceFs:
                 return line[len(marker) :].strip() or fallback
         return fallback
 
-    def list_dir(self, path: str, hidden_names: set[str] | frozenset[str]) -> dict[str, Any]:
+    def list_dir(
+        self,
+        path: str,
+        hidden_names: set[str] | frozenset[str],
+        *,
+        max_entries: int = 5000,
+    ) -> dict[str, Any]:
         target = self.normalize(path)
         quoted = shlex.quote(target)
+        limit = max(1, int(max_entries))
+        # Fast path: single Python 3 process avoids 4-6 bash forks per file (10x+ faster on large dirs)
+        # while capping entries so huge dirs (e.g. /usr/bin, node_modules) cannot starve self._lock.
+        py_script = (
+            "import json, os, sys\n"
+            "p = sys.argv[1]\n"
+            "limit = int(sys.argv[2])\n"
+            "if not os.path.lexists(p):\n"
+            "    print('__HERMES_FS_ERROR__:ENOENT'); sys.exit(44)\n"
+            "if not os.path.isdir(p):\n"
+            "    print('__HERMES_FS_ERROR__:ENOTDIR'); sys.exit(45)\n"
+            "try:\n"
+            "    it = os.scandir(p)\n"
+            "except PermissionError:\n"
+            "    print('__HERMES_FS_ERROR__:EACCES'); sys.exit(46)\n"
+            "except OSError:\n"
+            "    print('__HERMES_FS_ERROR__:EIO'); sys.exit(47)\n"
+            "entries = []\n"
+            "truncated = False\n"
+            "with it:\n"
+            "    for e in it:\n"
+            "        if len(entries) >= limit:\n"
+            "            truncated = True\n"
+            "            break\n"
+            "        try:\n"
+            "            is_dir = e.is_dir(follow_symlinks=True)\n"
+            "        except OSError:\n"
+            "            is_dir = False\n"
+            "        real = os.path.realpath(e.path) if e.is_symlink() else ''\n"
+            "        name = e.name.encode('utf-8', 'replace').decode('utf-8')\n"
+            "        epath = e.path.encode('utf-8', 'replace').decode('utf-8')\n"
+            "        ereal = real.encode('utf-8', 'replace').decode('utf-8') if real else ''\n"
+            "        entries.append([name, epath, is_dir, ereal])\n"
+            "rdir = os.path.realpath(p).encode('utf-8', 'replace').decode('utf-8')\n"
+            "print('__HERMES_FS_JSON__:' + json.dumps({'resolvedPath': rdir, 'entries': entries, 'truncated': truncated}, ensure_ascii=True))\n"
+        )
         command = f"""
 p={quoted}
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c {shlex.quote(py_script)} "$p" {limit}
+fi
 if [ ! -e "$p" ] && [ ! -L "$p" ]; then printf '__HERMES_FS_ERROR__:ENOENT\\n'; exit 44; fi
 if [ ! -d "$p" ]; then printf '__HERMES_FS_ERROR__:ENOTDIR\\n'; exit 45; fi
 if [ ! -r "$p" ]; then printf '__HERMES_FS_ERROR__:EACCES\\n'; exit 46; fi
+real_dir=$(realpath "$p" 2>/dev/null || readlink -f "$p" 2>/dev/null || (cd -P -- "$p" 2>/dev/null && pwd -P) || printf '%s' "$p")
+printf '__HERMES_FS_DIR__:%s\\n' "$(printf '%s' "$real_dir" | base64 | tr -d '\\r\\n')"
+count=0
 for child in "$p"/* "$p"/.[!.]* "$p"/..?*; do
   [ -e "$child" ] || [ -L "$child" ] || continue
+  if [ "$count" -ge {limit} ]; then printf '__HERMES_FS_TRUNCATED__:1\\n'; break; fi
+  count=$((count + 1))
   name=${{child##*/}}
   name64=$(printf '%s' "$name" | base64 | tr -d '\\r\\n')
   path64=$(printf '%s' "$child" | base64 | tr -d '\\r\\n')
+  real64=""
+  if [ -L "$child" ]; then
+    child_real=$(realpath "$child" 2>/dev/null || readlink -f "$child" 2>/dev/null || true)
+    if [ -n "$child_real" ]; then
+      real64=$(printf '%s' "$child_real" | base64 | tr -d '\\r\\n')
+    fi
+  fi
   if [ -d "$child" ]; then kind=d; else kind=f; fi
-  printf '%s\\t%s\\t%s\\n' "$name64" "$path64" "$kind"
+  printf '%s\\t%s\\t%s\\t%s\\n' "$name64" "$path64" "$kind" "$real64"
 done
 """
         result = self._execute(command)
         if result.get("returncode") != 0:
             return {"entries": [], "error": self._error_code(result.get("output", ""), "read-error")}
 
-        entries = []
+        output = result.get("output", "")
+        entries: list[dict[str, Any]] = []
+        resolved_dir = target
+        truncated = False
         try:
-            for line in result.get("output", "").splitlines():
-                if not line.strip():
-                    continue
-                name64, path64, kind = line.split("\t", 2)
-                name = base64.b64decode(name64, validate=True).decode("utf-8", errors="replace")
-                child_path = base64.b64decode(path64, validate=True).decode("utf-8", errors="replace")
-                if name in hidden_names:
-                    continue
-                entries.append({"name": name, "path": child_path, "isDirectory": kind == "d"})
+            json_line = next((ln for ln in output.splitlines() if ln.startswith("__HERMES_FS_JSON__:")), None)
+            if json_line is not None:
+                payload = json.loads(json_line.split(":", 1)[1])
+                resolved_dir = str(payload.get("resolvedPath") or target)
+                truncated = bool(payload.get("truncated"))
+                for name, child_path, is_dir, child_real in payload.get("entries") or ():
+                    if name in hidden_names:
+                        continue
+                    entry = {"name": name, "path": child_path, "isDirectory": bool(is_dir)}
+                    if child_real:
+                        entry["resolvedPath"] = child_real
+                    entries.append(entry)
+            else:
+                for line in output.splitlines():
+                    if not line.strip():
+                        continue
+                    if line.startswith("__HERMES_FS_DIR__:"):
+                        dir64 = line.split(":", 1)[1].strip()
+                        resolved_dir = base64.b64decode(dir64, validate=True).decode("utf-8", errors="replace")
+                        continue
+                    if line.startswith("__HERMES_FS_TRUNCATED__:"):
+                        truncated = True
+                        continue
+                    parts = line.split("\t", 3)
+                    if len(parts) < 3:
+                        raise ValueError("missing listing fields")
+                    name64, path64, kind = parts[0], parts[1], parts[2]
+                    real64 = parts[3] if len(parts) > 3 else ""
+                    name = base64.b64decode(name64, validate=True).decode("utf-8", errors="replace")
+                    child_path = base64.b64decode(path64, validate=True).decode("utf-8", errors="replace")
+                    entry = {"name": name, "path": child_path, "isDirectory": kind == "d"}
+                    if real64:
+                        entry["resolvedPath"] = base64.b64decode(real64, validate=True).decode("utf-8", errors="replace")
+                    if name in hidden_names:
+                        continue
+                    entries.append(entry)
         except (ValueError, UnicodeError, binascii.Error) as exc:
             raise SshWorkspaceFsError("EIO", "SSH filesystem returned an invalid directory listing") from exc
 
         entries.sort(key=lambda item: (not item["isDirectory"], item["name"].lower(), item["name"]))
-        return {"entries": entries}
+        result_dict: dict[str, Any] = {"entries": entries, "resolvedPath": resolved_dir}
+        if truncated:
+            result_dict["truncated"] = True
+        return result_dict
 
     def read_bytes(
         self,
@@ -284,14 +374,37 @@ printf '__HERMES_FS_TARGET__:%s\\n' "$(printf '%s' "$target" | base64 | tr -d '\
             stderr=subprocess.DEVNULL,
             creationflags=windows_hide_flags(),
         )
+        def _wait_bounded(seconds: float) -> None:
+            try:
+                process.wait(timeout=seconds)
+            except TypeError:
+                process.wait()  # health: allow HX006 -- fallback for fake test doubles whose wait() takes no timeout
+
         try:
             assert process.stdout is not None
             while chunk := process.stdout.read(chunk_size):
                 yield chunk
         finally:
+            if process.stdout is not None:
+                try:
+                    process.stdout.close()
+                except OSError:
+                    pass
             if process.poll() is None:
                 process.terminate()
-            process.wait()
+                try:
+                    _wait_bounded(3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    try:
+                        _wait_bounded(2)
+                    except subprocess.TimeoutExpired:
+                        pass
+            else:
+                try:
+                    _wait_bounded(1)
+                except subprocess.TimeoutExpired:
+                    pass
 
     def resolve_write_target(self, path: str) -> str:
         """*path* with its parent directory resolved on the SSH machine and the leaf name kept: the
@@ -598,9 +711,12 @@ def _ssh_rename_payload(source: str, destination: str, remote_home: str) -> str:
         SHELL_RC_FILES,
     )
     from hermes_cli.home_data_layout import (
+        EXTRA_AUTH_CREDENTIAL_FILES,
+        GATEWAY_CONNECTION_STORES,
         HERMES_PROTECTED_SUBPATHS,
         HOME_ENV_FILES,
         PROXY_TOKEN_FILE,
+        ROOM_LINK_GRANT_SECRET_FILE,
         SECRET_CACHE_STORES,
     )
     from hermes_cli.web_routers.files import (
@@ -629,6 +745,9 @@ def _ssh_rename_payload(source: str, destination: str, remote_home: str) -> str:
         *GOOGLE_WORKSPACE_CREDENTIAL_FILES,
         *SECRET_CACHE_STORES,
         PROXY_TOKEN_FILE,
+        *GATEWAY_CONNECTION_STORES,
+        ROOM_LINK_GRANT_SECRET_FILE,
+        *EXTRA_AUTH_CREDENTIAL_FILES,
     ]
     return json.dumps(
         {
@@ -710,6 +829,20 @@ def probe_ssh_rename_support_nonblocking(profile_key: str, terminal_config: dict
 
     spawn_context_thread(_run_probe, name=f"ssh-rename-probe-{profile_key}", daemon=True).start()
     return None
+
+
+def evict_ssh_workspace_fs(profile_key: str) -> None:
+    """Drop and close any cached SSH adapter for *profile_key* (e.g. a revoked saved machine)."""
+    # Fast-exit before touching _DIAL_LOCKS so probes for unknown device ids never leak lock entries.
+    with _CACHE_LOCK:
+        if profile_key not in _BACKENDS:
+            return
+    with _lock_for(_DIAL_LOCKS, profile_key):
+        with _CACHE_LOCK:
+            cached = _BACKENDS.pop(profile_key, None)
+        if cached:
+            with _lock_for(_ENDPOINT_LOCKS, _endpoint(cached[0])):
+                cached[1]._env.cleanup()
 
 
 def get_ssh_workspace_fs(profile_key: str, terminal_config: dict[str, Any]) -> SshWorkspaceFs | None:

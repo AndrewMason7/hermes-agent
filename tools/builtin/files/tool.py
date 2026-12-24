@@ -11,6 +11,7 @@ import binascii
 import errno
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -21,7 +22,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Optional
 
 from agent.file_safety import get_nt_namespace_error, get_read_block_error, is_blocked_device_path
-from tools.results import GUARDRAIL_REFUSAL_KEY
+from tools.results import GUARDRAIL_REFUSAL_KEY, expired_archive_fields
 from tools.user_device.routes import current_machine_shell
 from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape
 from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
@@ -32,23 +33,29 @@ from tools.builtin.files.models import (
     normalize_read_pagination, normalize_search_pagination,
     tail_request, tail_start)
 from tools.builtin.files import state as file_state
+from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_platform.host import facts
+from agent import image_routing as _image_routing
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from terminal_backends.backends import task_env_type
+from terminal_backends import hosted_scope as _hosted_scope
 from terminal_backends.workspace_paths import (
     _expand_tilde, _hosted_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
     _resolve_path_for_task)
+from tools import media_io as _media_io
+from tools import vision_tools_history_budget as _vision_history_budget
 from tools.builtin.files.guards import (
     _READ_DEDUP_STATUS_MESSAGE, _check_approval_required_write, _check_binary_document_write,
     _check_cross_profile_path, _check_protected_instruction_write, _check_sensitive_path,
-    _is_internal_file_tool_content, _stale_overwrite_blocker, _stale_write_refusal)
+    _is_internal_file_tool_content, _resolve_guard_paths, _stale_overwrite_blocker, _stale_write_refusal,
+    _write_precheck_error, _writes_host_filesystem)
 from tools.builtin.files.tracking import (
     _bump_consecutive, _cap_read_tracker_data,
     _check_not_found_cache, _dedup_lookup,
     _file_metadata, _file_version, _invalidate_dedup_for_path, _on_host,
     _mark_verification_stale, _note_read_coverage, _note_read_served, _patch_failure_lock,
-    _patch_failure_tracker, _read_tracker, _read_tracker_lock, _record_not_found,
-    _record_patch_failure, _reset_patch_failures, _task_data, is_programmatic_read)
+    _patch_failure_tracker, _programmatic_read, _read_tracker, _read_tracker_lock, _record_not_found,
+    _record_patch_failure, _reset_patch_failures, _snapshot_with_known_sha, _task_data, is_programmatic_read)
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +75,12 @@ def _get_max_read_chars() -> int:
         val = load_config_readonly().get("file_read_max_chars")
     except Exception:
         val = None
-    valid = isinstance(val, (int, float)) and val > 0
+    valid = (
+        not isinstance(val, bool)
+        and isinstance(val, (int, float))
+        and math.isfinite(val)
+        and val >= 1
+    )
     return int(val) if valid else _DEFAULT_MAX_READ_CHARS
 
 
@@ -135,6 +147,8 @@ def _current_version_for_ops(
     *,
     expected_sha256: str | None = None,
     snapshot: tuple | None = None,
+    verified_sha256: bool = False,
+    expected_size: int | None = None,
 ) -> file_state.Version | None:
     """Mint the target backend's current Version for *resolved*.
 
@@ -145,7 +159,14 @@ def _current_version_for_ops(
         return None
     if not _on_host(resolved) or not _file_ops_uses_host_paths(file_ops):
         return file_state.UNKNOWN
-    snap = snapshot or _file_version(resolved)
+    if snapshot is not None:
+        snap = snapshot
+    elif verified_sha256 and expected_sha256 is not None:
+        snap = _snapshot_with_known_sha(resolved, expected_sha256, expected_size=expected_size)
+        if snap is None:
+            return None
+    else:
+        snap = _file_version(resolved)
     if snap is None:
         return None
     if expected_sha256 is not None and snap[-1].hex() != expected_sha256:
@@ -205,21 +226,33 @@ def _rewrite_v4a_patch_paths_for_host(patch: str, path_to_resolved: dict, path_t
         else f"{m.group(1)}{_res(m.group(2), entry=True)} -> {_res(m.group(3), entry=True)}", patch)
 
 
-def _is_blocked_device(filepath: str, base_dir: str | PurePath | None = None) -> bool:
+def _is_blocked_device(
+    filepath: str,
+    base_dir: str | PurePath | None = None,
+    *,
+    task_id: str = "default",
+) -> bool:
     """True if the path (literal, any symlink hop, or final realpath) is a blocked device.
 
     Literal first so /dev/stdin is caught before resolving to a terminal path;
     every symlink hop is checked so an alias cannot bypass the guard.
+    On non-host backends (hosted sandboxes, SSH, Docker, Modal, device) never
+    expand controller-host ``~`` or follow controller-host symlinks.
     """
     from terminal_backends.hosted_scope import hosted_scope
-    expanded = _expand_tilde(filepath)
-    if base_dir is not None and not os.path.isabs(expanded):
+    hosted = hosted_scope() is not None
+    on_host = _writes_host_filesystem(task_id)
+    if hosted or on_host:
+        expanded = _expand_tilde(filepath, task_id)
+    else:
+        expanded = filepath
+    if base_dir is not None and not os.path.isabs(expanded) and not expanded.startswith("~"):
         expanded = os.path.join(os.fspath(base_dir), expanded)
     normalized = os.path.normpath(expanded)
     if is_blocked_device_path(normalized):
         return True
-    if hosted_scope() is not None:
-        return False  # a sandbox path: its symlinks are not this host's to follow
+    if not on_host:
+        return False  # non-host path: its symlinks are not this host's to follow
 
     seen: set[str] = set()
     current = normalized
@@ -258,27 +291,94 @@ def _resolved_match_path(path: str, task_id: str) -> str:
         return path
 
 
-def _filter_read_blocked_search_results(result, task_id: str = "default") -> int:
+def _redact_search_matches(
+    result,
+    task_id: str,
+    resolved_cache: dict[str, str],
+    secret_cache: dict[str, bool],
+) -> None:
+    """Redact sensitive text in search matches, caching resolved/secret lookups per path."""
+    for m in getattr(result, "matches", None) or ():
+        if getattr(m, "content", None):
+            rp = resolved_cache.get(m.path)
+            if rp is None:
+                rp = resolved_cache[m.path] = _resolved_match_path(m.path, task_id)
+            is_secret = secret_cache.get(rp)
+            if is_secret is None:
+                is_secret = secret_cache[rp] = _is_secret_file_arg(rp)
+            m.content = redact_sensitive_text(
+                m.content, file_read=True, secret_file=is_secret)
+
+
+def _search_blocked(
+    path: str,
+    task_id: str,
+    resolved_cache: dict[str, str],
+    blocked_cache: dict[str, bool],
+) -> bool:
+    """Cached read-block check for a search path within a single search call."""
+    rp = resolved_cache.get(path)
+    if rp is None:
+        rp = resolved_cache[path] = _resolved_match_path(path, task_id)
+    is_blocked = blocked_cache.get(rp)
+    if is_blocked is None:
+        is_blocked = blocked_cache[rp] = bool(get_read_block_error(rp, allow_project_env=True))
+    return is_blocked
+
+
+def _filter_read_blocked_search_results(
+    result,
+    task_id: str = "default",
+    *,
+    resolved_cache: dict[str, str] | None = None,
+    blocked_cache: dict[str, bool] | None = None,
+) -> int:
     """Remove credential/cache/env paths from a SearchResult in-place; return the omitted count.
 
     Each path is resolved against the task cwd first (search backends may
-    return cwd-relative paths; the process cwd can differ).
+    return cwd-relative paths; the process cwd can differ). Adjusts
+    ``result.total_count`` so blocked credential counts are not leaked.
     """
     omitted = 0
+    removed_matches = 0
+    removed_files = 0
+    removed_counts = 0
+    r_cache = resolved_cache if resolved_cache is not None else {}
+    b_cache = blocked_cache if blocked_cache is not None else {}
 
     def _allowed(path: str) -> bool:
         nonlocal omitted
-        if get_read_block_error(_resolved_match_path(path, task_id)):
+        if _search_blocked(path, task_id, r_cache, b_cache):
             omitted += 1
             return False
         return True
 
     if getattr(result, "matches", None):
+        before = len(result.matches)
         result.matches = [m for m in result.matches if _allowed(m.path)]
+        removed_matches = before - len(result.matches)
     if getattr(result, "files", None):
+        before = len(result.files)
         result.files = [f for f in result.files if _allowed(f)]
+        removed_files = before - len(result.files)
     if getattr(result, "counts", None):
-        result.counts = {f: c for f, c in result.counts.items() if _allowed(f)}
+        filtered_counts: dict = {}
+        for f, c in result.counts.items():
+            if _allowed(f):
+                filtered_counts[f] = c
+            else:
+                removed_counts += c if isinstance(c, int) else 1
+        result.counts = filtered_counts
+    # Preserve lower-bound total_count on truncated searches (pinned by
+    # test_search_tool_filters_credential_results); adjust on untruncated searches
+    # so exact blocked-file counts aren't leaked.
+    removed_total = removed_counts or max(removed_matches, removed_files)
+    if (
+        removed_total
+        and not getattr(result, "truncated", False)
+        and isinstance(getattr(result, "total_count", None), int)
+    ):
+        result.total_count = max(0, result.total_count - removed_total)
     return omitted
 
 
@@ -463,14 +563,118 @@ def _special_file_kind(path) -> str | None:
                 "a special (non-regular) file")
 
 
+def _try_read_native_pdf(path: str, _resolved, offset: int, task_id: str, tail: int | None = None):
+    """Return a ``_multimodal`` PDF envelope when safe and supported by the active model/route; else None.
+
+    Safety invariants:
+    - Never runs for programmatic ``execute_code`` callers (``_programmatic_read`` must stay JSON/str).
+    - Only runs for unpaginated reads (``offset == 1`` and ``tail is None``); explicit pagination stays on text extraction.
+    - Uses single-fd ``O_RDONLY | O_NOFOLLOW`` + ``fstat`` bounded read + ``%PDF-`` magic verification.
+    - Enforces ``vision_tools_history_budget.reserve_embed`` subagent repeat cap.
+    """
+    if offset != 1 or tail is not None or _resolved.suffix.lower() != ".pdf":
+        return None
+    if _is_secret_file_arg(str(_resolved)):
+        return None
+    if _programmatic_read.get():
+        return None
+    if _hosted_scope.hosted_scope() is not None:
+        return None
+    file_ops = _get_file_ops(task_id)
+    if not _file_ops_uses_host_paths(file_ops):
+        return None
+    try:
+        from hermes_cli.config import load_config  # health: allow PLC0415 -- avoid circular import with hermes_cli.config during tool-stack load
+        provider = _image_routing._runtime_main("provider")
+        model = _image_routing._runtime_main("model")
+        base_url = _image_routing._runtime_main("base_url")
+        requested_provider = _image_routing._runtime_main("requested_provider")
+        cfg = load_config()
+        if not _image_routing.supports_pdf_in_tool_results(provider, model, cfg, base_url=base_url):
+            return None
+        if _image_routing.decide_pdf_input_mode(
+            provider, model, cfg, requested_provider=requested_provider, allow_network=False, base_url=base_url,
+        ) != "native":
+            return None
+    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ConfigBackendUnavailable):
+        return None
+
+    if _media_io.is_symlink_or_nonregular_nofollow(str(_resolved)):
+        return tool_error("Refused to read non-regular or symlink PDF file.", path=path)
+    peeked = _media_io.peek_file_header_and_size_nofollow(
+        str(_resolved), max_file_bytes=_media_io.MAX_NATIVE_MEDIA_RAW_BYTES, header_bytes=32,
+    )
+    if peeked is None or not _media_io.is_valid_pdf_bytes(peeked[0]):
+        return None
+
+    refusal, reserved_key = _vision_history_budget.reserve_embed(
+        str(_resolved), tool_name="read_file", media_label="PDF",
+    )
+    if refusal is not None:
+        return refusal
+
+    embedded = False
+    try:
+        raw = _media_io.read_file_bounded_nofollow(str(_resolved), max_bytes=_media_io.MAX_NATIVE_MEDIA_RAW_BYTES)
+        if raw is None or not _media_io.is_valid_pdf_bytes(raw):
+            if _media_io.is_symlink_or_nonregular_nofollow(str(_resolved)):
+                return tool_error("Refused to read non-regular or symlink PDF file.", path=path)
+            return None
+        if _media_io.pdf_has_redacted_text(
+            raw,
+            lambda text: redact_sensitive_text(text, file_read=True, secret_file=False),
+        ):
+            return None
+        if reserved_key is None:
+            try:
+                _pdf_st = os.lstat(str(_resolved))
+                _pdf_sig = (_pdf_st.st_size, _pdf_st.st_mtime_ns)
+            except OSError:
+                _pdf_sig = (len(raw), 0)
+            with _read_tracker_lock:
+                task_data = _task_data(task_id)
+                consecutive = _bump_consecutive(task_data, ("read_pdf", str(_resolved), offset, _pdf_sig))
+                _cap_read_tracker_data(task_data)
+            if consecutive >= 4:
+                return tool_error(
+                    f"BLOCKED: You have read this exact PDF {consecutive} times in a row. "
+                    "The full PDF is already in your conversation context. "
+                    "STOP re-reading and proceed with your task.",
+                    path=path,
+                    already_read=consecutive,
+                    **{GUARDRAIL_REFUSAL_KEY: True},
+                )
+        encoded = base64.b64encode(raw).decode("ascii")
+        note = (
+            f"Attached PDF natively ({_resolved.name}, {len(raw)} bytes, native_document: true). "
+            "The full PDF is attached visually for direct inspection; no offset pagination is needed."
+        )
+        embedded = True
+        return {
+            "_multimodal": True,
+            "meta": {"native_document": True, "filename": _resolved.name, "bytes": len(raw)},
+            "content": [
+                {"type": "text", "text": note},
+                {"type": "document", "mime_type": "application/pdf", "data": encoded, "filename": _resolved.name},
+            ],
+            "text_summary": note,
+        }
+    finally:
+        if not embedded:
+            _vision_history_budget.release_embed_key(reserved_key)
+
+
 def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task_id: str,
-                             tail: int | None = None) -> str | None:
-    """Render an extractable document (.docx/.xlsx/.pdf/...) as paginated text.
+                             tail: int | None = None) -> str | dict | None:
+    """Render an extractable document (.docx/.xlsx/.pdf/...) as native PDF or paginated text.
 
     Returns the JSON result, a tool_error for an actionable extraction failure
     (size cap, encrypted, malformed), or ``None`` to fall through to the normal
     read path. Runs BEFORE the binary-extension guard.
     """
+    native_pdf = _try_read_native_pdf(path, _resolved, offset, task_id, tail=tail)
+    if native_pdf is not None:
+        return native_pdf
     from terminal_backends.hosted_scope import hosted_scope
     from tools.builtin.files.extract import (
         ANYDOC_EXTENSIONS, EXTRACTABLE_EXTENSIONS, MAX_DOCUMENT_BYTES, ExtractionError,
@@ -661,7 +865,7 @@ def _read_device_base(path: str, task_id: str) -> tuple[Path | PurePosixPath | N
         return None, True
 
 
-def _denied_or_directory_listing(resolved, task_id: str) -> str | None:
+def _denied_or_directory_listing(resolved, task_id: str, *, offset: int = 1, limit: int | None = None) -> str | None:
     """The denylist refusal for a read, else a host directory's listing (``ls -la``), else None.
     The denylist runs first so a protected directory is never listed."""
     block_error = get_read_block_error(str(resolved))
@@ -669,7 +873,7 @@ def _denied_or_directory_listing(resolved, task_id: str) -> str | None:
         return tool_error(block_error)
     if _file_ops_uses_host_paths(_get_file_ops(task_id)) and os.path.isdir(resolved):
         cell = is_programmatic_read()  # a cell gets every entry; the model's table keeps to the read budget
-        listing = directory_listing(str(resolved), structured=cell, max_chars=None if cell else _get_max_read_chars())
+        listing = directory_listing(str(resolved), structured=cell, max_chars=None if cell else _get_max_read_chars(), offset=offset, limit=limit)
         return json.dumps(listing, ensure_ascii=False)
     return None
 
@@ -693,7 +897,23 @@ def _read_page(file_ops, resolved, path, task_id, offset, limit, tail):
     return offset, result, before, data, key
 
 
-def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default") -> str:
+def _remote_directory_or_error_json(file_ops, path: str, resolved_str: str, read_path: str, task_id: str, result, result_dict: dict, *, offset: int = 1, limit: int | None = None) -> str | None:
+    """Handle a remote directory listing, not-found archive/cache, or binary/error short-circuit."""
+    if getattr(result, "_is_directory", False) and hasattr(file_ops, "list_directory"):
+        cell = is_programmatic_read()
+        listing = file_ops.list_directory(read_path, structured=cell, max_chars=None if cell else _get_max_read_chars(), offset=offset, limit=limit)
+        if listing is not None:
+            return json.dumps(listing, ensure_ascii=False)
+    err = result_dict.get("error") or ""
+    if isinstance(err, str) and err.startswith("File not found:"):
+        result_dict.update(expired_archive_fields(path))
+        _record_not_found("read", resolved_str, task_id, json.dumps(result_dict, ensure_ascii=False))
+    if err or result_dict.get("is_binary"):
+        return json.dumps(result_dict, ensure_ascii=False)
+    return None
+
+
+def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default") -> str | dict:
     """Read a file with pagination and line numbers.
 
     Guard order: NT/device-namespace prefix (raw string, no resolution) →
@@ -716,7 +936,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         path = _hosted_tilde(path, task_id)  # a hosted read sends the path as given: ``~`` is the sandbox's home
 
         device_base, unanchored = _read_device_base(path, task_id)
-        if _is_blocked_device(path, base_dir=device_base):
+        if _is_blocked_device(path, base_dir=device_base, task_id=task_id):
             return tool_error(
                 f"Cannot read '{path}': this is a device file that would "
                 "block or produce infinite output.")
@@ -739,7 +959,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         # credential stores). Runs BEFORE document extraction so a
         # protected SQLite store (state.db) cannot be read through the extractor. Pass the RESOLVED path: the denylist's own
         # resolve() uses the process cwd and would miss a relative "auth.json".
-        refused_or_listed = _denied_or_directory_listing(_resolved, task_id)
+        refused_or_listed = _denied_or_directory_listing(_resolved, task_id, offset=offset, limit=limit)
         if refused_or_listed is not None:
             return refused_or_listed
 
@@ -765,14 +985,11 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
             return _dedup_stub_or_block(task_data, dedup_key, path)
         result_dict = result.to_dict()
 
-        # Failed reads cannot establish whole-file knowledge.
-        _err = result_dict.get("error") or ""
-        if isinstance(_err, str) and _err.startswith("File not found:"):
-            from tools.results import expired_archive_fields
-            result_dict.update(expired_archive_fields(path))
-            _record_not_found("read", resolved_str, task_id, json.dumps(result_dict, ensure_ascii=False))
-        if _err or result_dict.get("is_binary"):
-            return json.dumps(result_dict, ensure_ascii=False)
+        # Failed reads cannot establish whole-file knowledge; remote directories list directly.
+        read_path = resolved_str if _file_ops_uses_host_paths(file_ops) else path
+        early = _remote_directory_or_error_json(file_ops, path, resolved_str, read_path, task_id, result, result_dict, offset=offset, limit=limit)
+        if early is not None:
+            return early
 
         # Char budget on the FORMATTED content (what enters context), BEFORE
         # redaction (skip the regex pass on huge content); truncate gracefully
@@ -853,27 +1070,6 @@ def _resolve_or_none(filepath: str, task_id: str, *, entry: bool = False) -> str
         return None
 
 
-def _write_precheck_error(paths: list[str], content_paths: list[str], task_id: str,
-                          cross_profile: bool) -> str | None:
-    """Run the shared write/patch guards in order; return the first error string.
-
-    Order matters: hard denies (sensitive path, mirror) and the corruption
-    guard run before anything that could prompt the user, and ONE approval
-    prompt covers every path of a multi-file patch.
-    """
-    for p in paths:
-        err = _check_sensitive_path(p, task_id) or (
-            None if cross_profile else _check_cross_profile_path(p, task_id))
-        if err:
-            return err
-    for p in content_paths:
-        err = _check_binary_document_write(p, task_id)
-        if err:
-            return err
-    return (_check_protected_instruction_write(paths, task_id)
-            or _check_approval_required_write(paths, task_id))
-
-
 def _edit_warnings(
     paths: list[str],
     path_to_resolved: dict,
@@ -945,6 +1141,8 @@ def _note_edited(
     *,
     file_ops=None,
     expected_sha256_by_resolved: dict[str, str | None] | None = None,
+    verified_by_resolved: dict[str, bool] | None = None,
+    bytes_written_by_resolved: dict[str, int | None] | None = None,
     already_recorded: set[str] | None = None,
 ) -> None:
     """Post-success bookkeeping: verification-stale marker, dedup invalidation, and ledger writes."""
@@ -957,7 +1155,15 @@ def _note_edited(
         if not resolved or resolved in skip:
             continue
         expected_sha = (expected_sha256_by_resolved or {}).get(resolved)
-        after_ver = _current_version_for_ops(resolved, file_ops, expected_sha256=expected_sha)
+        is_verified = bool((verified_by_resolved or {}).get(resolved))
+        expected_size = (bytes_written_by_resolved or {}).get(resolved)
+        after_ver = _current_version_for_ops(
+            resolved,
+            file_ops,
+            expected_sha256=expected_sha,
+            verified_sha256=is_verified,
+            expected_size=expected_size,
+        )
         if after_ver is not None:
             ledger.wrote(task_id, resolved, after_ver)
         elif expected_sha is not None:
@@ -1019,12 +1225,16 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     (unadvertised in the schema; the mirror rejection error teaches it — the
     cross-PROFILE guard it was named for no longer exists).
     """
+    _resolved_none_map, _resolved_raw_map, _expanded_map = _resolve_guard_paths([path], task_id)
+    _r_raw = _resolved_raw_map.get(path)
+    _exp = _expanded_map.get(path)
     # write_file checks the binary-document guard before the mirror guard.
-    err = (_check_sensitive_path(path, task_id)
-           or _check_binary_document_write(path, task_id)
-           or _check_protected_instruction_write([path], task_id)
-           or _check_approval_required_write([path], task_id)
-           or (None if cross_profile else _check_cross_profile_path(path, task_id)))
+    err = (_check_sensitive_path(path, task_id, resolved=_r_raw, expanded=_exp)
+           or _check_binary_document_write(path, task_id, resolved=_r_raw)
+           or _check_protected_instruction_write(
+               [path], task_id, resolved_map=_resolved_raw_map, expanded_map=_expanded_map)
+           or _check_approval_required_write([path], task_id, resolved_map=_resolved_raw_map)
+           or (None if cross_profile else _check_cross_profile_path(path, task_id, resolved=_r_raw)))
     if not err and _is_internal_file_tool_content(content):
         err = ("Refusing to write internal read_file display text as file content. "
                "Strip read_file line-number prefixes or reconstruct the intended "
@@ -1034,7 +1244,7 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     try:
         # Resolution failure falls back to the legacy unlocked path (the write
         # still proceeds; the per-task staleness check still runs).
-        _resolved = _resolve_or_none(path, task_id)
+        _resolved = _resolved_none_map.get(path)
         path_to_resolved = {path: _resolved}
         with ExitStack() as _lock:
             if _resolved:
@@ -1075,6 +1285,12 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
                     expected_sha256_by_resolved=(
                         {_resolved: getattr(result, "_content_sha256", None)} if _resolved else None
                     ),
+                    verified_by_resolved=(
+                        {_resolved: getattr(result, "verified", None) is True} if _resolved else None
+                    ),
+                    bytes_written_by_resolved=(
+                        {_resolved: getattr(result, "bytes_written", None)} if _resolved else None
+                    ),
                 )
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
@@ -1083,6 +1299,93 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
         else:
             logger.error("write_file error: %s: %s", type(e).__name__, e, exc_info=True)
         return tool_error(str(e))
+
+
+def _collect_v4a_header_ops(patch: str) -> list[tuple[str, str, Optional[str]]]:
+    """Return ordered ``(op, path, new_path)`` entries from V4A patch headers."""
+    found: list[tuple[int, str, str, Optional[str]]] = []
+    for m in _V4A_SINGLE_HEADER_RE.finditer(patch):
+        found.append((m.start(), m.group(2), m.group(3).strip(), None))
+    for m in _V4A_MOVE_HEADER_RE.finditer(patch):
+        found.append((m.start(), "Move", m.group(2).strip(), m.group(3).strip()))
+    found.sort(key=lambda item: item[0])
+    return [(op, src, dst) for _, op, src, dst in found]
+
+
+def _apply_v4a_post_edit_ledger(
+    task_id: str,
+    known_sha: dict[str, str],
+    writes,
+    v4a_ops: list[tuple[str, str, Optional[str]]],
+    path_to_resolved: dict[str, Optional[str]],
+    path_to_entry: dict[str, Optional[str]],
+    session_id: str | None,
+    file_ops,
+) -> None:
+    """Update dedup, verification staleness, and FileLedger for a V4A patch.
+
+    Delete/Move act on directory entries and must never mark a symlink target
+    or an unread move destination as ``complete=True`` in the ledger.
+    """
+    ledger = file_state.get_ledger()
+    stale_paths: list[str] = []
+    content_final: dict[str, str] = {}
+    invalidated_entries: list[str] = []
+
+    def _invalidate_entry(raw: str) -> None:
+        entry = path_to_entry.get(raw) or path_to_resolved.get(raw) or raw
+        if entry:
+            ledger.invalidate(task_id, entry)
+            invalidated_entries.append(entry)
+            stale_paths.append(entry)
+        for prev_raw, prev_resolved in list(content_final.items()):
+            prev_entry = path_to_entry.get(prev_raw) or prev_resolved
+            if prev_raw == raw or prev_entry == entry:
+                content_final.pop(prev_raw, None)
+
+    for op, src, dst in v4a_ops:
+        if op == "Delete":
+            _invalidate_entry(src)
+        elif op == "Move":
+            _invalidate_entry(src)
+            if dst:
+                _invalidate_entry(dst)
+        else:  # Update / Add
+            resolved = path_to_resolved.get(src)
+            if resolved:
+                content_final[src] = resolved
+                stale_paths.append(resolved)
+            else:
+                stale_paths.append(src)
+
+    _mark_verification_stale(task_id, stale_paths, session_id=session_id)
+
+    if invalidated_entries:
+        with _read_tracker_lock:
+            task_data = _read_tracker.get(task_id)
+            if task_data is not None:
+                dedup = task_data.get("dedup")
+                nf = task_data.get("not_found")
+                for key_path in set(invalidated_entries):
+                    if dedup:
+                        for k in [k for k in dedup if k[0] == key_path]:
+                            del dedup[k]
+                    if nf:
+                        nf.pop(("read", key_path), None)
+                        nf.pop(("search", key_path), None)
+
+    live_resolved = set(content_final.values())
+    live_raw = set(content_final.keys())
+    live_writes = [w for w in (writes or ()) if w[0] in live_raw or w[0] in live_resolved]
+    _recorded = _record_patch_ledger_writes(task_id, known_sha, live_writes, path_to_resolved, file_ops)
+
+    for raw, resolved in content_final.items():
+        _invalidate_dedup_for_path(raw, task_id)
+        if resolved in _recorded:
+            continue
+        after_ver = _current_version_for_ops(resolved, file_ops)
+        if after_ver is not None:
+            ledger.wrote(task_id, resolved, after_ver)
 
 
 def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[str]] | str:
@@ -1131,6 +1434,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
     _paths_to_check = [path] if path else []
     _content_write_paths = list(_paths_to_check)
     _entry_paths: list[str] = []
+    _v4a_ops: list[tuple[str, str, Optional[str]]] = []
     if shape is PatchShape.V4A:
         if patch is None:
             return tool_error(PATCH_SHAPE_ERROR)
@@ -1140,14 +1444,19 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         _paths_to_check += collected[0]
         _content_write_paths += collected[1]
         _entry_paths = collected[2]
-    precheck_err = _write_precheck_error(_paths_to_check, _content_write_paths, task_id, cross_profile)
+        _v4a_ops = _collect_v4a_header_ops(patch)
+    _resolved_none_map, _resolved_raw_map, _expanded_map = _resolve_guard_paths(_paths_to_check, task_id)
+    precheck_err = _write_precheck_error(
+        _paths_to_check, _content_write_paths, task_id, cross_profile,
+        resolved_map=_resolved_raw_map, expanded_map=_expanded_map,
+    )
     if precheck_err:
         return tool_error(precheck_err)
     try:
         # Lock paths in sorted, deduplicated order so concurrent callers with
         # overlapping multi-file patches can't deadlock (every caller locks in
         # the same order). An unresolvable path is simply not locked.
-        _path_to_resolved: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id) for _p in _paths_to_check}
+        _path_to_resolved: dict[str, Optional[str]] = {_p: _resolved_none_map.get(_p) for _p in _paths_to_check}
         _path_to_entry: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id, entry=True) for _p in _entry_paths}
         with ExitStack() as _locks:
             for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
@@ -1178,23 +1487,32 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
             result_dict = result.to_dict()
             if stale_warnings:
                 result_dict["_warning"] = " | ".join(stale_warnings)
-            if not result_dict.get("error"):
+            if not result_dict.get("error") and not (
+                getattr(result, "no_change", False) or result_dict.get("no_change")
+            ):
                 _resolved_modified = [_path_to_entry.get(_p) or _path_to_resolved.get(_p) or _p
                                       for _p in _paths_to_check]
                 result_dict["files_modified"] = _resolved_modified
                 if len(_resolved_modified) == 1:
                     result_dict["resolved_path"] = _resolved_modified[0]
-                _recorded = _record_patch_ledger_writes(
-                    task_id, _known, getattr(result, "_writes", ()), _path_to_resolved, file_ops
-                )
-                _note_edited(
-                    task_id,
-                    _paths_to_check,
-                    _path_to_resolved,
-                    session_id,
-                    file_ops=file_ops,
-                    already_recorded=_recorded,
-                )
+                if shape is PatchShape.V4A:
+                    _apply_v4a_post_edit_ledger(
+                        task_id, _known, getattr(result, "_writes", ()),
+                        _v4a_ops, _path_to_resolved, _path_to_entry,
+                        session_id, file_ops,
+                    )
+                else:
+                    _recorded = _record_patch_ledger_writes(
+                        task_id, _known, getattr(result, "_writes", ()), _path_to_resolved, file_ops
+                    )
+                    _note_edited(
+                        task_id,
+                        _paths_to_check,
+                        _path_to_resolved,
+                        session_id,
+                        file_ops=file_ops,
+                        already_recorded=_recorded,
+                    )
                 _reset_patch_failures(task_id, [_r for _r in _path_to_resolved.values() if _r])
         # old_string-not-found hint. Failure escalation is tracked for
         # find-and-replace only (V4A misses are rare); the generic hint is suppressed when
@@ -1262,9 +1580,9 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             resolved_search_path = path
             # A RuntimeError still surfaces as the tool error unless the raw
             # path is itself denylisted (that error wins).
-            if isinstance(exc, RuntimeError) and not get_read_block_error(path):
+            if isinstance(exc, RuntimeError) and not get_read_block_error(path, allow_project_env=True):
                 raise
-        block_error = get_read_block_error(resolved_search_path)
+        block_error = get_read_block_error(resolved_search_path, allow_project_env=True)
         if block_error:
             return tool_error(block_error)
 
@@ -1277,12 +1595,15 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         result = _get_file_ops(task_id).search(
             pattern=pattern, path=path, target=target, file_glob=file_glob,
             limit=limit, offset=offset, output_mode=output_mode, context=context, order=order)
-        omitted = _filter_read_blocked_search_results(result, task_id)
-        for m in getattr(result, "matches", None) or ():
-            if getattr(m, "content", None):
-                m.content = redact_sensitive_text(
-                    m.content, file_read=True,
-                    secret_file=_is_secret_file_arg(_resolved_match_path(m.path, task_id)))
+        # Local override (7bbbaaac0ee) intentionally keeps credential filenames visible in
+        # target="files" (pinned by test_filename_search_finds_blocked_credential_filenames).
+        _resolved_cache: dict[str, str] = {}
+        _blocked_cache: dict[str, bool] = {}
+        _secret_cache: dict[str, bool] = {}
+        omitted = 0 if target == "files" else _filter_read_blocked_search_results(
+            result, task_id, resolved_cache=_resolved_cache, blocked_cache=_blocked_cache
+        )
+        _redact_search_matches(result, task_id, _resolved_cache, _secret_cache)
         # The path-grouped text block saves the model tokens; a cell also gets the match dicts, always
         # present for a content search (an empty list when nothing matched) so code can iterate them,
         # beside the grouped keys existing cells already read.
@@ -1319,14 +1640,25 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         elif target == "content" and offset == 0 and not is_programmatic_read():
             _note_search_complete(_get_file_ops(task_id), result, result_dict,
                                   pattern=pattern, path=path, file_glob=file_glob, output_mode=output_mode,
-                                  task_id=task_id)
+                                  task_id=task_id, resolved_cache=_resolved_cache, blocked_cache=_blocked_cache)
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
         return tool_error(str(e))
 
 
-def _note_search_complete(file_ops, result, result_dict: dict, *, pattern: str, path: str,
-                          file_glob: str | None, output_mode: str, task_id: str) -> None:
+def _note_search_complete(
+    file_ops,
+    result,
+    result_dict: dict,
+    *,
+    pattern: str,
+    path: str,
+    file_glob: str | None,
+    output_mode: str,
+    task_id: str,
+    resolved_cache: dict[str, str] | None = None,
+    blocked_cache: dict[str, bool] | None = None,
+) -> None:
     """State that a first-page, untruncated content search is the whole answer, and whether the
     hidden/gitignored files it skips hold more: in the live routing eval Opus re-ran every
     correct search with grep for exactly that reason. A warning means paths were skipped or
@@ -1351,7 +1683,9 @@ def _note_search_complete(file_ops, result, result_dict: dict, *, pattern: str, 
     if everywhere is None:
         note += ". Hidden and gitignored files were not verified."
     else:
-        if any(get_read_block_error(_resolved_match_path(p, task_id)) for p in everywhere):
+        r_cache = resolved_cache if resolved_cache is not None else {}
+        b_cache = blocked_cache if blocked_cache is not None else {}
+        if any(_search_blocked(p, task_id, r_cache, b_cache) for p in everywhere):
             return  # same policy as the primary rows: an omitted match means no completeness claim
         skipped = sorted(p for p in everywhere if p not in visible)
         note += (" (hidden and gitignored files checked too, except dependency/build trees such as "
@@ -1502,7 +1836,7 @@ _MACOS_SEARCH_NOTE = (" On macOS, broad searches above the user home automatical
                       "Documents, Downloads, Library, Movies, Music, Pictures); target one directly when access is intentional."
                       if facts.os_family() == "darwin" else "")
 
-SEARCH_FILES_SCHEMA = {
+SEARCH_FILES_SCHEMA: dict[str, Any] = {
     "name": "search_files",
     "description": "Search file contents or find files by name. Use this instead of grep/rg/find/ls in terminal. Ripgrep-backed, faster than shell equivalents." + _MACOS_SEARCH_NOTE,
     "parameters": {
@@ -1525,7 +1859,13 @@ SEARCH_FILES_SCHEMA = {
 
 def _handle_read_file(args, **kw):
     tid = kw.get("task_id") or "default"
-    return read_file_tool(path=args.get("path", ""), offset=args.get("offset", 1), limit=args.get("limit", DEFAULT_READ_LIMIT), task_id=tid)
+    path = args.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return tool_error(
+            "read_file: missing required field 'path'. Re-emit the tool call with "
+            "'path' set to the file or directory to read."
+        )
+    return read_file_tool(path=path, offset=args.get("offset", 1), limit=args.get("limit", DEFAULT_READ_LIMIT), task_id=tid)
 
 
 def _handle_write_file(args, **kw):
@@ -1570,6 +1910,13 @@ def _handle_patch(args, **kw):
 
     tid = kw.get("task_id") or "default"
     shape = patch_shape(args)
+    if shape is PatchShape.REPLACE:
+        path = args.get("path")
+        if not isinstance(path, str) or not path.strip():
+            return tool_error(
+                "patch: missing required field 'path'. Re-emit the tool call with "
+                "'path', 'old_string', and 'new_string' set (or pass a V4A 'patch' payload)."
+            )
     return record_file_edit("patch", shape.value if shape else "replace", lambda: _owned(kw.get("session_id") or tid, patch_tool,
         mode=args.get("mode"), path=args.get("path"),
         old_string=args.get("old_string"), new_string=args.get("new_string"),
@@ -1579,6 +1926,10 @@ def _handle_patch(args, **kw):
     ))
 
 
+_SEARCH_PARAM_NAMES = tuple(SEARCH_FILES_SCHEMA["parameters"]["properties"])
+_SEARCH_KNOWN_KEYS = frozenset(_SEARCH_PARAM_NAMES)
+
+
 def _handle_search_files(args, **kw):
     tid = kw.get("task_id") or "default"
     target_map = {"grep": "content", "find": "files"}
@@ -1586,9 +1937,21 @@ def _handle_search_files(args, **kw):
     target = target_map.get(raw_target, raw_target)
     # The schema documents path='.'; a present-but-blank (or JSON null) value
     # is not a missing key for dict.get, so apply the default here (#112424).
-    path = args.get("path", ".")
-    if path is None or (isinstance(path, str) and not path.strip()):
+    # If path is absent/blank alongside unknown keys (e.g. file_path/dir),
+    # refuse instead of silently searching the session cwd (#124860).
+    raw_path = args.get("path")
+    path_missing = raw_path is None or (isinstance(raw_path, str) and not raw_path.strip())
+    if path_missing:
+        unknown_keys = sorted(k for k in args if k not in _SEARCH_KNOWN_KEYS)
+        if unknown_keys:
+            return tool_error(
+                f"search_files: missing 'path' and received unknown parameter(s): {', '.join(unknown_keys)}. "
+                f"The tool was NOT invoked. Valid parameters: {', '.join(_SEARCH_PARAM_NAMES)}. "
+                "Re-emit with 'path' set (or omit unknown keys to search '.')."
+            )
         path = "."
+    else:
+        path = raw_path
     pattern = args.get("pattern") or ""
     if target != "files" and not pattern:
         # Every line matches an empty pattern: the model gets the whole tree back as "results".
