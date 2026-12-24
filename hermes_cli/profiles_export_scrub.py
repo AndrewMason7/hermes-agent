@@ -5,14 +5,9 @@ Split out of :mod:`hermes_cli.profiles` (its facade over the clone/export paths)
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 
-# The machine's saved-gateways list and its OAuth sign-ins (``hermes_cli.gateway_connections``), with
-# their ``.lock`` dir and ``.corrupt-<ms>`` sidecars: machine-wide root state every profile reads at the
-# root, holding plaintext session tokens. A copy in a clone is dead weight, and an export must not ship it.
-GATEWAY_CONNECTION_STORES = ("gateway-connections.json", "gateway-connection-tokens.json")
-GATEWAY_CONNECTION_STORE_RE = re.compile(r"gateway-connections?(?:-tokens)?\.json(?:\..+)?")
+from hermes_cli.home_data_layout import GATEWAY_CONNECTION_STORE_RE, GATEWAY_CONNECTION_STORES
 
 
 # Text/config suffixes secret-scrubbed on export; binary DBs, images etc. are left alone.

@@ -23,6 +23,7 @@ from typing import Any, Callable, Iterable, Literal, Mapping
 
 from gateway.hosted_room_execution_policy import RoomExecutionPolicy, execution_policy_mapping
 from gateway.hosted_rooms_common import bounded_int, clock, compact_json, exact_fields, identifier, text
+from hermes_cli.home_data_layout import ROOM_LINK_GRANT_SECRET_FILE as _ROOM_GRANT_SECRET_FILE
 
 
 # v2 adds authority/member lineage to scoped grants and is deliberately not wire-compatible with the
@@ -40,9 +41,6 @@ TransportSecurity = Literal["tls", "loopback"]
 class HostedRoomPeerError(ValueError): """Base error for malformed or unauthorized peer-room input."""
 
 class HostedRoomGrantError(HostedRoomPeerError): """Raised when a room-scoped grant is invalid or expired."""
-
-
-_ROOM_GRANT_SECRET_FILE = ".room-link-grant-secret"
 
 
 @lru_cache(maxsize=32)

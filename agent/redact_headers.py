@@ -286,31 +286,60 @@ def _mask_unquoted_curl_header_value(m: re.Match) -> str:
     return m.group(1) + "***"
 
 
+_SECRET_HEADER_GATE_NAMES = tuple(
+    name for name in SECRET_HEADER_NAME_LIST
+    if not any(other != name and other in name for other in SECRET_HEADER_NAME_LIST)
+)
+_API_KEY_HEADER_GATE_RE = re.compile(
+    rf"(?:{'|'.join(re.escape(name) for name in _SECRET_HEADER_GATE_NAMES)})",
+    re.IGNORECASE,
+)
+_COOKIE_HEADER_GATE_RE = re.compile(r"cookie", re.IGNORECASE)
+_SECRET_HEADER_GATE_RE = re.compile(
+    rf"(?:{'|'.join(re.escape(name) for name in _SECRET_HEADER_GATE_NAMES)}|cookie)",
+    re.IGNORECASE,
+)
+
+
 def redact_header_credentials(text: str) -> str:
     """Mask secret-header and cookie-header values in raw, curl and inline forms; the JSON
     forms run with the assignment passes in agent/redact.py."""
-    text = _SECRET_HEADER_LINE_RE.sub(
-        _redact_header_line_value,
-        text,
-    )
-    for pattern in (
-        _SECRET_HEADER_DOUBLE_QUOTED_RE,
-        _SECRET_HEADER_SINGLE_QUOTED_RE,
-    ):
-        text = pattern.sub(_mask_quoted_header_value, text)
-    text = _SECRET_HEADER_UNQUOTED_CURL_RE.sub(_mask_unquoted_curl_header_value, text)
-    text = _SECRET_HEADER_INLINE_RE.sub(_redact_inline_secret_header, text)
+    if text.isascii():
+        low = text.lower()
+        has_api_key = any(name in low for name in _SECRET_HEADER_GATE_NAMES)
+        has_cookie = "cookie" in low
+        if not has_api_key and not has_cookie:
+            return text
+    else:
+        if not _SECRET_HEADER_GATE_RE.search(text):
+            return text
+        has_api_key = _API_KEY_HEADER_GATE_RE.search(text) is not None
+        has_cookie = _COOKIE_HEADER_GATE_RE.search(text) is not None
+
+    if has_api_key:
+        text = _SECRET_HEADER_LINE_RE.sub(
+            _redact_header_line_value,
+            text,
+        )
+        for pattern in (
+            _SECRET_HEADER_DOUBLE_QUOTED_RE,
+            _SECRET_HEADER_SINGLE_QUOTED_RE,
+        ):
+            text = pattern.sub(_mask_quoted_header_value, text)
+        text = _SECRET_HEADER_UNQUOTED_CURL_RE.sub(_mask_unquoted_curl_header_value, text)
+        text = _SECRET_HEADER_INLINE_RE.sub(_redact_inline_secret_header, text)
 
     # Cookie: / Set-Cookie: header values (session/auth/CSRF tokens), whole payload masked.
     # Not gated on ``code_file``: terminal output from ``curl -i`` is scrubbed with
-    # code_file=True, and a raw ``Cookie: name=value`` line is a credential wherever it
+    # code_file=True, and a raw ``Cookie: ***`` line is a credential wherever it
     # appears, like the secret headers above. The JSON-fixture exemption lives in the
     # assignment passes. IGNORECASE is the filter, so ``CoOkie:`` cannot slip past.
-    text = _COOKIE_HEADER_LINE_RE.sub(_redact_header_line_value, text)
-    for pattern in (_COOKIE_HEADER_DOUBLE_QUOTED_RE, _COOKIE_HEADER_SINGLE_QUOTED_RE):
-        text = pattern.sub(lambda m: m.group(1) + m.group(2) + "***" + m.group(4), text)
-    text = _COOKIE_HEADER_UNQUOTED_CURL_RE.sub(lambda m: m.group(1) + "***", text)
-    text = _COOKIE_HEADER_INLINE_RE.sub(lambda m: m.group(1) + "***", text)
+    if has_cookie:
+        text = _COOKIE_HEADER_LINE_RE.sub(_redact_header_line_value, text)
+        for pattern in (_COOKIE_HEADER_DOUBLE_QUOTED_RE, _COOKIE_HEADER_SINGLE_QUOTED_RE):
+            text = pattern.sub(lambda m: m.group(1) + m.group(2) + "***" + m.group(4), text)
+        text = _COOKIE_HEADER_UNQUOTED_CURL_RE.sub(lambda m: m.group(1) + "***", text)
+        text = _COOKIE_HEADER_INLINE_RE.sub(lambda m: m.group(1) + "***", text)
     return text
 
 

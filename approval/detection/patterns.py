@@ -14,8 +14,21 @@ import tempfile
 import unicodedata
 
 from agent.file_safety import SHELL_RC_FILES
+from hermes_constants import get_hermes_home
+from utils.text import strip_ansi
 from approval.detection import parser_budget as _parser_budget
-from approval.detection.parser_budget import _scan_backtick_end, _scan_dollar_paren_end, _scan_shell
+from approval.detection.parser_budget import (
+    _mask_quoted_prose_fast,
+    _prefilter_allows,
+    _read_shell_word_fast,
+    _scan_backtick_end,
+    _scan_command_starts_span,
+    _scan_dollar_paren_end,
+    _scan_shell,
+    _shell_command_segment_fast,
+    _skip_ws,
+    _top_level_shell_segments_fast,
+)
 from approval.detection.ansi_c import _is_shell_comment_start, expand_ansi_c_quotes
 from approval.detection.git_options import _GIT, _GIT_PUSH, _GIT_PUSH_ARGS, _join_escaped_word_chars
 from approval.detection.config_set import _HERMES_CONFIG_SET_APPROVAL_POLICY
@@ -342,10 +355,26 @@ class _DevSocketRedirectMatcher:
 
 def _contains_shell_carrier(command: str) -> bool:
     """Return whether any command-position word is a shell-carrying command."""
+    return _parser_budget.memo(_contains_shell_carrier_uncached, command)
+
+
+def _contains_shell_carrier_uncached(command: str) -> bool:
     return any(
         os.path.basename(_deobfuscate_shell_word_for_detection(word)).lower() in _SHELL_CARRIER_NAMES
         for _, _, word in _iter_shell_command_word_spans(command)
     )
+
+
+def _expand_ansi_c_cached(command: str) -> str:
+    if "\\\n" not in command and "$'" not in command and '$"' not in command:
+        return command
+    return _parser_budget.memo(expand_ansi_c_quotes, command)
+
+
+def _mask_quoted_newlines_cached(command: str) -> str:
+    if "\n" not in command and "\r" not in command:
+        return command
+    return _parser_budget.memo(_mask_quoted_newlines, command)
 
 
 def _mask_quoted_prose(command: str) -> str:
@@ -358,10 +387,7 @@ def _mask_quoted_prose(command: str) -> str:
     text inside single or double quotes is data the shell passes as an argument, so `echo "cat f >
     /dev/sda"` must not trip the unconditional floor (#93392). Unquoted text is untouched.
     """
-    return "".join(
-        command[i:j] if quote is None or kind in ("quote", "subst") else " " * (j - i)
-        for kind, i, j, quote in _scan_shell(command, subst="q", naive_backtick=True)
-    )
+    return _parser_budget.memo_preserve_cost(_mask_quoted_prose_fast, command)
 
 
 def _check_sudo_stdin_guard(command: str) -> tuple:
@@ -458,6 +484,25 @@ def _names_prompt_expansion(command: str) -> bool:
     return "@P}" in text or "PS4" in text.translate(_QUOTE_CHARS)
 
 
+def _variants_env_key() -> tuple[str, str, str]:
+    return (os.environ.get("HOME", ""), os.path.expanduser("~"), str(get_hermes_home()))
+
+
+def _iter_variants_with_cache(kind: str, command: str, env_key: tuple[str, str, str], builder, capped_list: list[str]):
+    """Yield detection variants, reading the cache on hit and caching ONLY after full completion."""
+    cached = _parser_budget.get_cached_variants(kind, command, env_key)
+    if cached is not None:
+        if cached[1]:
+            capped_list.append("cached")
+        yield from cached[0]
+        return
+    built: list[str] = []
+    for variant in builder(capped_list):
+        built.append(variant)
+        yield variant
+    _parser_budget.store_cached_variants(kind, command, env_key, tuple(built), bool(capped_list))
+
+
 def _detect_hardline_command(command: str) -> tuple:
     if _command_parser_limit_exceeded(command):
         return (True, _PARSER_LIMIT_DESCRIPTION)
@@ -468,20 +513,35 @@ def _detect_hardline_command(command: str) -> tuple:
     # Read the floors' sources: the raw command (a body may be a script something runs later) and the
     # body-dropped copies (a body quote can hide a grep after the terminator from the raw read).
     for source in heredoc_scan_sources(command, _SHELL_NAMES_RE, floors=True):
-        if _grep_safe_detection_variant(_mask_quoted_newlines(expand_ansi_c_quotes(source)))[1]:
+        if _grep_safe_detection_variant(_mask_quoted_newlines_cached(_expand_ansi_c_cached(source)))[1]:
             return (True, _MALFORMED_EXEC_DESCRIPTION)
-    from approval.detection.wrappers import hardline_detection_variants
-
     # The -WhatIf preview exemption holds only when every guarded statement previews on its own (judged on the raw
     # command: masking a quoted newline joins statements); otherwise those rules apply without it.
     patterns = HARDLINE_PATTERNS_COMPILED
     if "whatif" in command.lower() and not whatif_preview_is_real(command):
         patterns = _HARDLINE_PATTERNS_NO_WHATIF
-    capped: list[str] = []
-    for command_variant in hardline_detection_variants(command, capped=capped):
+    env_key = _variants_env_key()
+    cached = _parser_budget.get_cached_variants("hardline", command, env_key)
+    if cached is not None:
+        variants_iter, capped_list, from_cache = cached[0], ([""] if cached[1] else []), True
+    else:
+        from approval.detection.wrappers import hardline_detection_variants  # health: allow PLC0415 -- wrappers imports patterns helpers to avoid module cycle
+        capped_list = []
+        variants_iter = hardline_detection_variants(command, capped=capped_list)
+        from_cache = False
+    built_variants: list[str] = []
+    for command_variant in variants_iter:
+        if not from_cache:
+            built_variants.append(command_variant)
         variant_lower = command_variant.lower()
         masked_lower: str | None = None
+        if "$(" in command_variant or "`" in command_variant:
+            # Preserve parser-budget tripping on escape-strip-minted deep nesting (e.g. \$\( * 120)
+            # even when no hardline keyword prefilter matches the benign payload; result is memoized.
+            _contains_shell_carrier(command_variant)
         for pattern_re, description, quote_masked in patterns:
+            if not _prefilter_allows(description, variant_lower):
+                continue
             if quote_masked and masked_lower is None:
                 # Positionless rules see quoted prose as DATA, except under shell carriers
                 # (sh -c, eval, source) whose quoted argument is code — those scan raw. bash -c
@@ -492,8 +552,10 @@ def _detect_hardline_command(command: str) -> tuple:
                 )
             if pattern_re.search(masked_lower if quote_masked else variant_lower):
                 return (True, description)
+    if not from_cache:
+        _parser_budget.store_cached_variants("hardline", command, env_key, tuple(built_variants), bool(capped_list))
     # eval code nested past _MAX_EVAL_NESTING was not inspected: fail closed like the other parser limits.
-    return (True, _PARSER_LIMIT_DESCRIPTION) if capped else (False, None)
+    return (True, _PARSER_LIMIT_DESCRIPTION) if capped_list else (False, None)
 
 
 # ---- Dangerous command patterns -----------------------------------------------------------
@@ -977,10 +1039,13 @@ def _approval_key_aliases(pattern_key: str) -> set[str]:
 def _normalize_command_for_detection(command: str) -> str:
     """Normalize a command before pattern matching so ANSI escapes, null bytes, Unicode fullwidth
     forms, and shell splicing tricks cannot bypass detection."""
-    from utils.text import strip_ansi
+    return _parser_budget.memo(_normalize_command_for_detection_uncached, command)
+
+
+def _normalize_command_for_detection_uncached(command: str) -> str:
     # Decode $'...' first: the escape strip below would turn $'\x72\x6d' into $'x72x6d', and the
     # home fold must see the decoded absolute path.
-    command = expand_ansi_c_quotes(command)
+    command = _expand_ansi_c_cached(command)
     command = unicodedata.normalize('NFKC', strip_ansi(command).replace('\x00', ''))
     # Collapse backslash-newline continuations (`rm -rf \<newline>/` runs as `rm -rf /`). MUST
     # precede the generic escape strip below, whose [^\n] class skips newlines and would leave the
@@ -1124,6 +1189,10 @@ def _command_parser_limit_exceeded(command: str) -> bool:
     """Bound all parser work before normalization/tokenization. Separator counting is deliberately
     conservative: quoted separators over-count, but crossing the ceiling fails closed rather than
     letting an uninspected suffix execute."""
+    return _parser_budget.memo(_command_parser_limit_exceeded_uncached, command)
+
+
+def _command_parser_limit_exceeded_uncached(command: str) -> bool:
     if len(command) > _MAX_DETECTION_COMMAND_CHARS:
         return True
     # Long separator-free input has no compound-command utility and makes every regex inspect one giant token.
@@ -1171,16 +1240,14 @@ def _shell_segment_tokens(segment: str, start: int) -> list[str] | None:
         return None
 
 
+_WORD_SYNTAX_CHARS = frozenset("'\"\\")
+_DEOBF_SYNTAX_CHARS = frozenset("'\"\\$`{")
+_POSIX_SEP = os.sep == "/"
+
+
 def _iter_top_level_shell_segments(command: str):
     """Yield top-level command segments in one left-to-right pass."""
-    start = 0
-    for kind, i, j, quote in _scan_shell(command, comments=True):
-        if kind == "comment" or (kind == "char" and quote is None and command[i] in ";&|\n"):
-            if start < i:
-                yield command[start:i]
-            start = j
-    if start < len(command):
-        yield command[start:]
+    return iter(_parser_budget.memo_preserve_cost(_top_level_shell_segments_fast, command))
 
 
 def _interpreter_exec_flag(family: str, args: list[str]) -> str | None:
@@ -1307,6 +1374,11 @@ def _powershell_command_payload(args: list[str]) -> str | None:
 
 def _execution_flag_findings(command: str):
     """Yield scoped execution mechanisms and any executable payloads."""
+    return iter(_parser_budget.memo_preserve_cost(_execution_flag_findings_tuple, command))
+
+
+def _execution_flag_findings_tuple(command: str) -> tuple[tuple[str, str | None], ...]:
+    findings: list[tuple[str, str | None]] = []
     for segment in _iter_top_level_shell_segments(command):
         for start, _, word in _iter_shell_command_word_spans(segment):
             executable = _deobfuscate_shell_word_for_detection(word)
@@ -1315,25 +1387,26 @@ def _execution_flag_findings(command: str):
             family = _interpreter_family(executable)
             if tokens is None:
                 if family is not None or executable_name in _READ_TOOL_EXEC_FLAGS:
-                    yield (_MALFORMED_EXEC_DESCRIPTION, None)
+                    findings.append((_MALFORMED_EXEC_DESCRIPTION, None))
                 continue
             if not tokens:
                 continue
             args = tokens[1:]
             if family and _interpreter_exec_flag(family, args):
-                yield ("script execution via -e/-c flag",
-                       _powershell_command_payload(args) if family == "powershell" else None)
+                findings.append(("script execution via -e/-c flag",
+                                 _powershell_command_payload(args) if family == "powershell" else None))
             elif family and any(token.startswith("<<") for token in args):
-                yield ("script execution via heredoc", None)
+                findings.append(("script execution via heredoc", None))
             else:
                 if executable_name in _SHELL_NAMES:
                     found, payload = _bash_exec_payload(args)
                     if found:
-                        yield ("shell command via -c/-lc flag", payload)
+                        findings.append(("shell command via -c/-lc flag", payload))
                 if executable_name in _READ_TOOL_EXEC_FLAGS:
                     finding = _read_tool_exec_flag(executable_name, args)
                     if finding:
-                        yield (f"arbitrary program execution via {executable_name} {finding[0]}", finding[1])
+                        findings.append((f"arbitrary program execution via {executable_name} {finding[0]}", finding[1]))
+    return tuple(findings)
 
 
 def _eval_payload(args: list[str]) -> str | None:
@@ -1348,6 +1421,11 @@ def _eval_payload(args: list[str]) -> str | None:
 def _eval_payloads(command: str):
     """Yield the code each ``eval`` in *command* hands back to the shell, like a ``-c`` payload.
     Kept out of _execution_flag_findings: eval is not itself a dangerous mechanism, only its code is."""
+    return iter(_parser_budget.memo_preserve_cost(_eval_payloads_tuple, command))
+
+
+def _eval_payloads_tuple(command: str) -> tuple[str, ...]:
+    payloads: list[str] = []
     for segment in _iter_top_level_shell_segments(command):
         for start, _, word in _iter_shell_command_word_spans(segment):
             if os.path.basename(_deobfuscate_shell_word_for_detection(word)).lower() != "eval":
@@ -1357,7 +1435,8 @@ def _eval_payloads(command: str):
             tokens = _shell_segment_tokens(_shell_command_segment(segment, start), 0)
             payload = _eval_payload(tokens[1:]) if tokens else None
             if payload:
-                yield payload
+                payloads.append(payload)
+    return tuple(payloads)
 
 
 def _nested_payloads(source: str, eval_depth: int, capped: list[str] | None):
@@ -1375,24 +1454,20 @@ def _nested_payloads(source: str, eval_depth: int, capped: list[str] | None):
 
 
 def _skip_shell_whitespace(command: str, pos: int) -> int:
-    while pos < len(command) and command[pos].isspace():
-        pos += 1
-    return pos
+    return _skip_ws(command, pos)
 
 
 def _read_shell_word(command: str, pos: int) -> tuple[int, int, str]:
     """Read one shell word without executing expansions."""
-    start = end = _skip_shell_whitespace(command, pos)
-    for kind, i, j, quote in _scan_shell(command, start, subst="u", brace=True):
-        if kind == "char" and quote is None and (command[i].isspace() or command[i] in ";&|<>()"):
-            break
-        end = j
-    return (start, end, command[start:end])
+    return _read_shell_word_fast(command, pos)
 
 
 def _literal_command_substitution_output(script: str) -> str | None:
     """Resolve tiny literal command substitutions without executing a shell."""
     _parser_budget.charge(len(script))
+    head = script.lstrip().lower()
+    if not head.startswith(("echo", "printf")):
+        return None
     try:
         tokens = shlex.split(script, posix=True)
     except ValueError:
@@ -1413,6 +1488,8 @@ def _literal_command_substitution_output(script: str) -> str | None:
 
 
 def _replace_simple_command_substitutions(word: str) -> str:
+    if "$(" not in word and "`" not in word:
+        return word
     chars: list[str] = []
     i = 0
     while i < len(word):
@@ -1428,11 +1505,15 @@ def _replace_simple_command_substitutions(word: str) -> str:
 
 def _replace_simple_shell_expansions(word: str) -> str:
     word = _replace_simple_command_substitutions(word)
+    if "${" not in word:
+        return word
     word = _PARAM_REPLACEMENT_RE.sub(lambda match: match.group("replacement"), word)
     return _PARAM_DEFAULT_RE.sub(lambda match: match.group("default"), word)
 
 
 def _strip_shell_word_syntax(word: str) -> str:
+    if _WORD_SYNTAX_CHARS.isdisjoint(word):
+        return word
     return "".join(
         word[i + 1] if kind == "esc" else word[i]
         for kind, i, _, _ in _scan_shell(word) if kind != "quote"
@@ -1448,6 +1529,8 @@ _BRACE_ALTERNATION_RE = re.compile(r"\{([A-Za-z0-9_./:%@+=^-]+(?:,[A-Za-z0-9_./:
 def _deobfuscate_shell_word_for_detection(word: str) -> str:
     """Approximate how shell syntax can spell a command word: collapses quoting/escaping plus
     simple literal command substitutions in the word itself. Intentionally narrow and non-executing."""
+    if _DEOBF_SYNTAX_CHARS.isdisjoint(word):
+        return word
     # Pure, and the word walkers ask for the same words once per command start: memoize per call.
     return _parser_budget.memo(_deobfuscate_shell_word, word)
 
@@ -1463,31 +1546,10 @@ def _deobfuscate_shell_word(word: str) -> str:
     return word
 
 
-def _iter_shell_command_starts(command: str):
+def _shell_command_starts(command: str) -> tuple[int, ...]:
     starts = [0]
-
-    def scan(start: int, end: int) -> None:
-        skip = -1
-        for kind, i, j, quote in _scan_shell(command, start, end, subst="uq", stop_unterminated=True,
-                                            comments=True):
-            if kind == "subst":
-                # Record a nested $(...)/backtick command start and scan its body.
-                inner = i + (1 if command[i] == "`" else 2)
-                starts.append(inner)
-                scan(inner, end if j is None else j - 1)
-            elif kind == "char" and quote is None and i != skip:
-                # `{` opens a brace group only as its own word (after whitespace or a separator): `${IFS}`
-                # is a parameter expansion and `-{delete,print}` a brace-expansion word, and a start
-                # marked inside either splits the word the flat patterns need to see intact.
-                if command[i] in "(;\n" or (command[i] == "{" and (i == 0 or command[i - 1].isspace()
-                                                                   or command[i - 1] in "(;&|)")):
-                    starts.append(i + 1)
-                elif command[i] in "&|":
-                    repeated = i + 1 < end and command[i + 1] == command[i]
-                    skip = i + 1 if repeated else skip
-                    starts.append(i + 1 + repeated)
-
-    scan(0, len(command))
+    _scan_command_starts_span(command, starts, 0, len(command))
+    out: list[int] = []
     seen = set()
     run_from = run_to = -1
     for start in starts:
@@ -1499,10 +1561,15 @@ def _iter_shell_command_starts(command: str):
         if start >= len(command) or start in seen or _is_shell_comment_start(command, start):
             continue
         seen.add(start)
-        yield start
+        out.append(start)
         _, end, word = _read_shell_word(command, start)
         if word in _SHELL_COMMAND_TRANSITIONS:
             starts.append(end)
+    return tuple(out)
+
+
+def _iter_shell_command_starts(command: str):
+    return iter(_parser_budget.memo_preserve_cost(_shell_command_starts, command))
 
 
 def _mark_command_starts(command: str, marker: str = "\n", skip=()) -> str:
@@ -1519,24 +1586,32 @@ def _mark_command_starts(command: str, marker: str = "\n", skip=()) -> str:
 
 def _iter_shell_command_word_spans(command: str):
     """Yield command-position words that may be executable names."""
-    from approval.detection.wrappers import _is_query_option
+    return iter(_parser_budget.memo_preserve_cost(_shell_command_word_spans, command))
+
+
+def _shell_command_word_spans(command: str) -> tuple[tuple[int, int, str], ...]:
+    from approval.detection.wrappers import _is_query_option  # health: allow PLC0415 -- wrappers imports patterns helpers to avoid module cycle
+    out: list[tuple[int, int, str]] = []
+    n = len(command)
     for pos in _iter_shell_command_starts(command):
         wrapper, positionals = None, 0
         options, skip_arg = True, False
-        while pos < len(command):
-            redirect = _SHELL_REDIRECTION_RE.match(command, _skip_shell_whitespace(command, pos))
+        while pos < n:
+            redirect = _SHELL_REDIRECTION_RE.match(command, _skip_ws(command, pos))
             if redirect:
-                _, pos, _ = _read_shell_word(command, redirect.end())
+                _, pos, _ = _read_shell_word_fast(command, redirect.end())
                 continue
-            word_start, word_end, word = _read_shell_word(command, pos)
+            word_start, word_end, word = _read_shell_word_fast(command, pos)
             if word_start == word_end:
                 break
             pos = word_end
-            deobfuscated = _deobfuscate_shell_word_for_detection(word)
-            name = os.path.basename(deobfuscated).lower()
             if skip_arg:
                 skip_arg = False
                 continue
+            if not positionals and _ENV_ASSIGNMENT_RE.fullmatch(word):
+                continue
+            deobfuscated = _deobfuscate_shell_word_for_detection(word)
+            name = (deobfuscated.rsplit("/", 1)[-1] if _POSIX_SEP else os.path.basename(deobfuscated)).lower()
             if wrapper and options and deobfuscated == "--":
                 options = False
                 continue
@@ -1556,28 +1631,18 @@ def _iter_shell_command_word_spans(command: str):
             if positionals:
                 positionals -= 1
                 continue
-            if _ENV_ASSIGNMENT_RE.fullmatch(word):
-                continue
-            yield (word_start, word_end, word)
+            out.append((word_start, word_end, word))
             if name not in _COMMAND_WRAPPER_WORDS:
                 break
             wrapper, options = name, True
             positionals = _COMMAND_WRAPPER_POSITIONAL_ARGS.get(name, 0)
+    return tuple(out)
 
 
 def _shell_command_segment(command: str, start: int) -> str:
     """Bound a candidate to its command, preserving quoted argument bytes. The ``&``/``|`` of a ``2>&1``,
     ``<&3``, ``>|`` or ``&>`` redirection is part of the command, not a separator."""
-    end = len(command)
-    redirect_end = -1  # end of an unquoted, unescaped `<`/`>` (a quoted or escaped one is a literal)
-    for kind, i, j, quote in _scan_shell(command, start, subst="uq", brace=True, comments=True):
-        if kind == "char" and quote is None and ((command[i] == "&" and (redirect_end == i or command.startswith(">", j))) or (command[i] == "|" and redirect_end == i and command[i - 1] == ">")):
-            continue
-        redirect_end = j if kind == "char" and quote is None and command[i] in "<>" else -1
-        if kind == "comment" or (kind == "char" and quote is None and command[i] in ";&|\n)`"):
-            end = i
-            break
-    return command[start:end].strip()
+    return _parser_budget.memo_preserve_cost(_shell_command_segment_fast, command, start)
 
 
 def _command_detection_variants(
@@ -1606,11 +1671,11 @@ def _single_command_detection_variants(
     # pairs, corrupting quote tracking (`echo "a\""` becomes an unterminated quote) so masking
     # afterwards could swallow a REAL unquoted newline separator. The raw command carries faithful quote state
     # once $'...' is rewritten as plain single quotes (`$'\''` otherwise desyncs every quote-aware scanner).
-    command = expand_ansi_c_quotes(command)
-    normalized = _normalize_command_for_detection(_mask_quoted_newlines(command))
+    command = _expand_ansi_c_cached(command)
+    normalized = _normalize_command_for_detection(_mask_quoted_newlines_cached(command))
     # Quote-aware grep parsing hides only structurally identified pattern operands; malformed or
     # ambiguous input stays byte-for-byte intact.
-    grep_safe, _ = _grep_safe_detection_variant(normalized)
+    grep_safe, _ = _parser_budget.memo_preserve_cost(_grep_safe_detection_variant, normalized)
     seen = {grep_safe}
     yield grep_safe
 
@@ -1627,14 +1692,14 @@ def _single_command_detection_variants(
     # See #69472.
     pending = [(normalized, eval_depth)]
     if re.search(r"(?:[A-Za-z]:|\\\\)[\\\\]", command) or re.search(r"[A-Za-z]:\\", command):
-        win_variant = _normalize_command_for_detection(_mask_quoted_newlines(command.replace("\\", "/")))
+        win_variant = _normalize_command_for_detection(_mask_quoted_newlines_cached(command.replace("\\", "/")))
         if fresh(win_variant):
             yield win_variant
             # Its payloads too: from the normalized text `pwsh -c "ls; ri -r C:\\"` loses the root's slash.
             pending.append((win_variant, eval_depth))
         # Its command starts (`a; rd /s /q C:\`): marked on the RAW command (faithful quote state), then flattened.
         marked_win = _normalize_command_for_detection(
-            _mark_command_starts(_mask_quoted_newlines(command), marker=" \n").replace("\\", "/"))
+            _mark_command_starts(_mask_quoted_newlines_cached(command), marker=" \n").replace("\\", "/"))
         if fresh(marked_win):
             yield marked_win
     # Program-bearing options are parsed in their owning command's context; surfacing only the payload lets the
@@ -1655,7 +1720,7 @@ def _single_command_detection_variants(
     # Payloads parsed from NORMALIZED text lost their escapes before their own quote expansion ran
     # (`bash -c "$'\\x72\\x6d' -rf /"` reached the patterns as `$'x72x6d'`). Parse the raw argument
     # too and treat it as new shell input; each payload is shorter than its source, so recursion ends.
-    for payload, payload_depth in _nested_payloads(_mask_quoted_newlines(command), eval_depth, capped):
+    for payload, payload_depth in _nested_payloads(_mask_quoted_newlines_cached(command), eval_depth, capped):
         if payload != command:
             for variant in _command_detection_variants(payload, payload_depth, capped, floors=floors):
                 if fresh(variant):
@@ -1663,7 +1728,7 @@ def _single_command_detection_variants(
     # Subshell `(cmd)` / brace-group `{ cmd; }` openers put `cmd` at a real command position the flat `_CMDPOS`
     # patterns can't see (adding `(`/`{` there would match quoted prose like `--title "(reboot)"`). Insert a newline
     # at each start the QUOTE-AWARE tokenizer found instead; this covers every `_CMDPOS` rule in one place.
-    marked = _mark_command_starts(grep_safe)
+    marked = _parser_budget.memo_preserve_cost(_mark_command_starts, grep_safe)
     if marked != grep_safe and fresh(marked):
         yield marked
     # Every variant above tracks quotes on NORMALIZED text, where `\"` has already become `"`. That
@@ -1671,16 +1736,24 @@ def _single_command_detection_variants(
     # quote, no start was marked, and the hardline floor let it through. Mark starts on the RAW
     # command (only quoted newlines masked), then normalize; the leading space keeps the marker
     # from being eaten as a `\<newline>` continuation when the preceding text ends in a backslash.
-    faithful = _normalize_command_for_detection(_mark_command_starts(_mask_quoted_newlines(command), marker=" \n"))
+    faithful = _normalize_command_for_detection(
+        _parser_budget.memo_preserve_cost(_mark_command_starts, _mask_quoted_newlines_cached(command), " \n")
+    )
     if fresh(faithful):
         yield faithful
     # An escaped separator is literal text inside its word (`git push -o ci\;skip -f`), but
     # normalization strips the backslash and leaves a real `;` that ends a segment-bounded match.
     # The same holds for an escaped space or quote inside an option value (`git -C my\\ repo push -f`).
     joined = _join_escaped_word_chars(command)
-    if joined != command and fresh(variant := _normalize_command_for_detection(_mask_quoted_newlines(joined))):
+    if joined != command and fresh(variant := _normalize_command_for_detection(_mask_quoted_newlines_cached(joined))):
         yield variant
-    yield from filter(fresh, [unquoted_word_variant(command, _iter_shell_command_word_spans, _normalize_command_for_detection, _mark_command_starts)])  # rm '-rf' X (#131539)
+    yield from filter(
+        fresh,
+        [_parser_budget.memo_preserve_cost(
+            unquoted_word_variant, command, _iter_shell_command_word_spans,
+            _normalize_command_for_detection, _mark_command_starts,
+        )],
+    )  # rm '-rf' X (#131539)
     # Quoting/escaping can spell an executable in pieces (r\m, r''m). Keep that deobfuscation scoped
     # to command words so arguments don't false-positive.
     # One variant with EVERY command word deobfuscated, not one full-length variant per word: a heredoc
@@ -1848,11 +1921,17 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
     patterns = DANGEROUS_PATTERNS_COMPILED if only is None else [
         (pattern_re, description) for pattern_re, description in DANGEROUS_PATTERNS_COMPILED if description in only
     ]
-    capped: list[str] = []
-    for command_variant in _command_detection_variants(command, capped=capped):
+    env_key = _variants_env_key()
+    capped_list: list[str] = []
+    for command_variant in _iter_variants_with_cache(
+        "dangerous", command, env_key, lambda capped: _command_detection_variants(command, capped=capped), capped_list,
+    ):
         command_lower = _lower_preserving_flags(command_variant)
+        prefilter_lower = command_variant.lower()
         masked_lower: str | None = None
         for pattern_re, description in patterns:
+            if not _prefilter_allows(description, prefilter_lower):
+                continue
             if description in _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS or description == _PS_PIPE_ALIAS_DESCRIPTION:
                 if masked_lower is None:
                     masked_lower = _lower_preserving_flags(
@@ -1870,7 +1949,7 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
                     yield description
             elif pattern_re.search(command_lower):
                 yield description
-    if capped and only is None:
+    if capped_list and only is None:
         yield _PARSER_LIMIT_DESCRIPTION
     if only is not None:
         # The variation-selector check is a content rule too, so the content-only scan keeps it.

@@ -20,9 +20,10 @@ from approval.detection import parser_budget as _parser_budget
 from approval.detection.env_split import _env_split_payload, _split_env_string
 from approval.detection.parser_budget import _scan_shell
 from approval.detection.patterns import (
-    _ENV_ASSIGNMENT_RE, _PARSER_LIMIT_DESCRIPTION, _command_parser_limit_exceeded, _deobfuscate_shell_word_for_detection,
-    _iter_shell_command_starts, _iter_shell_command_word_spans, _normalize_command_for_detection,
-    _read_shell_word, _shell_command_segment, _shell_segment_tokens,
+    _ENV_ASSIGNMENT_RE, _PARSER_LIMIT_DESCRIPTION, _command_parser_limit_exceeded,
+    _deobfuscate_shell_word_for_detection, _iter_shell_command_starts, _iter_shell_command_word_spans,
+    _normalize_command_for_detection, _read_shell_word, _shell_command_segment, _shell_segment_tokens,
+    _variants_env_key,
 )
 from approval.detection.wrappers import (
     _long_option, _option_kind, _short_bundle, _skip_redirects, _wrapper_prefix_end, hardline_detection_variants,
@@ -70,6 +71,10 @@ def _case_bodies_marked(variant: str) -> str:
     shared start finder does not mark. A ``)`` closing a subshell gains a harmless extra start."""
     if not _CASE_WORD_RE.search(variant):
         return variant
+    return _parser_budget.memo(_case_bodies_marked_uncached, variant)
+
+
+def _case_bodies_marked_uncached(variant: str) -> str:
     cuts = [j for kind, i, j, quote in _scan_shell(variant, subst="u", brace=True, comments=True)
             if kind == "char" and quote is None and variant[i] == ")"]
     bounds = [0, *cuts, len(variant)]
@@ -97,12 +102,16 @@ def _env_split_operand(tokens: list[str]) -> str | None:
     return None
 
 
+def _command_basename(word: str) -> str:
+    return _deobfuscate_shell_word_for_detection(word).replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
 def _unprojected_env_split_runs_sudo(variant: str, start: int, word: str) -> bool:
     """``env -S 'F=-S sudo ${F} id'``: env expands ``${NAME}`` in its split string, which the literal
     projection declines to evaluate. A sudo program word there may take its flags from the
     expansion, so it fails closed."""
 
-    if re.split(r"[\\/]", _deobfuscate_shell_word_for_detection(word))[-1].lower() != "env":
+    if _command_basename(word) != "env":
         return False
     tokens = _shell_segment_tokens(_shell_command_segment(variant, start), 0)
     if not tokens or _env_split_payload(tokens) is not None:
@@ -112,7 +121,7 @@ def _unprojected_env_split_runs_sudo(variant: str, start: int, word: str) -> boo
         return False
     # Split by env's own word rules (`sudo\\_-S` is two words) with each ${NAME} read as unset.
     words = [w for w in _split_env_string(_ENV_EXPANSION_RE.sub("", operand)) or () if not _ENV_ASSIGNMENT_RE.fullmatch(w)]
-    return bool(words) and re.split(r"[\\/]", _deobfuscate_shell_word_for_detection(words[0]))[-1].lower() in _SUDO_WORDS
+    return bool(words) and _command_basename(words[0]) in _SUDO_WORDS
 
 
 def _wrapper_chain_sudo_starts(variant: str):
@@ -124,18 +133,23 @@ def _wrapper_chain_sudo_starts(variant: str):
         _wrapper_prefix_end(variant, start, wrappers)
         for offset in wrappers:
             _, _, word = _read_shell_word(variant, offset)
-            if re.split(r"[\\/]", _deobfuscate_shell_word_for_detection(word))[-1].lower() in _SUDO_WORDS:
+            if _command_basename(word) in _SUDO_WORDS:
                 yield offset
 
 
 def _scan(command: str) -> tuple:
     if _command_parser_limit_exceeded(command):
         return (True, _PARSER_LIMIT_DESCRIPTION)
-    capped: list[str] = []
-    variants = itertools.chain((command,), hardline_detection_variants(command, capped=capped))
+    cached = _parser_budget.get_cached_variants("hardline", command, _variants_env_key())
+    if cached is not None:
+        hardline_variants, capped = cached[0], ([""] if cached[1] else [])
+    else:
+        capped = []
+        hardline_variants = hardline_detection_variants(command, capped=capped)
+    variants = itertools.chain((command,), hardline_variants)
     for variant in itertools.chain.from_iterable(dict.fromkeys((v, _case_bodies_marked(v))) for v in variants):
         for start, _, word in _iter_shell_command_word_spans(variant):
-            name = re.split(r"[\\/]", _deobfuscate_shell_word_for_detection(word))[-1].lower()
+            name = _command_basename(word)
             if name in _SUDO_WORDS and _sudo_requests_stdin(_shell_command_segment(variant, start)):
                 return (True, SUDO_STDIN_DESCRIPTION)
             if _unprojected_env_split_runs_sudo(variant, start, word):

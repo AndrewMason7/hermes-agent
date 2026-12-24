@@ -442,3 +442,35 @@ def test_a_shareable_first_holder_does_not_hide_two_exclusive_holders(home):
     findings = gm.duplicate_credential_lines([(name, cfg) for name in homes], homes)
 
     assert len(findings) == 1 and "Profiles 'alpha' and 'beta'" in findings[0]
+
+
+def test_clone_drops_inherited_room_link_url_but_preserves_other_gateway_keys(home):
+    """Cloning a profile with gateway.room_link_url must drop it so a multiplexed named profile
+    inherits the root listener's /p/<profile> mirror instead of returning 401 invalid_room_grant."""
+    (home / "config.yaml").write_text(
+        yaml.safe_dump({
+            "model": {"default": "gpt-5", "provider": "openai"},
+            "gateway": {"room_link_url": "https://mac.ts.net:8643", "timeout": 120},
+        }),
+        encoding="utf-8",
+    )
+
+    cloned = create_profile("macbot", clone_config=True, no_alias=True)
+    cloned_cfg = yaml.safe_load((cloned / "config.yaml").read_text(encoding="utf-8"))
+    assert cloned_cfg["gateway"] == {"timeout": 120}
+
+    # Source keeps its own room_link_url untouched.
+    source_cfg = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+    assert source_cfg["gateway"]["room_link_url"] == "https://mac.ts.net:8643"
+
+    # Empty gateway section is removed cleanly when room_link_url was its only entry.
+    (home / "config.yaml").write_text(
+        yaml.safe_dump({
+            "model": {"default": "gpt-5", "provider": "openai"},
+            "gateway": {"room_link_url": "https://mac.ts.net:8643"},
+        }),
+        encoding="utf-8",
+    )
+    cloned_only = create_profile("macbot2", clone_config=True, no_alias=True, clone_channels=True)
+    cloned_only_cfg = yaml.safe_load((cloned_only / "config.yaml").read_text(encoding="utf-8"))
+    assert "gateway" not in cloned_only_cfg

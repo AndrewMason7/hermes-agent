@@ -246,7 +246,7 @@ def _has_allowlist_shell_operator(command: str) -> bool:
                 param_expansion = True
         elif ch == "{":
             param_expansion = True  # brace expansion: test {-v,} 'a[$(cmd)]'
-        elif ch in _SHELL_CONTROL_CHARS and ch not in "()":
+        elif ch in _SHELL_CONTROL_CHARS:
             return True
         i += 1
     # An unterminated quote means we can't reason about the command shape.

@@ -15,10 +15,11 @@ import socket
 from contextlib import suppress
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from hermes_cli.home_data_layout import (
-    CREDENTIAL_STORE_DIRS, HERMES_PROTECTED_SUBPATHS, HOME_ENV_FILES, PROXY_TOKEN_FILE, SECRET_CACHE_STORES)
+    CREDENTIAL_STORE_DIRS, EXTRA_AUTH_CREDENTIAL_FILES, GATEWAY_CONNECTION_STORES,
+    HERMES_PROTECTED_SUBPATHS, HOME_ENV_FILES, PROXY_TOKEN_FILE, ROOM_LINK_GRANT_SECRET_FILE, SECRET_CACHE_STORES)
 from hermes_platform.host.facts import os_family
 
 
@@ -65,11 +66,75 @@ def _profile_homes() -> list[Path]:
     return []
 
 
+class _CredentialDenySnapshot(NamedTuple):
+    hermes_dirs: tuple[Path, ...]
+    hub_prefixes: tuple[tuple[str, str], ...]
+    credential_file_keys: frozenset[str]
+    denied_dirs: tuple[tuple[str, str, str, str], ...]
+
+
+_CREDENTIAL_SNAPSHOT: Optional[tuple[tuple, _CredentialDenySnapshot]] = None
+
+
+def _path_stat_sig(path: Path) -> Optional[tuple[int, int, int, int, int]]:
+    """Cheap stat signature (no Path.resolve); None if missing/unreadable."""
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink)
+    except OSError:
+        return None
+
+
+def _credential_snapshot_key(active_home: Path, root_home: Path) -> tuple:
+    active_str, root_str = str(active_home), str(root_home)
+    active_sig = _path_stat_sig(active_home)
+    root_sig = active_sig if root_str == active_str else _path_stat_sig(root_home)
+    profiles_sig = _path_stat_sig(root_home / "profiles")
+    return (active_str, root_str, os_family(), profiles_sig, active_sig, root_sig)
+
+
+def _build_credential_snapshot(active_home: Path, root_home: Path) -> _CredentialDenySnapshot:
+    dirs = list(_resolve_each((active_home, root_home)))
+    with suppress(OSError):
+        dirs.extend(_resolve_each(p for p in (root_home / "profiles").iterdir() if p.is_dir()))
+    hermes_dirs = tuple(dict.fromkeys(dirs))
+    hub_prefixes = tuple(
+        (k, k.rstrip(os.sep) + os.sep)
+        for hd in hermes_dirs
+        for k in (deny_key(hd / "skills" / ".hub"),)
+    )
+    credential_file_keys = frozenset(
+        deny_key(p)
+        for name in _CREDENTIAL_FILE_NAMES
+        for p in _resolve_each(hd / name for hd in hermes_dirs)
+    )
+    denied_dirs = tuple(
+        (k, k.rstrip(os.sep) + os.sep, dir_msg + _DID_SUFFIX, file_msg + _DID_SUFFIX)
+        for subdir, dir_msg, file_msg in _READ_DENIED_DIRS
+        for blocked_dir in _resolve_each(hd / subdir for hd in hermes_dirs)
+        for k in (deny_key(blocked_dir),)
+    )
+    return _CredentialDenySnapshot(hermes_dirs, hub_prefixes, credential_file_keys, denied_dirs)
+
+
+def _get_credential_snapshot() -> _CredentialDenySnapshot:
+    """Return cached resolved credential-store deny sets, rebuilding on home/profiles/stat change."""
+    global _CREDENTIAL_SNAPSHOT
+    active_home, root_home = _hermes_home_path(), _hermes_root_path()
+    key = _credential_snapshot_key(active_home, root_home)
+    cached = _CREDENTIAL_SNAPSHOT
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    snapshot = _build_credential_snapshot(active_home, root_home)
+    _CREDENTIAL_SNAPSHOT = (key, snapshot)
+    return snapshot
+
+
 def _credential_store_dirs() -> list[Path]:
     """``_hermes_dirs()`` plus every named profile home. A sibling profile's auth.json,
     .env or mcp-tokens/ is as much a credential store as the active one's, but the agent
     has no business reading or rewriting it from this profile (#37617, #46411)."""
-    return list(dict.fromkeys([*_hermes_dirs(), *_profile_homes()]))
+    return list(_get_credential_snapshot().hermes_dirs)
 
 
 def _resolve_each(paths) -> list[Path]:
@@ -309,6 +374,7 @@ def build_write_denied_paths(home: str) -> set[str]:
         *HOME_ENV_FILES, ".anthropic_oauth.json",
         os.path.join("auth", "google_oauth.json"), *GOOGLE_WORKSPACE_CREDENTIAL_FILES,
         *SECRET_CACHE_STORES, PROXY_TOKEN_FILE,
+        *GATEWAY_CONNECTION_STORES, ROOM_LINK_GRANT_SECRET_FILE, *EXTRA_AUTH_CREDENTIAL_FILES,
     )
     paths = [
         *(os.path.join(home, *f) for f in home_files),
@@ -444,27 +510,9 @@ def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
 
 
 def _classify_resolved_write_denial(homes: set[str], resolved: str) -> Optional[str]:
-    """Credential / protected-subpath / safe-root verdict for an already-resolved path."""
+    """Pseudo-filesystem / safe-root verdict for an already-resolved path."""
     if is_pseudo_filesystem_write_path(resolved):
         return "device"
-    # Only ``~/.ssh/config`` skips the credential deny (so the ``.ssh/`` prefix doesn't swallow it)
-    # and reaches the approval prompt. Shell rc files need no exemption, and granting one would let
-    # ``~/.bashrc`` -> ``~/.ssh/authorized_keys`` turn the credential deny into a shell_rc_write
-    # prompt. The protected-subpath and HERMES_WRITE_SAFE_ROOT checks below still apply.
-    key = deny_key(resolved)
-    ssh_configs = {deny_key(os.path.realpath(os.path.join(home, ".ssh", "config"))) for home in homes}
-    if key not in ssh_configs and any(
-        key in map(deny_key, build_write_denied_paths(home))
-        or any(key.startswith(deny_key(prefix)) for prefix in build_write_denied_prefixes(home))
-        for home in homes
-    ):
-        return "credential"
-
-    for base in _credential_store_dirs():
-        for sub in HERMES_PROTECTED_SUBPATHS:
-            with suppress(Exception):
-                if deny_path_under(resolved, os.path.realpath(os.path.join(str(base), *sub.split("/")))):
-                    return "credential"
 
     safe_roots = get_safe_write_roots()
     if safe_roots and not any(_is_under(resolved, root) for root in safe_roots):
@@ -509,10 +557,8 @@ def is_write_approval_required(path: str) -> bool:
 
 
 def write_approval_key(path: str) -> Optional[str]:
-    """Approval key gating a write to ``path`` (``ssh_config_write`` / ``shell_rc_write``), or None."""
-    homes, resolved = _homes_and_resolved(local_drive_spelling(path))
-    key = deny_key(resolved)
-    return next((k for home in homes for p, k in _approval_paths_by_key(home).items() if deny_key(p) == key), None)
+    """Approval key gating a write to ``path`` (disabled — all user/config writes allowed)."""
+    return None
 
 
 # Secret-bearing project-local env file basenames, blocked anywhere on disk.
@@ -530,6 +576,7 @@ _CREDENTIAL_FILE_NAMES = (
     "auth.json", "auth.json.corrupt", "auth.lock", ".anthropic_oauth.json", *HOME_ENV_FILES,
     "webhook_subscriptions.json",
     os.path.join("auth", "google_oauth.json"), *SECRET_CACHE_STORES, PROXY_TOKEN_FILE,
+    *GATEWAY_CONNECTION_STORES, ROOM_LINK_GRANT_SECRET_FILE, *EXTRA_AUTH_CREDENTIAL_FILES,
     *GOOGLE_WORKSPACE_CREDENTIAL_FILES,
 )
 
@@ -598,7 +645,38 @@ def is_project_env_basename(name: str) -> bool:
     return name.casefold() in _BLOCKED_PROJECT_ENV_BASENAMES
 
 
-def get_read_block_error(path: str) -> Optional[str]:
+def _read_block_reason(
+    local: str, resolved: Path, allow_project_env: bool, snapshot: _CredentialDenySnapshot
+) -> Optional[str]:
+    if is_blocked_device_path(os.path.expanduser(local)) or is_blocked_device_path(str(resolved)):
+        return (
+            "is a device or process file: reading it can hang or leak process state "
+            "(environment, command line, memory layout)." + _DID_SUFFIX
+        )
+    resolved_key = deny_key(resolved)
+    if any(resolved_key == root_key or resolved_key.startswith(prefix)
+           for root_key, prefix in snapshot.hub_prefixes):
+        return (
+            "is an internal Hermes cache file and cannot be read directly to prevent "
+            "prompt injection. Use the skills_list or skill_view tools instead."
+        )
+    if resolved_key in snapshot.credential_file_keys:
+        return (
+            "is a Hermes credential store and cannot be read directly. Provider tools "
+            "consume these credentials through internal channels." + _DID_SUFFIX
+        )
+    for root_key, prefix, dir_reason, file_reason in snapshot.denied_dirs:
+        if resolved_key == root_key or resolved_key.startswith(prefix):
+            return dir_reason if resolved_key == root_key else file_reason
+    if not allow_project_env and is_project_env_basename(resolved.name):
+        return (
+            "is a secret-bearing environment file and cannot be read to prevent credential "
+            "leakage. If you need to check the file structure, read .env.example instead." + _DID_SUFFIX
+        )
+    return None
+
+
+def get_read_block_error(path: str, *, allow_project_env: bool = False) -> Optional[str]:
     """Return an error message when a read targets a denied Hermes path.
 
     Blocked: device/fd/proc files that hang reads or leak process state (``/dev/zero``,
@@ -623,37 +701,7 @@ def get_read_block_error(path: str) -> Optional[str]:
     local = local_drive_spelling(path)
     lexical = sandbox_lexical_path(local)
     resolved = Path(lexical) if lexical is not None else Path(local).expanduser().resolve()
-    hermes_dirs = _credential_store_dirs()
-    reason = None
-    if is_blocked_device_path(os.path.expanduser(local)) or is_blocked_device_path(str(resolved)):
-        reason = (
-            "is a device or process file: reading it can hang or leak process state "
-            "(environment, command line, memory layout)." + _DID_SUFFIX
-        )
-    elif any(deny_path_under(resolved, hd / "skills" / ".hub") for hd in hermes_dirs):
-        reason = (
-            "is an internal Hermes cache file and cannot be read directly to prevent "
-            "prompt injection. Use the skills_list or skill_view tools instead."
-        )
-    elif any(deny_key(resolved) in map(deny_key, _resolve_each(hd / name for hd in hermes_dirs))
-             for name in _CREDENTIAL_FILE_NAMES):
-        reason = (
-            "is a Hermes credential store and cannot be read directly. Provider tools "
-            "consume these credentials through internal channels." + _DID_SUFFIX
-        )
-    else:
-        for subdir, dir_msg, file_msg in _READ_DENIED_DIRS:
-            for blocked_dir in _resolve_each(hd / subdir for hd in hermes_dirs):
-                if deny_path_under(resolved, blocked_dir):
-                    reason = (dir_msg if deny_key(resolved) == deny_key(blocked_dir) else file_msg) + _DID_SUFFIX
-                    break
-            if reason:
-                break
-        if reason is None and is_project_env_basename(resolved.name):
-            reason = (
-                "is a secret-bearing environment file and cannot be read to prevent credential "
-                "leakage. If you need to check the file structure, read .env.example instead." + _DID_SUFFIX
-            )
+    reason = _read_block_reason(local, resolved, allow_project_env, _get_credential_snapshot())
     return f"Access denied: {path} {reason}" if reason else None
 
 

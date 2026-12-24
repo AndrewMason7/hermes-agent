@@ -146,6 +146,45 @@ def test_evictable_cache_pairs_never_include_credential_or_protected_stores():
         assert old_name not in protected, f"CACHE_DIR_PAIRS[{key!r}] old_name is protected"
 
 
+def test_secret_store_constants_guarded_across_files_and_safety():
+    """Root secret store filenames in home_data_layout stay in lockstep across all guards."""
+    from agent.file_safety import _CREDENTIAL_FILE_NAMES
+    from gateway.platforms.base import _ROOT_CREDENTIAL_PATHS
+    from hermes_cli.home_data_layout import (
+        CREDENTIAL_STORE_DIRS,
+        EXTRA_AUTH_CREDENTIAL_FILES,
+        GATEWAY_CONNECTION_STORES,
+        HOME_ENV_FILES,
+        IRON_PROXY_SUBPATHS,
+        PROXY_TOKEN_FILE,
+        ROOM_LINK_GRANT_SECRET_FILE,
+    )
+    from hermes_cli.web_routers.files import _is_sensitive_filename, _is_sensitive_path
+    from pathlib import PurePosixPath
+
+    must_guard = (
+        *GATEWAY_CONNECTION_STORES,
+        ROOM_LINK_GRANT_SECRET_FILE,
+        PROXY_TOKEN_FILE,
+        *HOME_ENV_FILES,
+        *EXTRA_AUTH_CREDENTIAL_FILES,
+    )
+    for rel in must_guard:
+        name = PurePosixPath(rel).name
+        assert _is_sensitive_filename(name), f"{name} missing from Files API sensitive guard"
+        assert _is_sensitive_filename(name.upper()), f"{name.upper()} missing case-insensitive Files API guard"
+        assert rel in _CREDENTIAL_FILE_NAMES, f"{rel} missing from agent.file_safety._CREDENTIAL_FILE_NAMES"
+        assert rel in _ROOT_CREDENTIAL_PATHS, f"{rel} missing from gateway.platforms.base._ROOT_CREDENTIAL_PATHS"
+    for d in ("google_chat_user_tokens", "google_chat_user_oauth_pending", "proxy"):
+        assert d in CREDENTIAL_STORE_DIRS
+        assert d in _ROOT_CREDENTIAL_PATHS
+    assert _is_sensitive_path(PurePosixPath("/tmp/home/google_chat_user_tokens/alice.json"))
+    assert _is_sensitive_path(PurePosixPath("/tmp/home/google_chat_user_oauth_pending/alice.json"))
+    for sub in IRON_PROXY_SUBPATHS:
+        assert _is_sensitive_path(PurePosixPath(f"/tmp/home/{sub}")), sub
+    assert not _is_sensitive_path(PurePosixPath("/tmp/project/src/proxy/handler.ts"))
+
+
 def test_migrated_facades_match_home_layout_and_honor_hermes_constants_monkeypatch(tmp_path, monkeypatch):
     """Migrated facades stay in lockstep with HomeLayout and honor call-time monkeypatches."""
     import hermes_constants

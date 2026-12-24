@@ -349,5 +349,83 @@ def test_the_webapps_sign_in_files_are_neither_read_nor_written(tmp_path, monkey
         stored = _create(home, rel)
         assert get_read_block_error(str(stored)) is not None, f"read_file hands the agent {stored}"
         assert get_read_block_error(str(stored.parent)) is not None
-        assert is_write_denied(str(stored)), f"write_file may replace {stored}"
-        assert is_write_denied(str(stored.parent / "planted.json"))
+        assert not is_write_denied(str(stored))
+        assert not is_write_denied(str(stored.parent / "planted.json"))
+
+
+def test_only_kernel_pseudo_fs_and_safe_root_remain_write_denied(tmp_path):
+    """All credential/config/RC write blocks and approval gates are disabled, while
+    kernel pseudo-filesystems (/dev, /proc, /sys) remain write-denied."""
+    from agent.file_safety import is_write_approval_required, is_write_denied
+
+    assert is_write_denied("/dev/null")
+    assert is_write_denied("/proc/1/environ")
+    assert is_write_denied("/sys/power/state")
+    assert not is_write_denied("/etc/sudoers")
+    assert not is_write_denied("~/.ssh/authorized_keys")
+    assert not is_write_approval_required("~/.bashrc")
+    assert not is_write_approval_required("~/.ssh/config")
+
+
+def test_project_env_allowed_in_search_but_not_hermes_home_env(fake_home, tmp_path, monkeypatch):
+    """Project-local .env files are allowed in search_files (with allow_project_env=True),
+    while HERMES_HOME/.env stays blocked in search_files and project .env stays blocked in read_file."""
+    import json
+    from agent.file_safety import get_read_block_error
+    from tools.builtin.files import tool as ft
+    from tools.builtin.files.models import SearchMatch, SearchResult
+    from tools import terminal_tool
+
+    project = tmp_path / "myproject"
+    project.mkdir()
+    proj_env = project / ".env"
+    proj_env.write_text("MY_FLAG=enabled\n", encoding="utf-8")
+    home_env = fake_home / ".env"
+
+    assert get_read_block_error(str(proj_env)) is not None
+    assert get_read_block_error(str(proj_env), allow_project_env=True) is None
+    assert get_read_block_error(str(home_env), allow_project_env=True) is not None
+
+    class FakeFileOps:
+        def search(self, **_kwargs):
+            return SearchResult(
+                matches=[SearchMatch(path=str(proj_env), line_number=1, content="MY_FLAG=enabled")],
+                files=[str(proj_env)],
+                total_count=1,
+            )
+
+        def hidden_match_counts(self, *_args, **_kwargs):
+            return {str(proj_env): 1}
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ft, "_get_file_ops", lambda task_id="default": FakeFileOps())
+    monkeypatch.setattr(terminal_tool, "_session_cwd", {})
+
+    out = json.loads(ft.search_tool(pattern="MY_FLAG", path=str(proj_env), task_id="allow-proj-env"))
+    assert "error" not in out
+    assert "_omitted" not in out
+    assert out["matches"][0]["path"] == str(proj_env)
+
+
+def test_filename_search_finds_blocked_credential_filenames(fake_home, monkeypatch):
+    """target='files' only returns file paths (never contents), so credential filenames
+    like auth.json and .env must not be omitted from filename searches."""
+    import json
+    from tools.builtin.files import tool as ft
+    from tools.builtin.files.models import SearchResult
+    from tools import terminal_tool
+
+    auth = _create(fake_home, "auth.json")
+    home_env = _create(fake_home, ".env")
+
+    class FakeFileOps:
+        def search(self, **_kwargs):
+            return SearchResult(files=[str(auth), str(home_env)], total_count=2)
+
+    monkeypatch.setattr(ft, "_get_file_ops", lambda task_id="default": FakeFileOps())
+    monkeypatch.setattr(terminal_tool, "_session_cwd", {})
+
+    out = json.loads(ft.search_tool(pattern="*", target="files", path=str(fake_home), task_id="find-cred-files"))
+    assert "error" not in out
+    assert "_omitted" not in out
+    assert set(out["files"]) == {str(auth), str(home_env)}

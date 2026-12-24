@@ -1,6 +1,7 @@
 """Machine-specific state excluded from portable home transfers."""
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -42,6 +43,25 @@ SECRET_CACHE_STORES = (*SECRET_CACHE_FILES, *LEGACY_SECRET_CACHE_PATHS)
 # `hermes proxy start`'s caller token and the ``.proxy_token.<random>.tmp`` file it stages beside it
 # (hermes_cli.proxy.cli). Valid only for the proxy that wrote it, so a backup neither archives nor restores them.
 PROXY_TOKEN_FILE = "proxy_token"
+# Machine-wide saved-gateways registry and OAuth sign-ins (hermes_cli.gateway_connections),
+# with their .lock dir and .corrupt-<ms> sidecars: plaintext session tokens and OAuth secrets.
+GATEWAY_CONNECTION_STORES = ("gateway-connections.json", "gateway-connection-tokens.json")
+GATEWAY_CONNECTION_STORE_RE = re.compile(r"gateway-connection(?:s|-tokens)\.json(?:\..+)?")
+# 32-byte restart-scoped HMAC/signing secret for gateway RoomLink grants (gateway.hosted_room_peer).
+ROOM_LINK_GRANT_SECRET_FILE = ".room-link-grant-secret"
+# Additional OAuth/auth/token stores kept under a profile/install root (nous_auth, Slack, Google Chat, iron_proxy).
+EXTRA_AUTH_CREDENTIAL_FILES = (
+    "nous_auth.json",
+    "shared/nous_auth.json",
+    "slack_tokens.json",
+    "google_chat_user_token.json",
+    "google_chat_user_client_secret.json",
+    "google_chat_user_oauth_pending.json",
+    "proxy/management.token",
+)
+# Iron-proxy token/config subpaths matched as two-part sequences on remote SSH workspaces where a bare
+# ``proxy`` component cannot be home-anchored without hiding ordinary project ``src/proxy/`` folders.
+IRON_PROXY_SUBPATHS = ("proxy/proxy.yaml", "proxy/mappings.json", "proxy/iron-proxy.nonce")
 # The home's dotenv files: provider secrets, and the 1Password service-account token that
 # load_hermes_dotenv() bootstraps from (it resolves every op:// reference the account can read).
 HOME_ENV_FILES = (".env", ".op.env")
@@ -50,6 +70,8 @@ HOME_ENV_FILES = (".env", ".op.env")
 CREDENTIAL_STORE_DIRS = (
     "mcp-tokens", "vault", "pairing", "platforms/pairing",
     "whatsapp/session", "platforms/whatsapp/session", "matrix/store", "platforms/matrix/store",
+    "google_chat_user_tokens", "google_chat_user_oauth_pending",
+    "proxy",  # iron-proxy CA private key (ca.key) + management/proxy tokens (home-anchored in files.py)
     "backend_migration",  # a backend migration's backups: the copy of .env, a hand-started backend's environment
 )
 # Home subpaths the agent must not rewrite with generic file tools or destroy from the shell without a

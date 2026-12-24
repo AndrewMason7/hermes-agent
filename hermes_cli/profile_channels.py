@@ -431,6 +431,42 @@ def strip_channel_config(config_path: Path, index: Optional[ChannelKeyIndex] = N
     return [".".join(path) for path in paths]
 
 
+def strip_cloned_room_link_url(config_path: Path) -> bool:
+    """Remove inherited ``gateway.room_link_url`` from a cloned profile's ``config.yaml``.
+
+    A named profile carrying the source's bare URL advertises it verbatim instead of the
+    multiplexed listener's ``/p/<profile>`` mirror, causing room-grant verification to fail
+    with ``401 invalid_room_grant``. Returns True when the key was removed.
+    """
+    from hermes_cli.config_backend import config_exists
+    if not config_exists(config_path):
+        return False
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    raw = read_user_config_raw(config_path)
+    gateway = raw.get("gateway")
+    if not isinstance(gateway, dict) or "room_link_url" not in gateway:
+        return False
+    gateway.pop("room_link_url")
+    if not gateway:
+        raw.pop("gateway")
+    atomic_config_replace(config_path, raw)
+    return True
+
+
+def apply_clone_settings_strips(
+    staging: Path, canon: str, *, source_dir: Path, clone_channels: bool, clone_all: bool,
+) -> None:
+    """Strip cloned channel credentials (when not opting in) and inherited ``gateway.room_link_url``."""
+    import logging
+    log = logging.getLogger("hermes_cli.profiles")
+    if not clone_channels:
+        stripped = strip_channel_settings(staging, include_state=clone_all, source_dir=source_dir)
+        if stripped:
+            log.info("profile %s: cloned without messaging channels %s", canon, stripped)
+    if strip_cloned_room_link_url(staging / "config.yaml"):
+        log.info("profile %s: dropped inherited gateway.room_link_url on clone", canon)
+
+
 def channel_state_entries(root: Path, index: Optional[ChannelKeyIndex] = None) -> list[Path]:
     """Root entries of a profile that hold per-bot runtime identity: pairing approvals and the
     WhatsApp device session (``platforms/`` + legacy dirs), the gateway's per-platform ledgers,
