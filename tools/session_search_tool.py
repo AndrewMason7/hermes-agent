@@ -349,6 +349,59 @@ def _content_text(content: Any) -> str:
     return "" if content is None else str(content)
 
 
+_OPAQUE_TOOL_CALL_KEYS = frozenset({"extra_content", "thought_signature"})
+_OPAQUE_TOOL_CALL_FN_KEYS = frozenset({"thought_signature"})
+
+
+def _strip_tool_call_transport(tool_calls: Any) -> Any:
+    """Drop opaque provider replay fields (e.g. Gemini ``thought_signature``) from stored tool calls."""
+    if not isinstance(tool_calls, (list, tuple)):
+        return tool_calls
+    out = []
+    for call in tool_calls:
+        if not isinstance(call, dict):
+            out.append(call)
+            continue
+        cleaned = {k: v for k, v in call.items() if k not in _OPAQUE_TOOL_CALL_KEYS}
+        fn = cleaned.get("function")
+        if isinstance(fn, dict):
+            fn_clean = {k: v for k, v in fn.items() if k not in _OPAQUE_TOOL_CALL_FN_KEYS}
+            if len(fn_clean) != len(fn):
+                cleaned["function"] = fn_clean
+        out.append(cleaned)
+    return out
+
+
+def _truncate_content(content: Any, max_content_len: Optional[int]) -> tuple[Any, bool, int]:
+    """Bound text length of ``str`` or multimodal part-list content."""
+    if not max_content_len:
+        return content, False, 0
+    if isinstance(content, str):
+        if len(content) > max_content_len:
+            return content[:max_content_len] + "…", True, len(content)
+        return content, False, 0
+    if isinstance(content, list):
+        total = sum(len(p["text"]) for p in content if isinstance(p, dict) and isinstance(p.get("text"), str))
+        if total <= max_content_len:
+            return content, False, 0
+        remaining, out = max_content_len, []
+        for part in content:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                text = part["text"]
+                if remaining <= 0:
+                    out.append({**part, "text": ""})
+                elif len(text) > remaining:
+                    out.append({**part, "text": text[:remaining] + "…"})
+                    remaining = 0
+                else:
+                    out.append(part)
+                    remaining -= len(text)
+            else:
+                out.append(part)
+        return out, True, total
+    return content, False, 0
+
+
 def _slim_tool_calls(tool_calls: Any, cap: int) -> Any:
     """Each call's ``function.arguments`` cut to *cap* chars, keeping the stored call shape. Runs after
     redaction, so a cut can never split a secret the redactor would otherwise have matched."""
@@ -385,6 +438,8 @@ def _shape_message(m: TranscriptRow | MessageRecord, anchor_id: Optional[int] = 
     if isinstance(stored, list) and stored:
         entry[DATA_USE] = [r for r in stored if isinstance(r, str)]
     entry.update({k: getattr(m, k) for k in ("tool_name", "tool_calls", "tool_call_id") if getattr(m, k)})
+    if entry.get("tool_calls"):
+        entry["tool_calls"] = _strip_tool_call_transport(entry["tool_calls"])
     if derived and entry.get("tool_calls"):
         entry["tool_calls"] = _redact_tool_calls(entry["tool_calls"])
     is_anchor = anchor_id is not None and m.id == anchor_id
@@ -394,9 +449,9 @@ def _shape_message(m: TranscriptRow | MessageRecord, anchor_id: Optional[int] = 
             entry["tool_calls"] = _slim_tool_calls(entry["tool_calls"], cap)
     if is_anchor:
         entry["anchor"] = True
-    if max_content_len and isinstance(content, str) and len(content) > max_content_len:
-        entry.update(content=content[:max_content_len] + "…", content_truncated=True,
-                     original_content_chars=len(content))
+    content, truncated, orig_chars = _truncate_content(content, max_content_len)
+    if truncated:
+        entry.update(content=content, content_truncated=True, original_content_chars=orig_chars)
     return {k: v for k, v in entry.items() if v is not None or k == "content"}
 
 
@@ -574,6 +629,7 @@ def _derived_snippet(fts_snippet: Any, anchor: Optional[MessageRecord]) -> str:
     sources = [_content_text(_redact_derived_value(anchor.content))]
     calls = anchor.tool_calls
     if calls:
+        calls = _strip_tool_call_transport(calls)
         calls = _redact_tool_calls(calls)
         sources.append(calls if isinstance(calls, str) else json.dumps(calls, ensure_ascii=False))
     # LIKE-fallback snippets carry no markers: locate by their leading text instead.
@@ -885,10 +941,12 @@ def _read_session(persistence, session_id: str, head: int = 20, tail: int = 10, 
     if err:
         return err
     shaped = [_shape_message(m, max_content_len=_READ_MAX_CONTENT) for m in rows]
+    head, tail = max(0, head), max(0, tail)
     total, truncated = len(shaped), len(shaped) > head + tail
+    visible = ((shaped[:head] if head else []) + (shaped[-tail:] if tail else [])) if truncated else shaped
     return _ok(mode="read", session_id=session_id, link=_session_link(session_id, link_profile),
                session_meta=_session_meta_block(meta), message_count=total, truncated=truncated,
-               messages=shaped[:head] + shaped[-tail:] if truncated else shaped,
+               messages=visible,
                **({"message": (f"Session has {total} messages; showing first {head} + last {tail}. "
                                "Pass around_message_id (any id above) to scroll the middle.")} if truncated else {}))
 
@@ -995,6 +1053,8 @@ def _snap_to_nearest(persistence, session_id: str, anchor: int, window: int, cur
 def _scroll(persistence, session_id: str, around_message_id: int, window: int = 5,
             current_session_id: str | None = None, scope: Optional[SenderScope] = None) -> str:
     """Scroll shape: a window centered on an anchor (no FTS5, no bookends)."""
+    if isinstance(around_message_id, bool):
+        return tool_error("scroll requires integer around_message_id", success=False)
     try:
         around_message_id = int(around_message_id)
     except (TypeError, ValueError):
@@ -1071,7 +1131,7 @@ def _dispatch(query, role_filter, limit, persistence, current_session_id, sessio
     except ValueError as e:
         return tool_error(str(e), success=False)
     sort_norm = sort_norm if sort_norm in ("newest", "oldest") else None
-    roles = ([r.strip() for r in role_filter.split(",") if r.strip()] or None) if isinstance(role_filter, str) else None
+    roles = ([r.strip().lower() for r in role_filter.split(",") if r.strip()] or None) if isinstance(role_filter, str) else None
     detail = "full" if isinstance(detail, str) and detail.strip().lower() == "full" else "adaptive"
     if sid:
         return _search_session(persistence, sid, query.strip(), roles, limit, sort_norm, detail, current_session_id,
@@ -1098,6 +1158,7 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
         emb_profile, _, emb_id = session_id.partition("/")
         if emb_id:
             session_id = emb_id
+            emb_profile = emb_profile.removeprefix("@session:")
             if emb_profile and (profile is None or not str(profile).strip()):
                 profile = emb_profile
     handles = ExitStack()

@@ -176,3 +176,120 @@ def test_lower_ranked_compact_results_are_redacted(tmp_path, monkeypatch):
         assert ">>>rankneedle<<<" in hit["snippet"]
     blob = _dump(results)
     assert SECRET_BODY not in blob and SK_TAIL not in blob and IMAGE_URL not in blob
+
+
+def test_opaque_thought_signature_stripped_from_all_shapes(tmp_path):
+    """Gemini extra_content / function.thought_signature blobs are stripped from recall output and snippets."""
+    sig = "SIG_NEEDLE_" + "A" * 4000
+    fn_sig = "FN_SIG_" + "B" * 2000
+    db = storage_handle(tmp_path)
+    seed_session(db, "s_sig", "cli")
+    seed_messages(db, "s_sig", {"role": "user", "content": "run signeedle check"})
+    seed_messages(db, "s_sig", {
+        "role": "assistant",
+        "content": "signeedle done",
+        "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "extra_content": {"google": {"thought_signature": sig}},
+            "function": {
+                "name": "terminal",
+                "arguments": json.dumps({"command": "echo signeedle"}),
+                "thought_signature": fn_sig,
+            },
+        }],
+    })
+    msgs = db.messages.read_transcript("s_sig")
+    anchor_id = msgs[1].id
+
+    # Discovery (full & compact), snippet, scroll (uncapped anchor), and read must all strip opaque signatures.
+    for detail in ("adaptive", "full"):
+        disc = _search(db, query="signeedle", detail=detail)
+        blob = _dump(disc)
+        assert sig not in blob and fn_sig not in blob and "extra_content" not in blob and "thought_signature" not in blob
+        assert "terminal" in blob and "echo signeedle" in blob
+
+    sig_query = _search(db, query="SIG_NEEDLE", role_filter="assistant")
+    assert sig not in _dump(sig_query) and "thought_signature" not in _dump(sig_query)
+
+    scroll = _search(db, session_id="s_sig", around_message_id=anchor_id, window=1)
+    scroll_blob = _dump(scroll)
+    assert sig not in scroll_blob and fn_sig not in scroll_blob and "extra_content" not in scroll_blob
+    assert any(m.get("anchor") and m["tool_calls"][0]["function"]["name"] == "terminal" for m in scroll["messages"])
+
+    read = _search(db, session_id="s_sig")
+    read_blob = _dump(read)
+    assert sig not in read_blob and fn_sig not in read_blob and "extra_content" not in read_blob
+    assert read["messages"][1]["tool_calls"][0]["id"] == "call_1"
+
+
+def test_multimodal_content_respects_max_content_len():
+    from types import SimpleNamespace
+    from tools.session_search_tool import _shape_message
+
+    long_text = "x" * 250
+    row = SimpleNamespace(
+        id=1, role="user", timestamp=1700000000, display_metadata=None,
+        tool_name=None, tool_calls=None, tool_call_id=None,
+        content=[{"type": "text", "text": long_text}, {"type": "text", "text": "tail"}],
+    )
+    shaped = _shape_message(row, max_content_len=50)
+    assert shaped["content_truncated"] is True
+    assert shaped["original_content_chars"] == len(long_text) + 4
+    assert shaped["content"][0]["text"] == "x" * 50 + "…"
+    assert shaped["content"][1]["text"] == ""
+
+
+def test_read_session_zero_head_or_tail(tmp_path):
+    from tools.session_search_tool import _read_session
+
+    db = storage_handle(tmp_path)
+    seed_session(db, "s_slice", "cli")
+    seed_messages(db, "s_slice", *({"role": "user", "content": f"m{i}"} for i in range(6)))
+
+    head_only = json.loads(_read_session(db, "s_slice", head=2, tail=0))
+    assert [m["content"] for m in head_only["messages"]] == ["m0", "m1"]
+    tail_only = json.loads(_read_session(db, "s_slice", head=0, tail=2))
+    assert [m["content"] for m in tail_only["messages"]] == ["m4", "m5"]
+    neither = json.loads(_read_session(db, "s_slice", head=0, tail=0))
+    assert neither["messages"] == [] and neither["truncated"] is True
+
+
+def test_scroll_rejects_bool_anchor(tmp_path):
+    db = storage_handle(tmp_path)
+    seed_session(db, "s_bool", "cli")
+    seed_messages(db, "s_bool", {"role": "user", "content": "hi"})
+    out = _search(db, session_id="s_bool", around_message_id=True)
+    assert out["success"] is False
+    assert "integer" in out["error"]
+
+
+def test_role_filter_is_case_insensitive(tmp_path):
+    db = storage_handle(tmp_path)
+    seed_session(db, "s_role", "cli")
+    seed_messages(db, "s_role", {"role": "user", "content": "roleneedle from user"})
+    seed_messages(db, "s_role", {"role": "assistant", "content": "roleneedle from assistant"})
+    out = _search(db, query="roleneedle", role_filter="USER")
+    assert out["success"] is True and out["count"] == 1
+    assert out["results"][0]["matched_role"] == "user"
+
+
+def test_session_link_prefix_autosplits(tmp_path, monkeypatch):
+    from hermes_cli import profiles as profiles_mod
+
+    other_home = tmp_path / "other_profile"
+    other_home.mkdir()
+    other = storage_handle(other_home)
+    seed_session(other, "s_linked", "cli")
+    seed_messages(other, "s_linked", {"role": "user", "content": "via @session link"})
+
+    monkeypatch.setattr(profiles_mod, "get_profile_dir", lambda name: other_home if name == "work" else tmp_path)
+    monkeypatch.setattr(profiles_mod, "profile_exists", lambda name: name == "work")
+    monkeypatch.setattr(profiles_mod, "validate_profile_name", lambda name: None)
+    monkeypatch.setattr(profiles_mod, "normalize_profile_name", lambda name: name.strip().lower())
+    monkeypatch.setattr("tools.session_search_tool._cross_profile_reads_confined", lambda: False)
+
+    out = json.loads(session_search(session_id="@session:work/s_linked"))
+    assert out["success"] is True
+    assert out["session_id"] == "s_linked"
+    assert out["messages"][0]["content"] == "via @session link"
