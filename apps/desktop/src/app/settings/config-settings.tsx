@@ -115,6 +115,7 @@ export function ConfigSettings({
   subpage,
   agentModel,
   agentLayout,
+  embedded,
   onConfigSaved,
   onMainModelChanged,
   importInputRef
@@ -134,6 +135,7 @@ export function ConfigSettings({
       activeSectionId={activeSectionId}
       agentLayout={agentLayout}
       agentModel={agentModel}
+      embedded={embedded}
       importInputRef={importInputRef}
       key={JSON.stringify([connectionId, scopeProfile ?? '__active__'])}
       onConfigSaved={onConfigSaved}
@@ -149,6 +151,8 @@ interface ConfigSettingsProps {
   /** Undefined preserves the full section for existing embedded consumers. */
   agentModel?: boolean
   agentLayout?: boolean
+  /** Render only the section cards without page chrome, tabs, or profile scope bar. */
+  embedded?: boolean
   subpage?: string
   onConfigSaved?: () => void
   onMainModelChanged?: (provider: string, model: string) => void
@@ -485,6 +489,7 @@ function ConfigSettingsInner({
   subpage,
   agentModel,
   agentLayout,
+  embedded,
   onConfigSaved,
   onMainModelChanged,
   importInputRef,
@@ -831,7 +836,10 @@ function ConfigSettingsInner({
   })
   // Keep the model controller and pending MoA saves at a stable position when
   // selecting siblings or returning to the first page through the parent.
-  const renderPage = (children: ReactNode, defaultsExtra?: ReactNode) => (
+  const renderPage = (children: ReactNode, defaultsExtra?: ReactNode) =>
+    embedded ? (
+      <>{children}</>
+    ) : (
     <SettingsContent>
       <SettingsProfileScope badgeForProfile={modelBadgeForProfile} className="mb-5" />
       <ModelSectionSlot
@@ -872,6 +880,10 @@ function ConfigSettingsInner({
   )
 
   if (!config || !schema) {
+    if (embedded) {
+      return <SettingsSkeleton inline sections={[{ rows: 4 }]} />
+    }
+
     return (
       <ConfigLoading
         configFailed={configLoadFailed}
