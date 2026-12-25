@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 _VALID_MODES = frozenset({"auto", "native", "text"})
 _MODE_ALIASES = {"auxiliary": "text"}
 _GEMINI_NATIVE_VIDEO_PROVIDERS = frozenset({
-    "google", "gemini", "google-gemini", "google-ai-studio", "google-vertex-gemini", "solstice",
+    "google", "gemini", "google-gemini", "google-ai-studio", "google-vertex-gemini",
 })
 _ANTHROPIC_PDF_PROVIDERS = frozenset({"anthropic", "claude", "claude-oauth", "claude-code"})
 
@@ -245,8 +245,6 @@ def is_native_gemini_video_route(
     from agent.gemini_urls import is_native_gemini_base_url
     if not gemini_supports_multimodal_tool_responses(m):
         return False
-    if p == "solstice":
-        return True
     resolved_url = _provider_base_url_for_video_route(cfg, p, base_url=base_url)
     if resolved_url:
         return is_native_gemini_base_url(resolved_url)
@@ -265,8 +263,6 @@ def _is_native_gemini_user_media_route(
     m = _ir._clean_str(model)
     if not p or not m:
         return False
-    if p == "solstice":
-        return True
     from agent.gemini_urls import is_native_gemini_base_url
     resolved_url = _provider_base_url_for_video_route(cfg, p, base_url=base_url)
     if resolved_url:

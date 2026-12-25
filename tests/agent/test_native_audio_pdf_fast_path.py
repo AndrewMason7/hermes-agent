@@ -154,7 +154,7 @@ def test_option_a_review_regressions_video_swap_openrouter_and_auxiliary_alias()
         assert decide_media_input_mode("video", "openai-codex", "gpt-6.3-astra", cfg_aux, api_mode="codex_responses") == "text"
 
 
-def test_image_routing_audio_and_pdf_modes_and_solstice_auto():
+def test_image_routing_audio_and_pdf_modes_and_gemini_auto():
     cfg_native = {"agent": {"audio_input_mode": "native", "pdf_input_mode": "native", "video_input_mode": "native"}}
     cfg_text = {"agent": {"audio_input_mode": "text", "pdf_input_mode": "auxiliary", "video_input_mode": "auxiliary"}}
     assert decide_audio_input_mode("gemini", "gemini-4-neon", cfg_native, allow_network=False) == "native"
@@ -165,15 +165,15 @@ def test_image_routing_audio_and_pdf_modes_and_solstice_auto():
     assert decide_video_input_mode("gemini", "gemini-4-neon", cfg_text, allow_network=False) == "text"
     assert supports_audio_in_tool_results("gemini", "gemini-3.5-flash", {}) is True
     assert supports_pdf_in_tool_results("gemini", "gemini-3.5-flash", {}) is True
-    assert supports_pdf_in_tool_results("solstice", "gemini-4-neon", {}) is True
+    assert supports_pdf_in_tool_results("gemini", "gemini-4-neon", {}) is True
     assert supports_pdf_in_tool_results("gemini", "gemini-2.5-pro", {}) is False
 
-    # Empty config {} -> default "auto" mode activates native audio & PDF on solstice/gemini-4-neon
-    assert decide_audio_input_mode("solstice", "gemini-4-neon", {}, allow_network=False) == "native"
-    assert decide_pdf_input_mode("solstice", "gemini-4-neon", {}, allow_network=False) == "native"
-    override_cfg = {"model_overrides": {"solstice": {"gemini-4-neon": {"supports_pdf": False, "supports_audio": False}}}}
-    assert decide_audio_input_mode("solstice", "gemini-4-neon", override_cfg, allow_network=False) == "text"
-    assert decide_pdf_input_mode("solstice", "gemini-4-neon", override_cfg, allow_network=False) == "text"
+    # Empty config {} -> default "auto" mode activates native audio & PDF on gemini/gemini-4-neon
+    assert decide_audio_input_mode("gemini", "gemini-4-neon", {}, allow_network=False) == "native"
+    assert decide_pdf_input_mode("gemini", "gemini-4-neon", {}, allow_network=False) == "native"
+    override_cfg = {"model_overrides": {"gemini": {"gemini-4-neon": {"supports_pdf": False, "supports_audio": False}}}}
+    assert decide_audio_input_mode("gemini", "gemini-4-neon", override_cfg, allow_network=False) == "text"
+    assert decide_pdf_input_mode("gemini", "gemini-4-neon", override_cfg, allow_network=False) == "text"
 
 
 def test_cross_provider_stripping_anthropic_codex_bedrock_and_user_vs_tool_gating():

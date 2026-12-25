@@ -107,7 +107,7 @@ def test_mixed_native_media_and_code_ref_masking_preserves_original_prompt(tmp_p
     session = _make_session()
     stage_native_media_candidate(session, "demo.mp4", mp4)
     prompt = "Compare @file:demo.mp4 with @file:app.py"
-    agent = _make_agent("solstice", "gemini-4-neon")
+    agent = _make_agent("gemini", "gemini-4-neon")
     with patch("hermes_cli.config.load_config", return_value={}):
         parts, _, handled = collect_turn_native_media(agent, session, prompt, tmp_path)
 
@@ -295,7 +295,7 @@ def test_collect_turn_native_media_split_routes_local_av_to_upstream_and_keeps_p
     # Secret PDF fails closed and remains unmasked (never attached natively)
     assert "@file:secret.pdf" in masked
 
-    # Important #6: when upstream media_input does NOT recognize an unlisted Gemini/Solstice model,
+    # Important #6: when upstream media_input does NOT recognize an unlisted Gemini model,
     # collect_turn_native_media_split materializes local AV directly instead of dropping it
     with (
         patch("hermes_cli.config.load_config", return_value={}),

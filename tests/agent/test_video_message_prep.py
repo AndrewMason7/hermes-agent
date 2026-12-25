@@ -354,7 +354,7 @@ def test_video_hardening_no_base64_leaks_ema_isolation_and_rejection_isolation()
     assert supports_video_in_tool_results("gemini", "gemini-3.8-flash", {}, api_mode="anthropic_messages") is False
     assert supports_video_in_tool_results("gemini", "gemini-3.8-flash", {}, api_mode="bedrock_converse") is False
     assert supports_video_in_tool_results("gemini", "gemini-3.8-flash", {}, api_mode="codex_responses") is False
-    assert supports_video_in_tool_results("solstice", "gemini-3.8-flash", {}) is True
+    assert supports_video_in_tool_results("gemini", "gemini-3.8-flash", {}) is True
     assert supports_video_in_tool_results(
         "gemini", "gemini-3.8-flash", {}, base_url="https://generativelanguage.googleapis.com/v1",
     ) is True

@@ -52,7 +52,7 @@ def test_pdf_attach_rpc_contract_and_profile_scoped_routing(monkeypatch, tmp_pat
     monkeypatch.setattr("shutil.which", lambda _name: None)
 
     sid = "pdf-native-profile-test"
-    session = _make_session(secondary_home, sid, provider="solstice", model="gemini-4-neon")
+    session = _make_session(secondary_home, sid, provider="gemini", model="gemini-4-neon")
     server._sessions[sid] = session
     try:
         # Launch profile sets pdf_input_mode=text, while session's profile_home sets pdf_input_mode=native.
@@ -106,7 +106,7 @@ def test_pdf_attach_rpc_contract_and_profile_scoped_routing(monkeypatch, tmp_pat
 
 
 def test_attached_documents_lifecycle_owner_forward_unstage_and_queue(tmp_path: Path):
-    session = _make_session(tmp_path, "s-life", provider="solstice", model="gemini-4-neon")
+    session = _make_session(tmp_path, "s-life", provider="gemini", model="gemini-4-neon")
     session["attached_documents"] = [{"path": str(tmp_path / "a.pdf"), "filename": "a.pdf", "mime_type": "application/pdf"}]
 
     refusal = SimpleNamespace(ledger_status="running")
@@ -133,12 +133,12 @@ def test_route_turn_documents_and_history_projection(tmp_path: Path):
     spoof_path = tmp_path / "spoof.pdf"
     spoof_path.write_text("<html>fake</html>", encoding="utf-8")
 
-    solstice_agent = SimpleNamespace(provider="solstice", model="gemini-4-neon", base_url="", requested_provider="solstice")
+    gemini_agent = SimpleNamespace(provider="gemini", model="gemini-4-neon", base_url="", requested_provider="gemini")
     deepseek_agent = SimpleNamespace(provider="deepseek", model="deepseek-chat", base_url="", requested_provider="deepseek")
 
     with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}):
         native_out = server._route_turn_documents(
-            solstice_agent,
+            gemini_agent,
             "Summarize this",
             [{"path": str(pdf_path), "filename": "deck.pdf", "mime_type": "application/pdf"}],
         )
@@ -148,7 +148,7 @@ def test_route_turn_documents_and_history_projection(tmp_path: Path):
 
         # Spoofed PDF bytes degrade to path note rather than sending HTML as application/pdf
         spoof_out = server._route_turn_documents(
-            solstice_agent,
+            gemini_agent,
             "Summarize this",
             [{"path": str(spoof_path), "filename": "spoof.pdf", "mime_type": "application/pdf"}],
         )
@@ -170,7 +170,7 @@ def test_route_turn_documents_and_history_projection(tmp_path: Path):
 
 
 def test_queued_turn_attachment_isolation_in_admit_and_compute_host(tmp_path: Path, monkeypatch):
-    session = _make_session(tmp_path, "s-iso", provider="solstice", model="gemini-4-neon")
+    session = _make_session(tmp_path, "s-iso", provider="gemini", model="gemini-4-neon")
     session["agent"].clear_interrupt = lambda: None
     live_img = str(tmp_path / "live.png")
     live_doc = {"path": str(tmp_path / "live.pdf"), "filename": "live.pdf", "mime_type": "application/pdf"}
@@ -215,7 +215,7 @@ def test_queued_turn_attachment_isolation_in_admit_and_compute_host(tmp_path: Pa
     # 4. Queued text-only turn (queued_prompt_generation set, image_paths=None, attached_documents=None)
     #    must NEVER steal newly staged live composer images or documents.
     session["agent"] = SimpleNamespace(
-        provider="solstice", model="gemini-4-neon", base_url="", requested_provider="solstice",
+        provider="gemini", model="gemini-4-neon", base_url="", requested_provider="gemini",
         clear_interrupt=lambda: None,
     )
     session["_queued_prompt_generation"] = 7
@@ -238,7 +238,7 @@ def test_queued_turn_attachment_isolation_in_admit_and_compute_host(tmp_path: Pa
 def test_reset_retry_persist_history_and_pdf_attach_edge_cases(tmp_path: Path, monkeypatch):
     # 1. /new (_reset_session_agent) clears attached_documents; /retry refuses staged attached_documents with 4018
     doc = {"path": str(tmp_path / "old.pdf"), "filename": "old.pdf", "mime_type": "application/pdf"}
-    session = _make_session(tmp_path, "s-edge", provider="solstice", model="gemini-4-neon")
+    session = _make_session(tmp_path, "s-edge", provider="gemini", model="gemini-4-neon")
     session["attached_documents"] = [doc]
     session["staged_native_media"] = {"clip.mp4": {"path": str(tmp_path / "clip.mp4"), "kind": "video"}}
     session["history"] = [{"role": "user", "content": "ask"}, {"role": "assistant", "content": "reply"}]
@@ -324,7 +324,7 @@ def test_reset_retry_persist_history_and_pdf_attach_edge_cases(tmp_path: Path, m
     # 5. Concurrent pdf.attach during compute-host submit_turn is preserved (only sent docs are removed)
     doc1 = {"path": str(tmp_path / "d1.pdf"), "filename": "d1.pdf", "mime_type": "application/pdf"}
     doc2 = {"path": str(tmp_path / "d2.pdf"), "filename": "d2.pdf", "mime_type": "application/pdf"}
-    race_session = _make_session(tmp_path, "s-race", provider="solstice", model="gemini-4-neon")
+    race_session = _make_session(tmp_path, "s-race", provider="gemini", model="gemini-4-neon")
     race_session["attached_documents"] = [doc1]
 
     def _submit_turn(frame, on_complete=None):
@@ -345,11 +345,11 @@ def test_reset_retry_persist_history_and_pdf_attach_edge_cases(tmp_path: Path, m
 def test_route_turn_documents_skips_secret_pdf(tmp_path: Path):
     secret_pdf = tmp_path / "secret.pdf"
     secret_pdf.write_bytes(b"%PDF-1.4\n(AKIAIOSFODNN7EXAMPLE)\n%%EOF\n")
-    solstice_agent = SimpleNamespace(provider="solstice", model="gemini-4-neon", base_url="", requested_provider="solstice")
+    gemini_agent = SimpleNamespace(provider="gemini", model="gemini-4-neon", base_url="", requested_provider="gemini")
 
     with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}):
         out = server._route_turn_documents(
-            solstice_agent,
+            gemini_agent,
             "Summarize this",
             [{"path": str(secret_pdf), "filename": "secret.pdf", "mime_type": "application/pdf"}],
         )
@@ -364,7 +364,7 @@ def test_pdf_attach_rejects_beyond_per_turn_cap(tmp_path: Path):
     pdf_path = tmp_path / "extra.pdf"
     pdf_path.write_bytes(_TINY_PDF)
     sid = "pdf-cap-test"
-    session = _make_session(tmp_path, sid, provider="solstice", model="gemini-4-neon")
+    session = _make_session(tmp_path, sid, provider="gemini", model="gemini-4-neon")
     session["attached_documents"] = [
         {"path": str(pdf_path), "filename": f"d{i}.pdf", "mime_type": "application/pdf"}
         for i in range(MAX_NATIVE_ATTACHMENTS_PER_TURN)
@@ -395,13 +395,13 @@ def test_compute_host_forwards_staged_native_media_and_pdf_attach_security_edges
 
     # 1. Compute-host staged_native_media forwarding + restoration
     staged = {"note.mp3": {"path": str(tmp_path / "note.mp3"), "filename": "note.mp3", "kind": "audio", "mime_type": "audio/mpeg"}}
-    sess = _make_session(tmp_path, "s-ch", provider="solstice", model="gemini-4-neon")
+    sess = _make_session(tmp_path, "s-ch", provider="gemini", model="gemini-4-neon")
     sess["staged_native_media"] = dict(staged)
     frame = server._compute_host_turn_frame("r-ch", "s-ch", sess, "listen to @file:note.mp3")
     assert frame["staged_native_media"] == staged
 
     host = ComputeHost(heartbeat_secs=0)
-    server._sessions["s-ch"] = _make_session(tmp_path, "s-ch", provider="solstice", model="gemini-4-neon")
+    server._sessions["s-ch"] = _make_session(tmp_path, "s-ch", provider="gemini", model="gemini-4-neon")
     server._sessions["s-ch"]["staged_native_media"] = {}
     try:
         ch_sess = host._ensure_server_session(server, frame)
@@ -413,7 +413,7 @@ def test_compute_host_forwards_staged_native_media_and_pdf_attach_security_edges
     # 2. pdf.attach on secret-bearing PDF never stages native_document=True (falls through to pdftoppm -> 5028 if absent)
     secret_pdf_b64 = base64.b64encode(b"%PDF-1.4\n(ghp_A1b2C3d4E5f6G7h8I9j0) Tj\n%%EOF\n").decode("ascii")
     sid_sec = "pdf-secret-fallback"
-    s_sec = _make_session(tmp_path, sid_sec, provider="solstice", model="gemini-4-neon")
+    s_sec = _make_session(tmp_path, sid_sec, provider="gemini", model="gemini-4-neon")
     server._sessions[sid_sec] = s_sec
     try:
         with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}), \
@@ -429,7 +429,7 @@ def test_compute_host_forwards_staged_native_media_and_pdf_attach_security_edges
 
     # 3. Post-stage lock race in pdf.attach unlinks staged file and returns 5028
     sid_race = "pdf-race-unlink"
-    s_race = _make_session(tmp_path, sid_race, provider="solstice", model="gemini-4-neon")
+    s_race = _make_session(tmp_path, sid_race, provider="gemini", model="gemini-4-neon")
     staged_file = tmp_path / "raced.pdf"
     staged_file.write_bytes(_TINY_PDF)
 
@@ -456,10 +456,10 @@ def test_compute_host_forwards_staged_native_media_and_pdf_attach_security_edges
     # 4. _route_turn_documents enforces shared max_attachments and max_total_bytes from @file: siblings
     p1 = tmp_path / "p1.pdf"
     p1.write_bytes(_TINY_PDF)
-    solstice_agent = SimpleNamespace(provider="solstice", model="gemini-4-neon", base_url="", requested_provider="solstice")
+    gemini_agent = SimpleNamespace(provider="gemini", model="gemini-4-neon", base_url="", requested_provider="gemini")
     with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}):
         capped_out = server._route_turn_documents(
-            solstice_agent, "Check", [{"path": str(p1), "filename": "p1.pdf", "mime_type": "application/pdf"}],
+            gemini_agent, "Check", [{"path": str(p1), "filename": "p1.pdf", "mime_type": "application/pdf"}],
             max_attachments=0, max_total_bytes=1024,
         )
     assert isinstance(capped_out, str) and "p1.pdf" in capped_out

@@ -759,12 +759,12 @@ class TestAudioAnalyzeSupport:
         for ext in ("mp3", "wav", "m4a", "ogg", "flac"):
             assert ext in desc
 
-    def test_solstice_gemini4_routes_video_and_audio_natively(self):
+    def test_gemini4_routes_video_and_audio_natively(self):
         from agent.native_media_routing import decide_audio_input_mode, decide_video_input_mode
         from tools.vision_tools import _supports_media_in_tool_results
 
-        assert decide_video_input_mode("solstice", "gemini-4-hydrogen", {}, allow_network=False) == "native"
-        assert decide_audio_input_mode("solstice", "gemini-4-hydrogen", {}, allow_network=False) == "native"
+        assert decide_video_input_mode("gemini", "gemini-4-hydrogen", {}, allow_network=False) == "native"
+        assert decide_audio_input_mode("gemini", "gemini-4-hydrogen", {}, allow_network=False) == "native"
         # Important #4: Gemini 4.x / gemini-helium / gemini-flash-latest stay enabled in _supports_media_in_tool_results
         assert _supports_media_in_tool_results("gemini", "gemini-helium") is True
         assert _supports_media_in_tool_results("gemini", "gemini-4-neon") is True

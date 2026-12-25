@@ -40,9 +40,9 @@ def test_gateway_inbound_native_pdf_auto_and_spoof_rejection(tmp_path: Path):
         media_types=["application/pdf", "application/pdf"],
         media_filenames=["invoice.pdf", "fake.pdf"],
     )
-    # Default empty config {} activates native PDF on solstice/gemini-4-neon while rejecting HTML-spoofed fake.pdf
+    # Default empty config {} activates native PDF on gemini/gemini-4-neon while rejecting HTML-spoofed fake.pdf
     with patch("hermes_cli.config.load_config", return_value={}):
-        runner = _FakeRunner("solstice", "gemini-4-neon")
+        runner = _FakeRunner("gemini", "gemini-4-neon")
         native_pdfs, queued = prepare_inbound_native_pdfs(runner, event, None, "s1")
         assert native_pdfs == {str(pdf_path)}
         assert [(q["kind"], q["mime_type"]) for q in queued] == [("document", "application/pdf")]
@@ -134,7 +134,7 @@ def test_gateway_native_media_preserves_fallback_notice_api_mode_mime_and_dedupe
             }
 
     # 1. Text-only message short-circuits without touching runtime resolution or _pre_agent_fallback_notice
-    r_text = _NoticeRunner("solstice", "gemini-4-neon")
+    r_text = _NoticeRunner("gemini", "gemini-4-neon")
     empty_event = SimpleNamespace(media_urls=[], media_types=[], media_filenames=[])
     assert prepare_inbound_native_pdfs(r_text, empty_event, None, "s-empty") == (set(), [])
     assert calls == []
@@ -150,13 +150,13 @@ def test_gateway_native_media_preserves_fallback_notice_api_mode_mime_and_dedupe
         assert pdfs == set() and queued == []
 
         # 3. Parameterized PDF MIME ("application/pdf; charset=binary") on extensionless blob + duplicate URL dedupe
-        r_sol = _NoticeRunner("solstice", "gemini-4-neon")
+        r_gem = _NoticeRunner("gemini", "gemini-4-neon")
         evt_pdfs = SimpleNamespace(
             media_urls=[str(blob_pdf), str(dup_pdf), str(dup_pdf)],
             media_types=["application/pdf; charset=binary", "application/pdf", "application/pdf"],
             media_filenames=["report.pdf", "dup.pdf", "dup.pdf"],
         )
-        pdfs2, queued2 = prepare_inbound_native_pdfs(r_sol, evt_pdfs, None, "s-pdf")
+        pdfs2, queued2 = prepare_inbound_native_pdfs(r_gem, evt_pdfs, None, "s-pdf")
         assert pdfs2 == {str(blob_pdf), str(dup_pdf)}
         assert len(queued2) == 2
         assert [q["path"] for q in queued2] == [str(blob_pdf), str(dup_pdf)]
@@ -307,9 +307,9 @@ def test_gateway_inbound_secret_pdf_skips_native_attach(tmp_path: Path):
     class _PdfRunner(GatewayInboundMixin):
         def _resolve_session_agent_runtime(self, *, source=None, session_key=None, record_notice: bool = True):
             return "gemini-4-neon", {
-                "provider": "solstice",
+                "provider": "gemini",
                 "base_url": "",
-                "requested_provider": "solstice",
+                "requested_provider": "gemini",
                 "api_mode": "chat_completions",
             }
 
