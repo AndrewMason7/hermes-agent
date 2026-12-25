@@ -512,10 +512,10 @@ def test_uds_server_survives_lone_surrogates_in_token_and_response():
         unauth = json.loads(_recv_line(client_sock).decode("utf-8"))
         assert "Unauthorized" in unauth["error"]
 
-        # 2. Valid request returning lone surrogate -> UTF-8 safe response with replacement char.
+        # 2. Valid request returning lone surrogate -> UTF-8 safe response preserving the JSON escape.
         client_sock.sendall(json.dumps({"tool": "read_file", "args": {}, "token": "tok"}).encode("utf-8") + b"\n")
         resp = json.loads(_recv_line(client_sock).decode("utf-8"))
-        assert resp["output"] == "bad-?-end"
+        assert resp["output"] == "bad-\ud800-end"
     finally:
         client_sock.close()
         server_conn.close()

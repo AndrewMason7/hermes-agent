@@ -27,8 +27,10 @@ from tools.terminal_tool_guards import trailing_amp_background_command
 # Logger name kept as the origin module's so existing log expectations hold.
 logger = logging.getLogger("tools.code_execution_tool")
 
-# Hard cap on a single RPC request payload (bytes) before newline framing / auth / JSON parsing.
-MAX_RPC_REQUEST_BYTES = 16 * 1024 * 1024  # 16 MiB
+# One request line on the socket transport. The token sits inside the line, so the line is buffered
+# before its sender is known: it may not grow without limit. Far above any real call; a write_file
+# body is the large case.
+MAX_RPC_REQUEST_BYTES = 64 * 1024 * 1024
 
 # Matches generated file-RPC names carrying a pid (and optional per-module nonce) prefix so
 # responses correlate to the exact caller process without collisions across forks/subprocesses.
@@ -104,18 +106,14 @@ def _remote_write(env, remote_path: str, content: str, *, atomic: bool = False,
 
 def _rpc_token_ok(request: object, rpc_token: str) -> bool:
     """Constant-time token check; an empty server token fails closed. Compared as bytes:
-    compare_digest raises TypeError on a non-ASCII str, and the token is script-supplied JSON."""
-    if not isinstance(request, dict) or not rpc_token:
-        return False
-    raw_token = request.get("token")
-    if not isinstance(raw_token, str):
-        return False
-    try:
-        token_bytes = raw_token.encode("utf-8")
-        expected_bytes = rpc_token.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return secrets.compare_digest(token_bytes, expected_bytes)
+    compare_digest raises TypeError on a non-ASCII str, and the token is script-supplied JSON.
+    Never raises: the request is whatever JSON the sender wrote, so one that is not an object, or
+    whose token is not text, is refused without being printed (``str()`` of deep nesting raises),
+    and a token no UTF-8 text encodes (a lone surrogate) is compared in escaped form."""
+    token = request.get("token") if isinstance(request, dict) else None
+    return bool(rpc_token) and isinstance(token, str) and secrets.compare_digest(
+        token.encode("utf-8", "backslashreplace"), rpc_token.encode()
+    )
 
 
 class RpcLog(list):
@@ -249,7 +247,7 @@ def _rpc_server_loop(server_sock: socket.socket, task_id: str, tool_call_log: li
                 call_start = time.monotonic()
                 try:
                     request = json.loads(line.decode("utf-8"))
-                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                except (ValueError, RecursionError) as exc:  # also invalid UTF-8, a number too long to convert, nesting too deep
                     resp = tool_error(f"Invalid RPC request: {exc}")
                 else:
                     resp = _handle_rpc_request(
@@ -257,13 +255,17 @@ def _rpc_server_loop(server_sock: socket.socket, task_id: str, tool_call_log: li
                         max_tool_calls=max_tool_calls, dispatch=dispatch, tool_call_log=tool_call_log,
                         call_start=call_start, where="sandbox",
                     ) if _rpc_token_ok(request, rpc_token) else tool_error("Unauthorized RPC request")
-                conn.sendall((str(resp) + "\n").encode("utf-8", errors="replace"))
+                # Tool results may contain surrogateescaped filesystem text.
+                # JSON can represent lone surrogates as ``\\uXXXX`` escapes;
+                # escaping them at the byte boundary keeps this persistent
+                # RPC server alive without discarding the returned value.
+                conn.sendall((str(resp) + "\n").encode("utf-8", errors="backslashreplace"))
             if oversized or len(buf) > MAX_RPC_REQUEST_BYTES:
                 err_resp = tool_error(
-                    f"RPC request exceeds maximum allowed size ({MAX_RPC_REQUEST_BYTES} bytes)"
+                    f"RPC request too large: exceeds maximum allowed size ({MAX_RPC_REQUEST_BYTES} bytes)"
                 )
                 try:
-                    conn.sendall((err_resp + "\n").encode("utf-8", errors="replace"))
+                    conn.sendall((err_resp + "\n").encode("utf-8", errors="backslashreplace"))
                 except OSError:
                     pass
                 break
@@ -364,7 +366,7 @@ def _validate_rpc_payload(req_file: str, raw_bytes: bytes, rpc_token: str) -> tu
     try:
         raw_text = raw_bytes.decode("utf-8")
         request = json.loads(raw_text)
-    except (json.JSONDecodeError, ValueError, TypeError, UnicodeError):
+    except (ValueError, TypeError, RecursionError):
         logger.debug("Malformed RPC request in %s", req_file)
         return None
     if not _rpc_token_ok(request, rpc_token):
@@ -400,6 +402,10 @@ def _dispatch_and_write_rpc_response(
     )
     # Atomic (tmp + rename) and owner-only; results carry tool output
     # on a shared-host backend.
+    # Lone surrogates (surrogateescaped text) become JSON \\uXXXX
+    # escapes; a strict encode would leave the request in place and
+    # replay the tool call every poll cycle.
+    tool_result = str(tool_result).encode("utf-8", "backslashreplace").decode("utf-8")
     try:
         write_result = _remote_write(env, f"{rpc_dir}/{res_name}", tool_result,
                                      atomic=True, timeout=60)

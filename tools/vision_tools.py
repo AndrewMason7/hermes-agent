@@ -64,6 +64,7 @@ from tools.vision_tools_image_prep import (
     _normalize_to_supported_image,
     _validate_raster_image_decodable)
 from tools.vision_tools_video_prep import (
+    analyze_video_via_hosted_read,
     analyze_video_via_sampled_media,
     is_codex_video_unsupported_error,
 )
@@ -1471,6 +1472,8 @@ async def video_analyze_tool(
         logger.info("%s ready (%.1f MB)", media_label, media_size_mb)
         if video_size_bytes > _VIDEO_SIZE_WARN_BYTES:
             logger.warning("%s is %.1f MB — may be slow or rejected", media_label, media_size_mb)
+        if not is_audio and (hosted := await analyze_video_via_hosted_read(temp_video_path, prompt, model)):
+            return hosted, None
         debug_call_data["video_size_bytes"] = video_size_bytes
         part_type = "audio_url" if is_audio else "video_url"
         messages = _media_messages(prompt, part_type, media_data_url)
