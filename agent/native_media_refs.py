@@ -311,6 +311,7 @@ def resolve_native_media_file_refs(
         if staged_entries and ref.target in staged_entries:
             try:
                 resolved_staged = Path(raw_path).expanduser().resolve()
+                _ensure_reference_path_allowed(resolved_staged)
                 if own_home is not None:
                     _ensure_own_profile_path(resolved_staged, Path(own_home))
                 from agent.redact import _is_secret_file_arg

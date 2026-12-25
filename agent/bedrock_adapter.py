@@ -26,6 +26,7 @@ import httpx
 from agent.errors import EmptyStreamError
 from agent.tool_history_as_text import tool_history_for_request
 from session_rules.turns import (
+    _ALL_MEDIA_PART_TYPES,
     _AUDIO_PART_TYPES,
     _DOCUMENT_PART_TYPES,
     _VIDEO_PART_TYPES,
@@ -1139,8 +1140,16 @@ def convert_messages_to_converse(
         elif role == "tool":
             if isinstance(content, str):
                 result_content = content
-            elif isinstance(content, list) or _is_multimodal_tool_result(content):
+            elif _is_multimodal_tool_result(content):
                 result_content = _durable_content(content) or ""
+            elif isinstance(content, list):
+                durable = _durable_content(content)
+                if durable is not None:
+                    result_content = durable
+                elif any(isinstance(p, dict) and p.get("type") in _ALL_MEDIA_PART_TYPES for p in content):
+                    result_content = ""
+                else:
+                    result_content = json.dumps(content)
             else:
                 result_content = json.dumps(content)
             append_turn("user", [{"toolResult": {

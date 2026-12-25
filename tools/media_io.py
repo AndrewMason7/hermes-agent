@@ -74,9 +74,8 @@ NATIVE_VIDEO_EXT_MIME: dict[str, str] = {
     ".mpeg": "video/mpeg",
     ".mpg": "video/mpeg",
     ".3gp": "video/3gpp",
-    ".ogv": "video/ogg",
     ".flv": "video/x-flv",
-    ".wmv": "video/x-ms-wmv",
+    ".wmv": "video/wmv",
 }
 
 _ISO_BMFF_VIDEO_BOXES = (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip")
@@ -466,11 +465,47 @@ def _extract_stream_dict(window: bytes, stream_pos: int) -> Optional[bytes]:
     return None  # truncated dict (>4096 bytes) or unbalanced << >>: caller must fail closed
 
 
+def _strip_nested_pdf_dicts(stream_dict: bytes) -> bytes:
+    """Keep only top-level tokens of an outer ``<< ... >>`` dictionary, masking nested sub-dicts."""
+    if not stream_dict.startswith(b"<<"):
+        return stream_dict
+    out = bytearray()
+    depth = 0
+    i, n = 0, len(stream_dict)
+    while i < n:
+        pair = stream_dict[i : i + 2]
+        if pair == b"<<":
+            depth += 1
+            if depth == 1:
+                out.extend(pair)
+            elif depth == 2:
+                out.append(0x20)
+            i += 2
+        elif pair == b">>":
+            if depth == 1:
+                out.extend(pair)
+            depth = max(0, depth - 1)
+            i += 2
+        else:
+            if depth <= 1:
+                out.append(stream_dict[i])
+            i += 1
+    return bytes(out)
+
+
+_PDF_FILTER_KEY_RE = re.compile(rb"/Filter(?![A-Za-z0-9._-])")
+
+
 def _extract_stream_filters(stream_dict: bytes) -> Optional[list[bytes]]:
-    """Return declared filter names, ``[]`` when no ``/Filter`` key exists, or ``None`` for unparsed/indirect filters."""
-    if not stream_dict or b"/Filter" not in stream_dict:
+    """Return declared filter names, ``[]`` when no ``/Filter`` key exists, or ``None`` for unparsed/indirect/duplicate filters."""
+    if not stream_dict:
         return []
-    arr = _PDF_FILTER_ARRAY_RE.search(stream_dict)
+    top = _strip_nested_pdf_dicts(stream_dict)
+    if b"/Filter" not in top:
+        return []
+    if len(_PDF_FILTER_KEY_RE.findall(top)) > 1:
+        return None  # duplicate /Filter keys -> ambiguous, fail closed
+    arr = _PDF_FILTER_ARRAY_RE.search(top)
     if arr is not None:
         inner = arr.group(1).strip()
         if not inner:
@@ -479,7 +514,7 @@ def _extract_stream_filters(stream_dict: bytes) -> Optional[list[bytes]]:
             return None
         names = re.findall(rb"/([A-Za-z0-9._-]+)", inner)
         return names if names else None
-    single = _PDF_FILTER_SINGLE_RE.search(stream_dict)
+    single = _PDF_FILTER_SINGLE_RE.search(top)
     if single is not None:
         return [single.group(1)]
     return None  # indirect /Filter N 0 R or malformed filter -> fail closed
@@ -627,18 +662,21 @@ def _decode_pdf_filter_chain(body: bytes, filters: list[bytes], remaining: int) 
 
 def _scan_pdf_stream(
     window: bytes, stream_pos: int, body: bytes, remaining: int, redactor: Callable[[str], str],
+    *, stream_dict: Optional[bytes] = None, dict_extracted: bool = False,
 ) -> tuple[bool, int]:
     """Scan one PDF stream; return ``(redacted_or_fail_closed, new_remaining)``."""
-    stream_dict = _extract_stream_dict(window, stream_pos)
+    if not dict_extracted:
+        stream_dict = _extract_stream_dict(window, stream_pos)
     if stream_dict is None:
         return True, remaining  # truncated or ambiguous stream dictionary -> fail closed
-    filters = _extract_stream_filters(stream_dict)
+    top_dict = _strip_nested_pdf_dicts(stream_dict)
+    filters = _extract_stream_filters(top_dict)
     if filters is None:
-        return True, remaining  # indirect/malformed /Filter -> fail closed
+        return True, remaining  # indirect/malformed/duplicate /Filter -> fail closed
     if filters:
         if _PDF_INDIRECT_PREDICTOR_RE.search(stream_dict):
             return True, remaining
-        if _PDF_SUBTYPE_IMAGE_RE.search(stream_dict) and all(f in _PDF_IMAGE_ONLY_FILTERS for f in filters):
+        if _PDF_SUBTYPE_IMAGE_RE.search(top_dict) and all(f in _PDF_IMAGE_ONLY_FILTERS for f in filters):
             return False, remaining
         pred_match = _PDF_PREDICTOR_RE.search(stream_dict)
         if pred_match is not None and int(pred_match.group(1)) > 1:
@@ -661,12 +699,37 @@ def _scan_pdf_stream(
     return _scan_pdf_buffer(inflated, redactor), remaining
 
 
+def _scan_pdf_window(
+    window: bytes, remaining: int, redactor: Callable[[str], str],
+) -> tuple[bool, int]:
+    """Scan ``stream`` candidate(s) inside *window*, preferring dict-preceded streams so an inner
+    ``stream\\n`` inside compressed/trailing bytes cannot mask the real dictionary or fail open."""
+    candidates = list(_PDF_STREAM_START_RE.finditer(window))
+    if not candidates:
+        return False, remaining
+    annotated = [(m, _extract_stream_dict(window, m.start())) for m in candidates]
+    dict_backed = [(m, sd) for m, sd in annotated if sd is None or sd]
+    selected = dict_backed if dict_backed else [annotated[-1]]
+    for stream_match, sdict in selected:
+        body = window[stream_match.end() :].removesuffix(b"\r\n").removesuffix(b"\n").removesuffix(b"\r")
+        if not body:
+            continue
+        hit, remaining = _scan_pdf_stream(
+            window, stream_match.start(), body, remaining, redactor,
+            stream_dict=sdict, dict_extracted=True,
+        )
+        if hit:
+            return True, remaining
+    return False, remaining
+
+
 def pdf_has_redacted_text(data: bytes, redactor: Callable[[str], str]) -> bool:
     """Return True if raw PDF bytes or bounded decoded streams contain redactable secrets.
 
     Fails closed (returns True) on encrypted PDFs (including ``#XX`` name-escaped ``/Encrypt``),
-    predictor-encoded streams, unsupported/malformed declared filters, or oversized/bomb streams so
-    raw bytes are never attached natively when secret scanning cannot complete safely.
+    predictor-encoded streams, unsupported/malformed/duplicate declared filters, unclosed trailing
+    streams, or oversized/bomb streams so raw bytes are never attached natively when secret scanning
+    cannot complete safely.
     """
     if not data:
         return False
@@ -679,22 +742,19 @@ def pdf_has_redacted_text(data: bytes, redactor: Callable[[str], str]) -> bool:
     for end_match in _PDF_ENDSTREAM_RE.finditer(data):
         window = data[prev_end : end_match.start()]
         prev_end = end_match.end()
-        stream_match = None
-        for candidate in _PDF_STREAM_START_RE.finditer(window):
-            stream_match = candidate
-        if stream_match is None:
-            continue
-        body = window[stream_match.end() :].removesuffix(b"\r\n").removesuffix(b"\n").removesuffix(b"\r")
-        if not body:
-            continue
-        hit, remaining = _scan_pdf_stream(window, stream_match.start(), body, remaining, redactor)
+        hit, remaining = _scan_pdf_window(window, remaining, redactor)
+        if hit:
+            return True
+    if prev_end < len(data):
+        tail = data[prev_end:]
+        hit, remaining = _scan_pdf_window(tail, remaining, redactor)
         if hit:
             return True
     return False
 
 
 def is_valid_audio_bytes(data: bytes) -> bool:
-    """True when *data* looks like a genuine audio container (not HTML/XML/JSON/BOM text)."""
+    """True when *data* looks like a genuine audio container (not HTML/XML/JSON/BOM/image)."""
     if not data or len(data) < 4:
         return False
     # UTF-16LE/BE BOMs (0xFF 0xFE / 0xFE 0xFF) would otherwise trip the 0xFF 0xE0 MP3 sync check.
@@ -703,8 +763,10 @@ def is_valid_audio_bytes(data: bytes) -> bool:
     head = data[:64].lstrip().lower()
     if any(head.startswith(prefix) for prefix in _TEXT_SPOOF_PREFIXES):
         return False
-    # Reject raw PDF disguised as audio
+    # Reject raw PDF and ISO BMFF still-image brands (AVIF/HEIC) disguised as audio.
     if data[:5] == b"%PDF-":
+        return False
+    if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12].lower() in _ISO_BMFF_IMAGE_BRANDS:
         return False
     if len(data) >= 12 and data[:4] == b"FORM" and data[8:12] in (b"AIFF", b"AIFC"):
         return True

@@ -1254,36 +1254,52 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         native_imgs = self._runner._consume_pending_native_image_paths(ctx.session_key)
         native_media = self._runner._consume_pending_native_media_attachments(ctx.session_key)
         media = consume_native_media(self._runner, ctx.session_key or "")  # audio files / videos
+        turn_message = ctx.message
         if native_media:
             from agent.native_media_refs import split_local_av_records
-            ref_audio, ref_video, native_media = split_local_av_records(native_media)
+            decide_modes = getattr(self._runner, "_decide_media_input_modes", None)
+            if callable(decide_modes):
+                try:
+                    audio_mode, video_mode = decide_modes(
+                        source=getattr(ctx, "source", None), session_key=ctx.session_key,
+                    )
+                except Exception:
+                    audio_mode, video_mode = "text", "text"
+            else:
+                audio_mode, video_mode = "text", "text"
+            ref_audio, ref_video, native_media = split_local_av_records(
+                native_media,
+                delegate_audio=(audio_mode == "native"),
+                delegate_video=(video_mode == "native"),
+            )
+            reclassified_audio: list[str] = []
             if ref_video:
                 from gateway.run_inbound_native_media import _settle_video_kind
+                before_audio = len(ref_audio)
                 ref_audio, ref_video = _settle_video_kind(ref_audio, ref_video)
+                if audio_mode != "native" and len(ref_audio) > before_audio:
+                    reclassified_audio = ref_audio[before_audio:]
+                    ref_audio = ref_audio[:before_audio]
+            if reclassified_audio:
+                reclass_notes = "\n".join(
+                    f"[Attached audio: {os.path.basename(p)} ({p})]" for p in reclassified_audio
+                )
+                turn_message = f"{reclass_notes}\n\n{turn_message}" if str(turn_message or "").strip() else reclass_notes
             if ref_audio or ref_video:
-                if "video_audio" in media:
-                    video_audio = bool(media["video_audio"])
-                else:
-                    try:
-                        audio_mode, _ = self._runner._decide_media_input_modes(
-                            source=getattr(ctx, "source", None), session_key=ctx.session_key,
-                        )
-                        video_audio = audio_mode == "native"
-                    except Exception:
-                        video_audio = False
+                video_audio = bool(media["video_audio"]) if "video_audio" in media else (audio_mode == "native")
                 media = {
                     "audio": [*(media.get("audio") or ()), *ref_audio],
                     "video": [*(media.get("video") or ()), *ref_video],
                     "video_audio": video_audio,
                 }
         if media and not native_media:
-            return native_media_run_content(self, ctx.message, native_imgs, media)
+            return native_media_run_content(self, turn_message, native_imgs, media)
         if not native_imgs and not native_media and not media:
-            return ctx.message
+            return turn_message
         parts: list[dict] = []
-        fallback_message = ctx.message
+        fallback_message = turn_message
         if media:
-            base = native_media_run_content(self, ctx.message, native_imgs, media)
+            base = native_media_run_content(self, turn_message, native_imgs, media)
             if isinstance(base, list):
                 parts = list(base)
             else:
@@ -1291,7 +1307,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         elif native_imgs:
             try:
                 from agent.image_routing import build_native_content_parts
-                img_parts, skipped = build_native_content_parts(ctx.message, native_imgs)
+                img_parts, skipped = build_native_content_parts(turn_message, native_imgs)
                 if skipped:
                     logger.warning("Native image attachment: skipped %d unreadable path(s)", len(skipped))
                     logger.debug("Native image attachment skipped path(s): %s", skipped)
@@ -1319,7 +1335,17 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 )
                 fallback_message = f"{fallback_notes}\n\n{fallback_message}" if str(fallback_message or "").strip() else fallback_notes
                 if parts:
-                    parts = [*parts, {"type": "text", "text": fallback_notes}]
+                    from agent.media_input import VIDEO_GROUP_LABEL_PREFIX
+                    first = parts[0] if isinstance(parts[0], dict) else None
+                    if (
+                        first is not None
+                        and first.get("type") == "text"
+                        and isinstance(first.get("text"), str)
+                        and not first["text"].startswith(VIDEO_GROUP_LABEL_PREFIX)
+                    ):
+                        parts = [{**first, "text": f"{fallback_notes}\n\n{first['text']}"}, *parts[1:]]
+                    else:
+                        parts = [{"type": "text", "text": fallback_notes}, *parts]
             if media_parts:
                 if not parts:
                     parts = ([{"type": "text", "text": str(fallback_message)}] if str(fallback_message or "").strip() else [])

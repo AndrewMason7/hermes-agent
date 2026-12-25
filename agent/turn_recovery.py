@@ -30,6 +30,8 @@ from agent.error_classifier import CONTEXT_PRESSURE_REASONS, FailoverReason, cla
 from agent.error_surface import auth_kind
 from agent.message_sanitization import (
     _looks_like_corrupt_image_rejection,
+    _looks_like_image_content_rejection,
+    _looks_like_video_content_rejection,
     _sanitize_messages_non_ascii,
     _sanitize_messages_surrogates, _sanitize_structure_non_ascii, _sanitize_structure_surrogates,
     _strip_non_ascii, record_media_rejection, record_reasoning_field_rejection, strip_request_images,
@@ -232,6 +234,15 @@ def _recover_unicode_encode_error(
     return True, active_system_prompt
 
 
+def _fallback_native_video_to_frames(agent: Any) -> bool:
+    """Record the active route in ``_video_refused_by`` when a generic content-type 4xx rejects an
+    ``attach_native_videos`` payload that missed ``native_video._ABOUT_MEDIA_RE``."""
+    from agent.native_video import _route_key
+    agent._video_refused_by = {*(getattr(agent, "_video_refused_by", None) or ()), _route_key(agent)}
+    agent._native_video_sent = False
+    return True
+
+
 def _strip_request_images_and_retry(agent: Any, api_messages: Any) -> bool:
     """Strip image parts from the per-call ``api_messages`` copy; True if anything was removed.
 
@@ -293,6 +304,17 @@ def recover_before_classification(
         # only and leave the model unmarked so a later good image (and any healthy video) rides.
         if _strip_request_images_and_retry(agent, api_messages):
             return True, active_system_prompt
+    elif _status_ok and getattr(agent, "_native_video_sent", False) is True and (
+        recover_video_refused(agent, api_error)
+        or (
+            (_looks_like_video_content_rejection(_err_body) or _looks_like_image_content_rejection(_err_body))
+            and _fallback_native_video_to_frames(agent)
+        )
+    ):
+        # Clips swapped in by attach_native_videos fall back to sampled frames via _video_refused_by;
+        # intercept before record_media_rejection so we neither re-send the rejected MP4 nor poison audio.
+        _vlines(agent, f"🎞️  {agent.model} did not accept the video file — sending frames instead and retrying...")
+        return True, active_system_prompt
     elif _status_ok and (rejected_kind := record_media_rejection(agent, _err_body, _sent_wire if _sent_wire is not None else (api_messages or messages))):
         _vlines(
             agent,

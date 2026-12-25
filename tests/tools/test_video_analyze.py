@@ -643,7 +643,8 @@ class TestAudioAnalyzeSupport:
             ("clip.WAV", "audio/wav"),
             ("clip.m4a", "audio/mp4"),
             ("clip.ogg", "audio/ogg"),
-            ("clip.opus", "audio/opus"),
+            ("clip.oga", "audio/ogg"),
+            ("clip.opus", "audio/ogg"),
             ("clip.flac", "audio/flac"),
             ("clip.aac", "audio/aac"),
             ("clip.aiff", "audio/aiff"),
@@ -664,16 +665,18 @@ class TestAudioAnalyzeSupport:
         wav.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 32)
         res_wav = asyncio.run(_video_analyze_native(str(wav), "What did they say?"))
         assert res_wav["_multimodal"] is True
-        assert res_wav["content"][1]["type"] == "audio_url"
-        assert res_wav["content"][1]["audio_url"]["url"].startswith("data:audio/wav;base64,")
+        assert res_wav["content"][1]["type"] == "audio"
+        assert res_wav["content"][1]["mime_type"] == "audio/wav"
+        assert base64.b64decode(res_wav["content"][1]["data"]).startswith(b"RIFF")
         assert res_wav["meta"]["native_audio"] is True
 
         mp3 = tmp_path / "song.mp3"
         mp3.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\x00" * 32)
         res_mp3 = asyncio.run(_video_analyze_native(str(mp3), "Transcribe this"))
         assert res_mp3["_multimodal"] is True
-        assert res_mp3["content"][1]["type"] == "audio_url"
-        assert res_mp3["content"][1]["audio_url"]["url"].startswith("data:audio/mpeg;base64,")
+        assert res_mp3["content"][1]["type"] == "audio"
+        assert res_mp3["content"][1]["mime_type"] == "audio/mpeg"
+        assert base64.b64decode(res_mp3["content"][1]["data"]).startswith(b"ID3")
         assert res_mp3["meta"]["native_audio"] is True
 
     def test_native_audio_rejects_spoofed_bytes(self, tmp_path):
@@ -690,7 +693,7 @@ class TestAudioAnalyzeSupport:
         assert res_pdf["success"] is False
         assert "recognized audio container" in res_pdf["error"].lower()
 
-    def test_aux_video_analyze_tool_sends_audio_url_part(self, tmp_path):
+    def test_aux_video_analyze_tool_sends_input_audio_part(self, tmp_path):
         mp3 = tmp_path / "note.mp3"
         mp3.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\x00" * 16)
         captured_kwargs = {}
@@ -710,8 +713,9 @@ class TestAudioAnalyzeSupport:
 
         assert json.loads(raw)["success"] is True
         part = captured_kwargs["messages"][0]["content"][1]
-        assert part["type"] == "audio_url"
-        assert part["audio_url"]["url"].startswith("data:audio/mpeg;base64,")
+        assert part["type"] == "input_audio"
+        assert part["input_audio"]["format"] == "mp3"
+        assert base64.b64decode(part["input_audio"]["data"]).startswith(b"ID3")
 
     def test_handle_video_analyze_routes_audio_native_vs_aux(self, tmp_path):
         mp3 = tmp_path / "memo.mp3"
@@ -749,8 +753,9 @@ class TestAudioAnalyzeSupport:
 
         res = asyncio.run(_video_analyze_native("/workspace/voice.mp3", "What is said?", task_id="t1"))
         assert res["_multimodal"] is True
-        assert res["content"][1]["type"] == "audio_url"
-        assert res["content"][1]["audio_url"]["url"].startswith("data:audio/mpeg;base64,")
+        assert res["content"][1]["type"] == "audio"
+        assert res["content"][1]["mime_type"] == "audio/mpeg"
+        assert base64.b64decode(res["content"][1]["data"]) == remote_bytes
 
     def test_schema_documents_audio_formats(self):
         from tools.vision_tools import VIDEO_ANALYZE_SCHEMA
@@ -770,3 +775,130 @@ class TestAudioAnalyzeSupport:
         assert _supports_media_in_tool_results("gemini", "gemini-4-neon") is True
         assert _supports_media_in_tool_results("gemini", "gemini-flash-latest") is True
         assert _supports_media_in_tool_results("gemini", "gemini-2.5-flash") is False
+
+    def test_check_vision_and_video_requirements_do_not_cross_contaminate(self):
+        import tools.vision_tools as vt
+
+        with (
+            patch.object(vt, "_should_use_native_vision_fast_path", return_value=False),
+            patch.object(vt, "_has_aux_vision_client", return_value=False),
+            patch("tools.vision_tools_native_fast_path.should_use_native_video_fast_path", return_value=True),
+            patch("tools.vision_tools_native_fast_path.should_use_native_audio_fast_path", return_value=True),
+        ):
+            assert vt.check_vision_requirements() is False
+            assert vt.check_video_requirements() is True
+
+        with (
+            patch.object(vt, "_has_aux_vision_client", return_value=False),
+            patch("tools.vision_tools_native_fast_path.should_use_native_video_fast_path", return_value=False),
+            patch("tools.vision_tools_native_fast_path.should_use_native_audio_fast_path", return_value=True),
+        ):
+            assert vt.check_video_requirements() is True
+
+    def test_nt_namespace_file_uri_blocked_before_path_resolve(self):
+        from pathlib import Path
+        from tools import image_source as ims
+        from tools.vision_tools import _vision_analyze_native
+        from tools.vision_tools_native_fast_path import video_analyze_native as _video_analyze_native
+
+        resolved_calls: list[str] = []
+        orig_resolve = Path.resolve
+
+        def spy_resolve(self, *args, **kwargs):
+            resolved_calls.append(str(self))
+            return orig_resolve(self, *args, **kwargs)
+
+        uris = (
+            r"\??\UNC\attacker.example\share\pic.png",
+            r"file://\??\UNC\attacker.example\share\pic.png",
+            r"file:///\??\UNC\attacker.example\share\pic.png",
+            r"file:////?/UNC/attacker.example/share/pic.png",
+            r"file://\\.\pipe\attacker.example.mp4",
+        )
+        with patch.object(Path, "resolve", spy_resolve):
+            for uri in uris:
+                with pytest.raises(ims.SourceUnsafe):
+                    asyncio.run(ims.resolve_image_source(uri, ims.ResolveContext()))
+                assert json.loads(asyncio.run(_vision_analyze_native(uri, "describe")))["success"] is False
+                assert json.loads(asyncio.run(_video_analyze_native(uri, "describe")))["success"] is False
+        assert not any("attacker.example" in p or "pipe" in p.lower() for p in resolved_calls)
+
+    def test_mime_parity_wmv_ogv_avif_audio_and_lowercase_m4a(self, tmp_path):
+        from tools.image_source import _detect_audio_mime
+        from tools.vision_tools_native_fast_path import (
+            _detect_video_or_audio_mime_type,
+            materialize_media,
+            video_analyze_native as _video_analyze_native,
+        )
+
+        wmv = tmp_path / "clip.wmv"
+        wmv.write_bytes(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c" + b"\x00" * 16)
+        assert _detect_video_or_audio_mime_type(wmv) == ("video/wmv", False)
+        res_wmv = asyncio.run(_video_analyze_native(str(wmv), "describe"))
+        assert res_wmv["_multimodal"] is True
+        assert res_wmv["content"][1]["video_url"]["url"].startswith("data:video/wmv;base64,")
+
+        ogv = tmp_path / "clip.ogv"
+        ogv.write_bytes(b"OggS" + b"\x00" * 24)
+        assert _detect_video_or_audio_mime_type(ogv) == (None, False)
+
+        # AVIF/HEIC still image disguised as .m4a must be rejected on native audio fast-path
+        fake_m4a = tmp_path / "photo.m4a"
+        fake_m4a.write_bytes(b"\x00\x00\x00\x1cftypavif" + b"\x00" * 16)
+        res_fake = json.loads(asyncio.run(_video_analyze_native(str(fake_m4a), "listen")))
+        assert res_fake["success"] is False
+
+        # Lowercase ftyp m4a brand is sniffed by image_source._detect_audio_mime
+        assert _detect_audio_mime(b"\x00\x00\x00\x18ftypm4a \x00\x00\x00\x00") == "audio/mp4"
+
+        # Aux video_analyze_tool (native_video_exts=False) rejects .flv URL before downloading
+        with (
+            patch("tools.vision_tools._validate_image_url_async", new_callable=AsyncMock, return_value=True),
+            patch("tools.vision_tools_native_fast_path.check_website_access", return_value=None),
+            patch("tools.vision_tools._download_media", new_callable=AsyncMock) as mock_dl,
+        ):
+            with pytest.raises(ValueError, match="Unsupported video format"):
+                asyncio.run(materialize_media("https://example.com/clip.flv", None, []))
+            mock_dl.assert_not_called()
+
+    def test_uppercase_https_and_data_scheme_handling(self, tmp_path):
+        from tools import image_source as ims
+        from tools.vision_tools_native_fast_path import materialize_media
+
+        # materialize_media normalizes HTTPS:// before _validate_image_url_async and _download_media
+        downloaded_urls: list[str] = []
+
+        async def fake_download(url, dest, *args, **kwargs):
+            downloaded_urls.append(url)
+            dest.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 16)
+            return dest
+
+        temp_paths: list = []
+        with (
+            patch("utils.url_safety.async_is_safe_url", new_callable=AsyncMock, return_value=True),
+            patch("tools.vision_tools_native_fast_path.check_website_access", return_value=None),
+            patch("tools.vision_tools._download_media", side_effect=fake_download),
+        ):
+            path = asyncio.run(materialize_media("HTTPS://example.com/clip.mp4", None, temp_paths))
+            try:
+                assert path.is_file()
+                assert downloaded_urls == ["https://example.com/clip.mp4"]
+            finally:
+                for tp in temp_paths:
+                    tp.unlink(missing_ok=True)
+
+        # image_source.resolve_image_source accepts uppercase HTTPS:// and DATA:
+        png_bytes = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        with (
+            patch.object(ims, "_http_block_reason", return_value=None),
+            patch.object(ims, "_download_to_bytes", new_callable=AsyncMock, return_value=png_bytes) as mock_dl,
+        ):
+            resolved = asyncio.run(ims.resolve_image_source("HTTPS://example.com/pic.png", ims.ResolveContext()))
+            assert resolved.mime == "image/png"
+            mock_dl.assert_awaited_once_with("https://example.com/pic.png")
+
+        b64_png = base64.b64encode(png_bytes).decode("ascii")
+        resolved_data = asyncio.run(ims.resolve_image_source(f"DATA:image/png;BASE64,{b64_png}", ims.ResolveContext()))
+        assert resolved_data.mime == "image/png" and resolved_data.origin == "data"

@@ -125,6 +125,18 @@ def _user_media_display_text(content: Any) -> str | None:
             continue
         else:
             caption.append(line)
+    if isinstance(content, list):
+        from agent.media_input import VIDEO_GROUP_LABEL_PREFIX
+        in_video_group = False
+        for part in content[1:]:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype in _HISTORY_TEXT_KINDS:
+                in_video_group = str(part.get("text") or "").startswith(VIDEO_GROUP_LABEL_PREFIX)
+                continue
+            if ptype in _HISTORY_DOCUMENT_KINDS or (ptype in _HISTORY_VIDEO_KINDS and not in_video_group):
+                labels.append(_history_dict_text(part, image_urls=False))
     body = "\n".join(caption).strip()
     body = "" if body in _MEDIA_CAPTIONS else body
     return "\n\n".join(x for x in (body, "\n".join(labels)) if x)

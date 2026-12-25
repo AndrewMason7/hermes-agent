@@ -380,6 +380,19 @@ def _submit_prompt_to_compute_host(
                 if sent_doc in live_docs:
                     live_docs.remove(sent_doc)
             session["attached_documents"] = live_docs
+        sent_staged = frame.get("staged_native_media")
+        if isinstance(sent_staged, dict) and sent_staged and isinstance(text, str) and "@file:" in text:
+            from agent.context_references import parse_context_references
+            referenced = {
+                ref.target
+                for ref in parse_context_references(text, plugins=False)
+                if ref.kind == "file" and ref.line_start is None
+            }
+            live_staged = session.get("staged_native_media")
+            if isinstance(live_staged, dict) and referenced:
+                for ref_key in referenced:
+                    if ref_key in sent_staged and live_staged.get(ref_key) == sent_staged[ref_key]:
+                        live_staged.pop(ref_key, None)
     return _ok(rid, {"status": "streaming", "turn_isolation": True})
 
 

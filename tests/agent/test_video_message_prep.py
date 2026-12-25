@@ -430,3 +430,67 @@ def test_gemini_25_retains_user_turn_video_but_strips_tool_result_video():
     assert outbound[0]["content"][1]["type"] == "video_url"
     assert isinstance(outbound[1]["content"], str)
     assert "Tool video" in outbound[1]["content"]
+
+
+def test_recover_before_classification_hands_native_video_refusal_to_frame_fallback():
+    """attach_native_videos refusals must hit recover_video_refused before record_media_rejection."""
+    from types import SimpleNamespace
+    from agent.turn_recovery import recover_before_classification
+
+    class _BadRequest(Exception):
+        def __init__(self, body: str, status_code: int = 400):
+            super().__init__(body)
+            self.status_code = status_code
+            self.body = body
+
+    def _mk_agent(native_video_sent: bool):
+        return SimpleNamespace(
+            provider="openrouter",
+            model="qwen/qwen-vl-max",
+            base_url="https://openrouter.ai/api/v1",
+            api_mode="chat_completions",
+            _native_video_sent=native_video_sent,
+            _video_refused_by=set(),
+            _image_rejecting_models=set(),
+            _rejected_media_modalities={},
+            log_prefix="",
+            quiet_mode=True,
+            _vprint=lambda *a, **k: None,
+        )
+
+    api_msgs = [{"role": "user", "content": [{"type": "text", "text": "[Video frames from /tmp/a.mp4 | 2 frames]"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}]}]
+    wire_kwargs = {"messages": [{"role": "user", "content": [
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}},
+        {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "mp3"}},
+    ]}]}
+
+    # 1. Explicit video_url rejection with _native_video_sent=True -> falls back to frames, no modality poison
+    ag1 = _mk_agent(True)
+    rec1, _ = recover_before_classification(ag1, _BadRequest("video_url is not supported"), messages=api_msgs, api_messages=api_msgs, api_kwargs=wire_kwargs, active_system_prompt="")
+    assert rec1 is True
+    assert ("openrouter", "qwen/qwen-vl-max", "https://openrouter.ai/api/v1") in ag1._video_refused_by
+    assert ag1._native_video_sent is False
+    assert ag1._rejected_media_modalities == {}
+
+    # 2. Generic rejection ("unexpected item type in content") with _native_video_sent=True does NOT poison audio
+    ag2 = _mk_agent(True)
+    rec2, _ = recover_before_classification(ag2, _BadRequest("unexpected item type in content"), messages=api_msgs, api_messages=api_msgs, api_kwargs=wire_kwargs, active_system_prompt="")
+    assert rec2 is True
+    assert ("openrouter", "qwen/qwen-vl-max", "https://openrouter.ai/api/v1") in ag2._video_refused_by
+    assert ag2._rejected_media_modalities == {}
+
+    # 3. Non-native_video rejection (_native_video_sent=False) still uses record_media_rejection
+    ag3 = _mk_agent(False)
+    rec3, _ = recover_before_classification(ag3, _BadRequest("video_url is not supported"), messages=api_msgs, api_messages=api_msgs, api_kwargs=wire_kwargs, active_system_prompt="")
+    assert rec3 is True
+    assert ag3._video_refused_by == set()
+    assert ag3._rejected_media_modalities == {("openrouter", "qwen/qwen-vl-max"): {"video"}}
+
+
+def test_normalize_youtube_url_handles_malformed_ports_and_ipv6_without_raising():
+    """Malformed ports and bracketed IPv6 URLs return None instead of raising ValueError."""
+    from agent.gemini_urls import normalize_youtube_url
+
+    assert normalize_youtube_url("https://youtube.com:abc/watch?v=dQw4w9WgXcQ") is None
+    assert normalize_youtube_url("https://[::1/watch?v=dQw4w9WgXcQ") is None
+    assert normalize_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"

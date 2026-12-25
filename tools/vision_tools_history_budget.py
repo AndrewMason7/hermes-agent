@@ -17,7 +17,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Generator, Optional
 
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 from agent.file_safety import is_nt_namespace_path
@@ -79,8 +79,13 @@ def resolve_repeat_cap() -> int:
 
 
 def _file_uri_to_local_path(raw: str) -> str:
+    after_scheme = raw[len("file://"):]
+    if is_nt_namespace_path(after_scheme):
+        return after_scheme
+    if after_scheme.startswith("/") and is_nt_namespace_path(after_scheme[1:]):
+        return after_scheme[1:]
     parsed = urlparse(raw)
-    path = url2pathname(unquote(parsed.path))
+    path = url2pathname(parsed.path)
     if parsed.netloc and parsed.netloc.lower() != "localhost":
         return f"//{parsed.netloc}{path}"
     return path

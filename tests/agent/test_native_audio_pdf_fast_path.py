@@ -819,3 +819,170 @@ def test_collect_turn_native_media_denies_cross_profile_staged_and_preserves_on_
         parts_own, _, _ = collect_turn_native_media(gemini_agent, sess, "Check @file:mine.pdf", tmp_path, own_home=home_a)
         assert len(parts_own) == 1
         assert "mine.pdf" not in sess["staged_native_media"]
+
+
+def test_model_override_precedence_and_default_fill_gap():
+    """providers.<p>.models.<m> beats model_overrides; _default only fills catalog misses and never shadows exact aliases."""
+    from agent.native_media_routing import (
+        _lookup_supports_audio,
+        _lookup_supports_pdf,
+        _lookup_supports_video,
+        _model_override_modality,
+    )
+
+    cfg_prec = {
+        "providers": {
+            "gemini": {
+                "models": {
+                    "gemini-3-flash": {"supports_video": True, "supports_audio": True, "supports_pdf": True},
+                },
+            },
+        },
+        "model_overrides": {
+            "gemini": {
+                "gemini-3-flash": {"supports_video": False, "supports_audio": False, "supports_pdf": False},
+            },
+        },
+    }
+    assert _lookup_supports_pdf("gemini", "gemini-3-flash", cfg_prec, allow_network=False) is True
+    assert _lookup_supports_video("gemini", "gemini-3-flash", cfg_prec, allow_network=False) is True
+    assert _lookup_supports_audio("gemini", "gemini-3-flash", cfg_prec, allow_network=False) is True
+
+    # _default must NOT shadow a catalog-known model, but DOES fill the gap on a catalog miss
+    cfg_def = {"model_overrides": {"gemini": {"_default": {"supports_pdf": False, "supports_video": False, "supports_audio": False}}}}
+    known_info = ModelInfo(
+        id="gemini-2.5-pro", name="gemini-2.5-pro", family="gemini", provider_id="google",
+        input_modalities=("text", "image", "audio", "video", "pdf"),
+    )
+    with patch("agent.models_dev.get_model_info", return_value=known_info):
+        assert _lookup_supports_pdf("gemini", "gemini-2.5-pro", cfg_def, allow_network=False) is True
+        assert _lookup_supports_video("gemini", "gemini-2.5-pro", cfg_def, allow_network=False) is True
+        assert _lookup_supports_audio("gemini", "gemini-2.5-pro", cfg_def, allow_network=False) is True
+    with patch("agent.models_dev.get_model_info", return_value=None):
+        assert _lookup_supports_pdf("gemini", "gemini-99-unknown", cfg_def, allow_network=False) is False
+        assert _lookup_supports_video("gemini", "gemini-99-unknown", cfg_def, allow_network=False) is False
+        assert _lookup_supports_audio("gemini", "gemini-99-unknown", cfg_def, allow_network=False) is False
+
+    # Alias _default must not shadow an exact model under canonical/models.dev key; mixed case & requested_provider work
+    cfg_alias = {
+        "model_overrides": {
+            "gemini": {"_default": {"supports_pdf": False}},
+            "google": {"Gemini-99-New": {"supports_pdf": True}},
+            "my-proxy": {"custom-audio": {"supports_audio": True}},
+        },
+    }
+    assert _model_override_modality(cfg_alias, "gemini", "gemini-99-new", "supports_pdf") is True
+    assert _model_override_modality(cfg_alias, "custom", "custom-audio", "supports_audio", requested_provider="my-proxy") is True
+
+
+def test_prepare_audio_route_preserves_native_gemini_and_flattens_tool_audio():
+    """Uncataloged Gemini & model_overrides keep native audio; strict providers flatten tool audio; audio_url stripped off-Gemini."""
+    from agent.vision_message_prep import media_part_budget_chars
+
+    class _RealAgent(VisionMessagePrepMixin):
+        def __init__(self, provider, model, api_mode="chat_completions", base_url=""):
+            self.provider = provider
+            self.model = model
+            self.api_mode = api_mode
+            self.base_url = base_url
+            self.requested_provider = provider
+            self._no_list_tool_content_models = set()
+            self._image_rejecting_models = set()
+
+    # 1. Uncataloged Gemini model keeps native {"type": "audio"} even on cold models.dev cache
+    gem = _RealAgent("gemini", "gemini-4-helium")
+    aud_msg = [{"role": "user", "content": [{"type": "text", "text": "Listen"}, {"type": "audio", "mime_type": "audio/mpeg", "data": _TINY_WAV_B64}]}]
+    with patch("hermes_cli.config.load_config", return_value={}), patch("agent.models_dev.get_model_info", return_value=None):
+        out_gem = gem._prepare_messages_for_non_vision_model(aud_msg)
+    assert out_gem[0]["content"][1]["type"] == "audio"
+
+    # 2. model_overrides.supports_audio=True on custom Gemini model is preserved through _prepare_audio_for_route
+    cfg_ov = {"model_overrides": {"gemini": {"gemini-99-custom": {"supports_audio": True}}}}
+    gem_ov = _RealAgent("gemini", "gemini-99-custom")
+    with patch("hermes_cli.config.load_config", return_value=cfg_ov), patch("agent.models_dev.get_model_info", return_value=None):
+        out_ov = gem_ov._prepare_messages_for_non_vision_model(aud_msg)
+    assert out_ov[0]["content"][1]["type"] == "audio"
+
+    # 3. DeepSeek (strict OpenAI-compat) flattens tool-result audio lists to plain string
+    ds = _RealAgent("deepseek", "deepseek-chat")
+    tool_aud = [{"role": "tool", "tool_call_id": "t1", "content": [{"type": "text", "text": "Clip"}, {"type": "audio", "mime_type": "audio/mpeg", "data": _TINY_WAV_B64}]}]
+    with patch("hermes_cli.config.load_config", return_value={}):
+        out_ds = ds._prepare_messages_for_non_vision_model(tool_aud)
+    assert isinstance(out_ds[0]["content"], str)
+    assert "Clip" in out_ds[0]["content"] and "audio omitted" in out_ds[0]["content"].lower()
+
+    # 4. Non-Gemini audio-capable route strips {"type": "audio_url", ...} on user turns
+    astra = _RealAgent("openrouter", "openai/gpt-6.3-astra", base_url="https://openrouter.ai/api/v1")
+    au_msg = [{"role": "user", "content": [{"type": "text", "text": "Hear"}, {"type": "audio_url", "audio_url": {"url": f"data:audio/mpeg;base64,{_TINY_WAV_B64}"}}]}]
+    with patch("hermes_cli.config.load_config", return_value={"agent": {"audio_input_mode": "native"}}):
+        out_au = astra._prepare_messages_for_non_vision_model(au_msg)
+    assert out_au[0]["content"][1]["type"] == "text" and "omitted" in out_au[0]["content"][1]["text"].lower()
+
+    # 5. media_part_budget_chars prices Gemini {"type": "audio", "data": ...} non-zero
+    gem_audio_part = {"type": "audio", "mime_type": "audio/mpeg", "data": "A" * 64_000}
+    assert media_part_budget_chars(gem_audio_part, 6000, 4) >= 4_000
+
+    # 6. _model_supports_document passes api_mode to _lookup_supports_pdf
+    bed = _RealAgent("bedrock", "us.anthropic.claude-sonnet-4-6", api_mode="anthropic_messages")
+    seen_kwargs: dict = {}
+
+    def _spy_lookup(*args, **kwargs):
+        seen_kwargs.update(kwargs)
+        return True
+
+    with patch("hermes_cli.config.load_config", return_value={}), patch("agent.native_media_routing._lookup_supports_pdf", side_effect=_spy_lookup):
+        assert bed._model_supports_document() is True
+    assert seen_kwargs.get("api_mode") == "anthropic_messages"
+
+
+def test_media_stripping_preserves_cache_control_breakpoints():
+    """Stripping unsupported media parts preserves Anthropic/OpenRouter cache_control breakpoints."""
+    from types import SimpleNamespace
+
+    cc = {"type": "ephemeral", "ttl": "1h"}
+
+    class _AntAgent(VisionMessagePrepMixin):
+        provider = "anthropic"
+        model = "claude-sonnet-4-6"
+        api_mode = "anthropic_messages"
+        base_url = ""
+        requested_provider = "anthropic"
+        _no_list_tool_content_models = set()
+
+    ant = _AntAgent()
+    user_vid = [{"role": "user", "content": [{"type": "text", "text": "Watch"}, {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}, "cache_control": dict(cc)}]}]
+    user_aud = [{"role": "user", "content": [{"type": "text", "text": "Hear"}, {"type": "audio", "mime_type": "audio/mpeg", "data": _TINY_WAV_B64, "cache_control": dict(cc)}]}]
+    with patch("hermes_cli.config.load_config", return_value={}):
+        out_vid = ant._prepare_messages_for_non_vision_model(user_vid)
+        out_aud = ant._prepare_messages_for_non_vision_model(user_aud)
+    assert out_vid[0]["content"][-1].get("cache_control") == cc
+    assert out_aud[0]["content"][-1].get("cache_control") == cc
+
+    # Reactive media-rejection strip relocates cache_control onto surviving part or placeholder block
+    ag = SimpleNamespace(provider="openrouter", model="anthropic/claude-sonnet-4-6", _image_rejecting_models=set(), _rejected_media_modalities={})
+    msgs = [
+        {"role": "user", "content": [{"type": "text", "text": "Read"}, {"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64, "cache_control": dict(cc)}]},
+        {"role": "user", "content": [{"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64, "cache_control": dict(cc)}]},
+    ]
+    assert record_media_rejection(ag, "document input is not supported", msgs) == "document"
+    assert strip_images_for_rejecting_model(ag, msgs) is True
+    assert msgs[0]["content"][-1].get("cache_control") == cc
+    assert isinstance(msgs[1]["content"], list) and msgs[1]["content"][-1].get("cache_control") == cc
+
+
+def test_bedrock_converse_preserves_non_part_json_list_tool_results():
+    """Bedrock Converse keeps arbitrary JSON-list tool results while still stripping base64 media."""
+    _, conv_json = convert_messages_to_converse([
+        {"role": "tool", "tool_call_id": "c1", "content": [{"id": 1, "status": "ok"}]},
+        {"role": "tool", "tool_call_id": "c2", "content": []},
+    ])
+    texts = [b["toolResult"]["content"][0]["text"] for b in conv_json[0]["content"]]
+    assert '"status": "ok"' in texts[0]
+    assert texts[1] == "[]"
+
+    _, conv_media = convert_messages_to_converse([
+        {"role": "tool", "tool_call_id": "c3", "content": [{"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64, "filename": "a.pdf"}]},
+    ])
+    media_text = conv_media[0]["content"][0]["toolResult"]["content"][0]["text"]
+    assert _TINY_PDF_B64 not in media_text
+    assert "a.pdf" in media_text

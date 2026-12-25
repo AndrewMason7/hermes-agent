@@ -673,6 +673,7 @@ class _TurnRun:
     error_retained: bool = False
     error_detail: str = ""
     prompt_text: str = ""
+    routed_attachments: list[str] = dataclasses.field(default_factory=list)
     marker_key: str = ""
     receipt_attempted: bool = False
 
@@ -920,6 +921,7 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
             )
     st.prompt_text = prompt if isinstance(prompt, str) else ""
     all_route_attachments = [*images, *native_av_paths]
+    st.routed_attachments = all_route_attachments
     run_message: Any = _route_turn_images(agent, prompt, all_route_attachments) if all_route_attachments else prompt
     with session["history_lock"]:
         docs = list(session.pop("_turn_attached_documents", []))
@@ -1018,12 +1020,13 @@ def _invoke_agent(
     # Audio/video turns persist the model's own message; frame the durable row from the pre-reply
     # form so the quote note never leaks into the transcript.
     persisted_run_message = run_message if persist_run_message is None else persist_run_message
+    persist_attachments = list(getattr(st, "routed_attachments", None) or images)
     st.run_kwargs = run_kwargs = {
         "conversation_history": list(st.history),
         "stream_callback": _stream,
         "persist_user_message": (
-            _persist_turn_message(prompt, images, persisted_run_message)
-            if (images or (isinstance(prompt, str) and isinstance(persisted_run_message, list))) else prompt)}
+            _persist_turn_message(prompt, persist_attachments, persisted_run_message)
+            if (persist_attachments or (isinstance(prompt, str) and isinstance(persisted_run_message, list))) else prompt)}
     try:
         run_params = inspect.signature(agent.run_conversation).parameters
     except (TypeError, ValueError):

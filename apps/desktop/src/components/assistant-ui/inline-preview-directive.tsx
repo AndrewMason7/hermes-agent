@@ -82,7 +82,7 @@ const SIZE_MESSAGE_TYPE = 'hermes-inline-preview-size'
 const INTENT_MESSAGE_TYPE = 'hermes-inline-preview-intent'
 const INTENT_ACK_MESSAGE_TYPE = 'hermes-inline-preview-intent-ack'
 
-/** Prompt length cap for a widget intent — a sentence, not a payload dump.
+/** Prompt length cap for a widget intent (bounds structured widget payloads).
  *  Over-length intents are REJECTED back to the widget, never truncated: a
  *  sliced JSON payload reaches the agent as garbage while the widget thinks
  *  it sent. */

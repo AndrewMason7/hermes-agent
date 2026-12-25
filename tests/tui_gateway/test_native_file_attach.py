@@ -306,3 +306,100 @@ def test_collect_turn_native_media_split_routes_local_av_to_upstream_and_keeps_p
         )
     assert av_fallback == []
     assert [p["type"] for p in direct_parts] == ["video_url", "audio"]
+
+
+def test_staged_native_media_enforces_reference_path_allowlist(tmp_path: Path, monkeypatch):
+    """Finding #4: staged_entries must enforce _ensure_reference_path_allowed (e.g. ~/.ssh, skills/.hub),
+    not just _is_secret_file_arg, even when cwd is HOME and file.attach staged the path in place."""
+    from agent.native_media_refs import resolve_native_media_file_refs
+
+    fake_home = tmp_path / "home"
+    ssh_dir = fake_home / ".ssh"
+    ssh_dir.mkdir(parents=True)
+    ssh_pdf = ssh_dir / "keys.pdf"
+    ssh_pdf.write_bytes(_TINY_PDF)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    staged = {
+        ".ssh/keys.pdf": {
+            "path": str(ssh_pdf),
+            "filename": "keys.pdf",
+            "kind": "document",
+            "mime_type": "application/pdf",
+        }
+    }
+    flags = {"audio": True, "video": True, "document": True}
+    queued, spans = resolve_native_media_file_refs(
+        "Read @file:.ssh/keys.pdf", fake_home, flags, staged_entries=staged,
+    )
+    assert queued == []
+    assert spans == set()
+
+
+def test_tui_file_ref_video_persist_preserves_video_group_label_and_mixed_doc_projection(tmp_path: Path):
+    """Findings #1 and #6:
+    (1) _invoke_agent passes st.routed_attachments (including @file: native_av_paths) to _persist_turn_message
+        so VIDEO_GROUP_LABEL_PREFIX and [Video attached at: ...] are NOT stripped on persistence.
+    (6) _user_media_display_text preserves [document: ...] and standalone YouTube [video] labels beside video hints."""
+    from agent.media_input import VIDEO_GROUP_LABEL_PREFIX
+    from tui_gateway import prompt_turn, server
+    from tui_gateway.session_history import _user_media_display_text
+
+    mp4 = tmp_path / "clip.mp4"
+    mp4.write_bytes(_TINY_MP4)
+    video_run_msg = [
+        {"type": "text", "text": f"Watch @file:clip.mp4\n\n[Video attached at: {mp4} | 5.0s]"},
+        {"type": "document", "mime_type": "application/pdf", "data": "JVBERi0=", "filename": "slides.pdf"},
+        {"type": "video_url", "video_url": {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}},
+        {"type": "text", "text": f"{VIDEO_GROUP_LABEL_PREFIX}{mp4} | 2 frames in order, one every 2.5s; no soundtrack]"},
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}},
+    ]
+
+    captured: dict = {}
+
+    class _FakeAgent:
+        provider = "gemini"
+        model = "gemini-2.5-flash"
+        session_id = "s-av-persist"
+
+        def run_conversation(self, user_message, **kwargs):
+            captured["user_message"] = user_message
+            captured["persist_user_message"] = kwargs.get("persist_user_message")
+            return {"final_response": "ok", "messages": []}
+
+    session = {
+        "session_key": "s-av-persist",
+        "history": [],
+        "history_lock": threading.Lock(),
+        "transport": None,
+    }
+    st = prompt_turn._TurnRun(_FakeAgent(), None, None, receipt_committed=True)
+    st.routed_attachments = [str(mp4)]
+
+    with (
+        patch.object(server, "_is_bot_mode_session", return_value=False),
+        patch.object(server, "_load_interim_assistant_messages", return_value=False),
+        patch.object(server, "_adopt_submit_user_row", return_value=None),
+        patch.object(server, "_start_usage_ticker", return_value=(threading.Event(), SimpleNamespace(join=lambda: None))),
+        patch("agent.media_input._resolve_ffmpeg_tool", return_value=None),
+    ):
+        server._invoke_agent(
+            "s-av-persist", session, st, "Watch @file:clip.mp4", video_run_msg, None, [], None, None,
+            persist_run_message=video_run_msg,
+        )
+
+    persisted = captured["persist_user_message"]
+    assert persisted == video_run_msg
+    assert any(
+        isinstance(p, dict) and p.get("type") == "text" and p["text"].startswith(VIDEO_GROUP_LABEL_PREFIX)
+        for p in persisted
+    )
+
+    # Finding #6: _user_media_display_text keeps video hint + [document: slides.pdf] + standalone [video],
+    # without duplicating frames inside the video group.
+    projected = _user_media_display_text(video_run_msg)
+    assert projected is not None
+    assert f"[Video attached at: {mp4} | 5.0s]" in projected
+    assert "[document: slides.pdf]" in projected
+    assert projected.count("[video]") == 1
+    assert "data:image/jpeg;base64," not in projected

@@ -970,18 +970,20 @@ def _has_aux_vision_client() -> bool:
 
 
 def check_video_requirements() -> bool:
-    """Video/audio gate (``video_analyze``): native fast-path OR aux vision client."""
-    from tools.vision_tools_native_fast_path import should_use_native_video_fast_path  # health: allow PLC0415 -- breaks circular import with vision_tools_native_fast_path
-    return should_use_native_video_fast_path() or _has_aux_vision_client()
+    """Video/audio gate (``video_analyze``): native video/audio fast-path OR aux vision client."""
+    from tools.vision_tools_native_fast_path import (  # health: allow PLC0415 -- breaks circular import with vision_tools_native_fast_path
+        should_use_native_audio_fast_path,
+        should_use_native_video_fast_path,
+    )
+    return should_use_native_video_fast_path() or should_use_native_audio_fast_path() or _has_aux_vision_client()
 
 
 def check_vision_requirements() -> bool:
     """Image gate (``vision_analyze``): an aux vision client OR the native fast
     path. The handler attaches pixels straight to a vision-capable main model, so a main model on a
     provider the aux resolver does not know (OAuth, local vLLM) must not hide a working tool (#47149).
-    ``video_analyze`` keeps the aux-only gate — its handler has no native path.
     """
-    return _should_use_native_vision_fast_path() or check_video_requirements()
+    return _should_use_native_vision_fast_path() or _has_aux_vision_client()
 
 
 from tools.registry import registry, tool_error

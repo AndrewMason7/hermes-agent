@@ -403,16 +403,25 @@ def _strip_media_types_from_messages(
             continue
         new_parts = []
         removed_types: set[str] = set()
+        relocated_cc: Optional[dict] = None
         for p in content:
             if isinstance(p, dict) and p.get("type") in media_types:
                 removed_types.add(str(p.get("type")))
+                if isinstance(cc := p.get("cache_control"), dict):
+                    relocated_cc = dict(cc)
             else:
                 new_parts.append(p)
         if removed_types:
             found = True
+            has_remaining_cc = any(isinstance(p, dict) and "cache_control" in p for p in new_parts)
             if new_parts:
-                if msg.get("role") == "tool" and not any(
-                    isinstance(p, dict) and p.get("type") in _ALL_MEDIA_PART_TYPES for p in new_parts
+                if relocated_cc is not None and not has_remaining_cc and isinstance(new_parts[-1], dict):
+                    new_parts[-1] = {**new_parts[-1], "cache_control": relocated_cc}
+                    has_remaining_cc = True
+                if (
+                    msg.get("role") == "tool"
+                    and not has_remaining_cc
+                    and not any(isinstance(p, dict) and p.get("type") in _ALL_MEDIA_PART_TYPES for p in new_parts)
                 ):
                     text_bits = [str(p.get("text") or "") for p in new_parts if isinstance(p, dict) and p.get("type") == "text"]
                     eff_label = _removed_media_label(removed_types, label)
@@ -423,7 +432,11 @@ def _strip_media_types_from_messages(
                 msg.pop(_DB_PERSISTED_MARKER, None)
             elif msg.get("role") == "tool" or msg.get("tool_calls") or (preserve_empty_user and msg.get("role") == "user"):
                 eff_label = _removed_media_label(removed_types, label)
-                msg["content"] = f"[{eff_label} content removed — server does not support {eff_label} input]"
+                placeholder = f"[{eff_label} content removed — server does not support {eff_label} input]"
+                if relocated_cc is not None:
+                    msg["content"] = [{"type": "text", "text": placeholder, "cache_control": relocated_cc}]
+                else:
+                    msg["content"] = placeholder
                 msg.pop(_DB_PERSISTED_MARKER, None)
             else:
                 to_delete.append(i)

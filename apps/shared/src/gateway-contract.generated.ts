@@ -7362,7 +7362,7 @@ export interface RpcMethods {
   'image.attach': { params: ImageAttachParams; result: AttachedImageResult }
   /** Queue an image uploaded as base64 (remote client); reply mirrors image.attach. */
   'image.attach_bytes': { params: ImageAttachBytesParams; result: AttachedImageResult }
-  /** Drop a queued image or audio/video clip before the turn is sent. */
+  /** Drop a queued image, audio/video clip, or native PDF before the turn is sent. */
   'image.detach': { params: ImageDetachParams; result: ImageDetachResult }
   /** Generate an image through the tool's provider dispatcher and hand the renderer a data URL. */
   'image.generate': { params: ImageGenerateParams; result: ImageGenerateResult }

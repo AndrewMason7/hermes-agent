@@ -195,8 +195,8 @@ def test_canonical_gateway_local_file_refs_native_media_and_mixed_expansion(tmp_
             self._model = model
             self._st = SimpleNamespace(persistent=PersistentState())
 
-        def _resolve_session_agent_runtime(self, *, source, session_key, record_notice=True):
-            del source, session_key, record_notice
+        def _resolve_session_agent_runtime(self, *, source, session_key, record_notice=True, user_config=None):
+            del source, session_key, record_notice, user_config
             return self._model, {"provider": self._provider, "base_url": "", "requested_provider": self._provider}
 
         def _session_state(self, session_key):
@@ -652,3 +652,128 @@ def test_prepare_inbound_delegates_av_to_upstream_and_preserves_hx017(tmp_path: 
     with caplog.at_level(logging.WARNING, logger="gateway.run_turn_runner"):
         tr._native_image_run_message()
     assert all("very_private_invoice_path" not in rec.getMessage() for rec in caplog.records if rec.levelno >= logging.WARNING)
+
+
+def test_gateway_local_av_delegation_respects_media_input_modes_and_reclassified_audio(tmp_path: Path):
+    """Finding #2: Platform.LOCAL @file: AV delegates to upstream media_input ONLY when
+    _decide_media_input_modes returns 'native'; unlisted Gemini models materialize directly,
+    and an audio-only .mp4 reclassified by _settle_video_kind obeys audio_input_mode='text'."""
+    import asyncio
+    from gateway.config import Platform
+    from gateway.session_context_refs import authored_reference_context
+
+    mp4_path = tmp_path / "clip.mp4"
+    mp4_path.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00")
+    wav_path = tmp_path / "voice.wav"
+    wav_path.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+    class _ModeRunner(GatewayInboundMixin):
+        def __init__(self, model: str, modes: tuple[str, str]):
+            self._model = model
+            self._modes = modes
+            self._st = SimpleNamespace(persistent=PersistentState())
+
+        def _resolve_session_agent_runtime(self, *, source=None, session_key=None, record_notice=True, user_config=None):
+            del source, session_key, record_notice, user_config
+            return self._model, {"provider": "gemini", "base_url": "", "requested_provider": "gemini"}
+
+        def _decide_media_input_modes(self, *, source=None, session_key=None):
+            del source, session_key
+            return self._modes
+
+        def _session_state(self, session_key):
+            del session_key
+            return self._st
+
+        def _peek_session_state(self, session_key):
+            del session_key
+            return self._st
+
+        def _adapter_for_source(self, source):
+            del source
+
+        def _consume_pending_native_image_paths(self, session_key):
+            del session_key
+            return []
+
+        async def _inbound_model_context_length(self, source, session_key):
+            del source, session_key
+            return 128_000
+
+    # 1. Unlisted Gemini model: native_user_media_flags=True, upstream media_input=("text", "text").
+    #    authored_reference_context emits guidance notes AND TurnRunner materializes directly.
+    runner_unlisted = _ModeRunner("gemini-3.5-experimental-unlisted", ("text", "text"))
+    source = SimpleNamespace(platform=Platform.LOCAL, chat_id="local-unlisted")
+    event = SimpleNamespace(message_id="m-unlisted", text="Check @file:clip.mp4 @file:voice.wav")
+    with (
+        patch("hermes_cli.config.load_config", return_value={}),
+        patch("gateway.session_context_refs._inbound_cwd", return_value=str(tmp_path)),
+    ):
+        rendered, attached = asyncio.run(
+            authored_reference_context(runner_unlisted, event, source, "s-unlisted", event.text)
+        )
+    expanded = f"{rendered}{attached}"
+    assert "Attached video natively: clip.mp4" in expanded
+    assert "Attached audio natively: voice.wav" in expanded
+
+    upstream_calls: list[dict] = []
+    tr_unlisted = TurnRunner(runner_unlisted, SimpleNamespace(session_key="s-unlisted", message=expanded, source=source))
+    with patch(
+        "gateway.run_inbound_native_media.native_media_run_content",
+        side_effect=lambda _t, _m, _i, media: upstream_calls.append(dict(media)),
+    ):
+        out_unlisted = tr_unlisted._native_image_run_message()
+    assert upstream_calls == []
+    assert isinstance(out_unlisted, list)
+    assert [p["type"] for p in out_unlisted] == ["text", "video_url", "audio"]
+
+    # 2. Audio-only .mp4 when audio_mode="text" and video_mode="native":
+    #    _settle_video_kind moves it to audio -> TurnRunner drops it from native media and adds a path note.
+    runner_reclass = _ModeRunner("gemini-2.5-flash", ("text", "native"))
+    runner_reclass._st.persistent.native_media_attachments = [
+        {"kind": "video", "path": str(mp4_path), "mime_type": "video/mp4", "filename": "clip.mp4"},
+    ]
+    tr_reclass = TurnRunner(
+        runner_reclass, SimpleNamespace(session_key="s-reclass", message="Listen to this", source=source)
+    )
+    with (
+        patch("gateway.run_inbound_native_media._settle_video_kind", return_value=([str(mp4_path)], [])),
+        patch(
+            "gateway.run_inbound_native_media.native_media_run_content",
+            side_effect=lambda _t, _m, _i, media: upstream_calls.append(dict(media)),
+        ),
+    ):
+        out_reclass = tr_reclass._native_image_run_message()
+    assert upstream_calls == []
+    assert isinstance(out_reclass, str)
+    assert f"[Attached audio: clip.mp4 ({mp4_path})]" in out_reclass
+    assert out_reclass.endswith("Listen to this")
+
+
+def test_turn_runner_skipped_pdf_merges_fallback_into_first_text_part_for_image_projection(tmp_path: Path):
+    """Finding #7: Mixed image + skipped PDF merges fallback notes into parts[0]['text'] so
+    _user_image_display_text still projects @image: refs instead of leaking raw base64."""
+    from tui_gateway.session_history import _user_image_display_text
+
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    img_path = tmp_path / "shot.png"
+    img_path.write_bytes(png_bytes)
+    missing_pdf = tmp_path / "gone.pdf"
+
+    tr = object.__new__(TurnRunner)
+    tr._runner = SimpleNamespace(
+        _consume_pending_native_image_paths=lambda sid: [str(img_path)],
+        _consume_pending_native_media_attachments=lambda sid: [
+            {"kind": "document", "path": str(missing_pdf), "mime_type": "application/pdf", "filename": "gone.pdf"},
+        ],
+    )
+    tr._ctx = SimpleNamespace(session_key="s-mix-skip", message="Check both")
+    out = tr._native_image_run_message()
+    assert isinstance(out, list)
+    assert [p["type"] for p in out] == ["text", "image_url"]
+    assert "gone.pdf" in out[0]["text"]
+    projected = _user_image_display_text(out)
+    assert projected is not None
+    assert "data:image/png;base64," not in projected
+    assert f"@image:{img_path}" in projected
+    assert "gone.pdf" in projected

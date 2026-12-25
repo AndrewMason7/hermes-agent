@@ -871,7 +871,11 @@ def _claim_submit_turn(
     the ledger-owner forward and image unstaging take it)."""
     original = text
     if token := params.get("goal_resume"):
-        media = bool(session.get("attached_images") or session.get("attached_media"))
+        media = bool(
+            session.get("attached_images")
+            or session.get("attached_media")
+            or session.get("attached_documents")
+        )
         text = _resolved_resume_text(session, text, token, media=media)  # ty: ignore[unresolved-reference]  # server globals
         if text is None:
             return _ok(rid, {"status": "cancelled"}), {}, None  # ty: ignore[unresolved-reference]  # server globals
@@ -1293,7 +1297,13 @@ def _(rid, params: dict) -> dict:
                 if len(session.get("attached_documents", [])) >= MAX_NATIVE_ATTACHMENTS_PER_TURN:
                     return _err(rid, 5028, f"Maximum {MAX_NATIVE_ATTACHMENTS_PER_TURN} PDF attachments per turn")
             pdf_bytes = read_file_bounded_nofollow(str(pdf_path), max_bytes=MAX_NATIVE_MEDIA_RAW_BYTES)
-            if pdf_bytes is not None and is_safe_native_pdf_bytes(pdf_bytes):
+            if pdf_bytes is not None and is_valid_pdf_bytes(pdf_bytes):
+                if not is_safe_native_pdf_bytes(pdf_bytes):
+                    return _err(
+                        rid,
+                        4017,
+                        "PDF contains sensitive/redacted content or undecodable streams and cannot be attached natively or rendered as images; use file.attach / read_file instead",
+                    )
                 data_url = f"data:application/pdf;base64,{_b64.b64encode(pdf_bytes).decode('ascii')}"
                 try:
                     stored_path, _ = _stage_session_file_attachment(

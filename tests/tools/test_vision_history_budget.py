@@ -265,3 +265,34 @@ def test_repeat_budget_isolated_across_two_hermes_homes(tmp_path, monkeypatch):
         # Releasing home_b's key must never decrement home_a's counter
         refusal_a3, _ = reserve_embed(shared_img)
         assert refusal_a3 is not None
+
+
+def test_file_uri_single_unquote_and_nt_namespace_safety(tmp_path):
+    """file:// URIs decode percent-escapes once (%2520 -> %20) and preserve NT-namespace paths without resolve()."""
+    from pathlib import Path
+    from unittest.mock import patch
+    from tools.vision_tools_native_fast_path import _parse_file_uri
+
+    literal_pct = tmp_path / "report%20v1.mp4"
+    literal_pct.write_bytes(b"\x00" * 16)
+    uri = f"file://{tmp_path.as_posix()}/report%2520v1.mp4"
+    assert _parse_file_uri(uri).endswith("report%20v1.mp4")
+    assert budget._file_uri_to_local_path(uri).endswith("report%20v1.mp4")
+    assert budget._image_key(uri) == budget._image_key(str(literal_pct))
+
+    resolved_calls: list[str] = []
+    orig_resolve = Path.resolve
+
+    def spy_resolve(self, *args, **kwargs):
+        resolved_calls.append(str(self))
+        return orig_resolve(self, *args, **kwargs)
+
+    with patch.object(Path, "resolve", spy_resolve):
+        for nt_uri in (
+            r"file://\??\UNC\attacker.example\share\clip.mp4",
+            r"file:///\??\UNC\attacker.example\share\clip.mp4",
+            r"file:////?/UNC/attacker.example/share/clip.mp4",
+            r"file://\\.\pipe\attacker.example.mp4",
+        ):
+            assert budget._image_key(nt_uri).startswith("nt:")
+    assert not any("attacker.example" in p or "pipe" in p.lower() for p in resolved_calls)

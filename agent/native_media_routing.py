@@ -98,30 +98,112 @@ def _provider_base_url_for_video_route(
     return ""
 
 
+def _model_override_provider_keys(
+    cfg: dict[str, Any], provider: str, *, requested_provider: str = "",
+) -> list[str]:
+    p_clean = _ir._clean_str(provider)
+    p_low = p_clean.lower()
+    req_clean = _ir._clean_str(requested_provider)
+    req_low = req_clean.lower()
+    canonical = _ir._canonical_provider(p_clean)
+    from agent.models_dev import _models_dev_id
+    mdev_id = _models_dev_id(canonical or p_low, config=cfg) or ""
+    raw_keys: list[str] = []
+    for candidate in (req_clean, req_low, p_clean, p_low, canonical, mdev_id):
+        if not candidate:
+            continue
+        raw_keys.append(candidate)
+        if candidate.lower().startswith("custom:") and candidate[len("custom:"):]:
+            raw_keys.append(candidate[len("custom:"):])
+    return list(dict.fromkeys(raw_keys))
+
+
 def _model_override_modality(
-    cfg: Optional[dict[str, Any]], provider: str, model: str, key: str,
+    cfg: Optional[dict[str, Any]],
+    provider: str,
+    model: str,
+    key: str,
+    *,
+    requested_provider: str = "",
+    default_only: bool = False,
 ) -> Optional[bool]:
-    """Read an explicit ``model_overrides`` boolean flag (e.g. ``supports_pdf``) without patching ``models_dev.py``."""
+    """Read a ``model_overrides`` boolean flag (e.g. ``supports_pdf``) without patching ``models_dev.py``.
+
+    ``default_only=False`` checks explicit per-model entries across all provider aliases (exact, then
+    case-insensitive, skipping ``_default``). ``default_only=True`` checks fill-gap ``_default`` entries
+    (provider-scoped, then global) for catalog misses only.
+    """
     if not isinstance(cfg, dict):
         return None
     overrides = cfg.get("model_overrides")
     if not isinstance(overrides, dict):
         return None
-    p_low = _ir._clean_str(provider).lower()
-    canonical = _ir._canonical_provider(provider)
-    from agent.models_dev import _models_dev_id
-    mdev_id = _models_dev_id(canonical or p_low, config=cfg) or ""
-    m_low = _ir._clean_str(model).lower()
-    for p_key in dict.fromkeys(filter(None, (provider, p_low, canonical, mdev_id))):
-        prov_map = overrides.get(p_key)
-        if not isinstance(prov_map, dict):
-            continue
-        for candidate in (model, m_low, "_default"):
-            entry = prov_map.get(candidate)
-            if isinstance(entry, dict) and key in entry:
+    p_keys = _model_override_provider_keys(cfg, provider, requested_provider=requested_provider)
+    if default_only:
+        for p_key in p_keys:
+            prov_map = overrides.get(p_key)
+            if isinstance(prov_map, dict) and isinstance(entry := prov_map.get("_default"), dict) and key in entry:
                 coerced = _ir._coerce_capability_bool(entry.get(key))
                 if coerced is not None:
                     return coerced
+        if isinstance(global_def := overrides.get("_default"), dict) and key in global_def:
+            return _ir._coerce_capability_bool(global_def.get(key))
+        return None
+    m_clean = _ir._clean_str(model)
+    m_low = m_clean.lower()
+    if not m_clean:
+        return None
+    for p_key in p_keys:
+        prov_map = overrides.get(p_key)
+        if not isinstance(prov_map, dict):
+            continue
+        entry = prov_map.get(m_clean)
+        if not isinstance(entry, dict):
+            entry = next(
+                (
+                    val for mid, val in prov_map.items()
+                    if isinstance(mid, str) and mid != "_default" and mid.lower() == m_low and isinstance(val, dict)
+                ),
+                None,
+            )
+        if isinstance(entry, dict) and key in entry:
+            coerced = _ir._coerce_capability_bool(entry.get(key))
+            if coerced is not None:
+                return coerced
+    return None
+
+
+def _resolve_requested_provider(provider_clean: str, model_clean: str, requested_provider: str) -> str:
+    requested_clean = _ir._clean_str(requested_provider)
+    if (
+        not requested_clean
+        and _ir._runtime_main("provider").lower() == provider_clean.lower()
+        and _ir._runtime_main("model") == model_clean
+    ):
+        requested_clean = _ir._runtime_main("requested_provider")
+    return requested_clean
+
+
+def _config_modality_override(
+    cfg: Optional[dict[str, Any]],
+    provider_clean: str,
+    model_clean: str,
+    *,
+    requested_clean: str,
+    canonical: str,
+    keys: tuple[str, str],
+) -> Optional[bool]:
+    """Main-scoped ``model.supports_<kind>``, ``providers.<p>.models.<m>``, and legacy ``custom_providers``."""
+    scoped_cfg = _media_input._main_scoped_cfg(cfg, provider_clean, model_clean, requested_clean, keys)
+    override = _ir._supports_vision_override(
+        scoped_cfg, provider_clean, model_clean, requested_provider=requested_clean, keys=keys,
+    )
+    if override is not None:
+        return override
+    if canonical and canonical != provider_clean:
+        return _ir._supports_vision_override(
+            scoped_cfg, canonical, model_clean, requested_provider=requested_clean, keys=keys,
+        )
     return None
 
 
@@ -138,29 +220,18 @@ def _lookup_supports_pdf(
     """Return True/False when native PDF input capability is known, None if unknown."""
     provider_clean = _ir._clean_str(provider)
     model_clean = _ir._clean_str(model)
-    requested_clean = _ir._clean_str(requested_provider)
-    if (
-        not requested_clean
-        and _ir._runtime_main("provider").lower() == provider_clean.lower()
-        and _ir._runtime_main("model") == model_clean
-    ):
-        requested_clean = _ir._runtime_main("requested_provider")
+    requested_clean = _resolve_requested_provider(provider_clean, model_clean, requested_provider)
+    canonical = _ir._canonical_provider(provider_clean)
 
-    keys = ("supports_pdf", "pdf")
-    scoped_cfg = _media_input._main_scoped_cfg(cfg, provider_clean, model_clean, requested_clean, keys)
-    override = _ir._supports_vision_override(
-        scoped_cfg, provider_clean, model_clean, requested_provider=requested_clean, keys=keys,
+    override = _config_modality_override(
+        cfg, provider_clean, model_clean,
+        requested_clean=requested_clean, canonical=canonical, keys=("supports_pdf", "pdf"),
     )
     if override is not None:
         return override
-    canonical = _ir._canonical_provider(provider_clean)
-    if canonical and canonical != provider_clean:
-        override = _ir._supports_vision_override(
-            scoped_cfg, canonical, model_clean, requested_provider=requested_clean, keys=keys,
-        )
-        if override is not None:
-            return override
-    mo_override = _model_override_modality(scoped_cfg, provider_clean, model_clean, "supports_pdf")
+    mo_override = _model_override_modality(
+        cfg, provider_clean, model_clean, "supports_pdf", requested_provider=requested_clean,
+    )
     if mo_override is not None:
         return mo_override
     if canonical and model_clean:
@@ -176,6 +247,11 @@ def _lookup_supports_pdf(
             info = None
         if info is not None:
             return info.supports_pdf()
+    mo_default = _model_override_modality(
+        cfg, provider_clean, model_clean, "supports_pdf", requested_provider=requested_clean, default_only=True,
+    )
+    if mo_default is not None:
+        return mo_default
     if (
         _is_native_gemini_user_media_route(provider_clean, model_clean, cfg, base_url=base_url)
         or _is_native_anthropic_pdf_route(provider_clean, model_clean, base_url=base_url, api_mode=api_mode)
@@ -194,15 +270,35 @@ def _lookup_supports_video(
     base_url: str = "",
 ) -> Optional[bool]:
     """Delegate video capability lookup to upstream ``agent.media_input.lookup_supports_video``
-    with native Gemini fallback when catalog metadata is absent."""
+    with explicit config/model_overrides precedence and native Gemini fallback on catalog miss."""
     del allow_network  # upstream get_model_info defaults to allow_network=False (hot path)
-    mo_override = _model_override_modality(cfg, provider, model, "supports_video")
+    provider_clean = _ir._clean_str(provider)
+    model_clean = _ir._clean_str(model)
+    requested_clean = _resolve_requested_provider(provider_clean, model_clean, requested_provider)
+    canonical = _ir._canonical_provider(provider_clean)
+
+    override = _config_modality_override(
+        cfg, provider_clean, model_clean,
+        requested_clean=requested_clean, canonical=canonical, keys=("supports_video", "video"),
+    )
+    if override is not None:
+        return override
+    mo_override = _model_override_modality(
+        cfg, provider_clean, model_clean, "supports_video", requested_provider=requested_clean,
+    )
     if mo_override is not None:
         return mo_override
-    verdict = _media_input.lookup_supports_video(provider, model, cfg, requested_provider=requested_provider)
-    if verdict is None and _is_native_gemini_user_media_route(provider, model, cfg, base_url=base_url):
+    verdict = _media_input.lookup_supports_video(provider_clean, model_clean, cfg, requested_provider=requested_clean)
+    if verdict is not None:
+        return verdict
+    mo_default = _model_override_modality(
+        cfg, provider_clean, model_clean, "supports_video", requested_provider=requested_clean, default_only=True,
+    )
+    if mo_default is not None:
+        return mo_default
+    if _is_native_gemini_user_media_route(provider_clean, model_clean, cfg, base_url=base_url):
         return True
-    return verdict
+    return None
 
 
 def _lookup_supports_audio(
@@ -215,15 +311,35 @@ def _lookup_supports_audio(
     base_url: str = "",
 ) -> Optional[bool]:
     """Delegate audio capability lookup to upstream ``agent.media_input.lookup_supports_audio``
-    with native Gemini fallback when catalog metadata is absent."""
+    with explicit config/model_overrides precedence and native Gemini fallback on catalog miss."""
     del allow_network
-    mo_override = _model_override_modality(cfg, provider, model, "supports_audio")
+    provider_clean = _ir._clean_str(provider)
+    model_clean = _ir._clean_str(model)
+    requested_clean = _resolve_requested_provider(provider_clean, model_clean, requested_provider)
+    canonical = _ir._canonical_provider(provider_clean)
+
+    override = _config_modality_override(
+        cfg, provider_clean, model_clean,
+        requested_clean=requested_clean, canonical=canonical, keys=("supports_audio", "audio"),
+    )
+    if override is not None:
+        return override
+    mo_override = _model_override_modality(
+        cfg, provider_clean, model_clean, "supports_audio", requested_provider=requested_clean,
+    )
     if mo_override is not None:
         return mo_override
-    verdict = _media_input.lookup_supports_audio(provider, model, cfg, requested_provider=requested_provider)
-    if verdict is None and _is_native_gemini_user_media_route(provider, model, cfg, base_url=base_url):
+    verdict = _media_input.lookup_supports_audio(provider_clean, model_clean, cfg, requested_provider=requested_clean)
+    if verdict is not None:
+        return verdict
+    mo_default = _model_override_modality(
+        cfg, provider_clean, model_clean, "supports_audio", requested_provider=requested_clean, default_only=True,
+    )
+    if mo_default is not None:
+        return mo_default
+    if _is_native_gemini_user_media_route(provider_clean, model_clean, cfg, base_url=base_url):
         return True
-    return verdict
+    return None
 
 
 def is_native_gemini_video_route(

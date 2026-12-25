@@ -257,7 +257,7 @@ class ImageDetachResult(Result):
 
 
 method("image.detach", params=ImageDetachParams, result=ImageDetachResult,
-       doc="Drop a queued image or audio/video clip before the turn is sent.")
+       doc="Drop a queued image, audio/video clip, or native PDF before the turn is sent.")
 
 
 class InputDetectDropParams(SessionParams):

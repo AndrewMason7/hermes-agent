@@ -601,6 +601,12 @@ def _try_read_native_pdf(path: str, _resolved, offset: int, task_id: str, tail: 
         return None
 
     if _media_io.is_symlink_or_nonregular_nofollow(str(_resolved)):
+        if facts.os_family() == "win32":
+            try:
+                if stat.S_ISLNK(os.lstat(str(_resolved)).st_mode):
+                    return None
+            except OSError:
+                pass
         return tool_error("Refused to read non-regular or symlink PDF file.", path=path)
     peeked = _media_io.peek_file_header_and_size_nofollow(
         str(_resolved), max_file_bytes=_media_io.MAX_NATIVE_MEDIA_RAW_BYTES, header_bytes=32,

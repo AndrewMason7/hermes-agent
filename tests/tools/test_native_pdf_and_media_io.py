@@ -604,3 +604,110 @@ def test_xlsx_sparse_column_padding_charges_char_budget():
     # 50 rows * 256 cols = ~12,800 tab/cell chars; tiny budget must raise ExtractionError
     with pytest.raises(ExtractionError, match="safe output size limit"):
         _sheet_lines(sheet_xml, [], char_budget=[2000])
+
+
+def test_pdf_redaction_closes_trailing_stream_nested_dict_and_unclosed_tail():
+    import zlib
+    from tools.media_io import NATIVE_AUDIO_EXT_MIME, NATIVE_VIDEO_EXT_MIME, pdf_has_redacted_text
+
+    tok = "sk-live-SUPERSECRETKEY1234567890"
+    redactor = lambda t: t.replace(tok, "[REDACTED]")
+    noop = lambda t: t
+    secret_stream = zlib.compress(f"BT /F1 12 Tf ({tok}) Tj ET".encode("ascii"))
+    clean_stream = zlib.compress(b"BT /F1 12 Tf (Hello safe PDF) Tj ET")
+
+    # 1. Trailing stream\n inside stream body before endstream must not fail open
+    trailing_secret = (
+        b"%PDF-1.4\n1 0 obj\n<< /Length " + str(len(secret_stream)).encode() + b" /Filter /FlateDecode >>\n"
+        b"stream\n" + secret_stream + b"stream\nFAKE\nendstream\nendobj\n%%EOF\n"
+    )
+    trailing_clean = (
+        b"%PDF-1.4\n1 0 obj\n<< /Length " + str(len(clean_stream)).encode() + b" /Filter /FlateDecode >>\n"
+        b"stream\n" + clean_stream + b"stream\nFAKE\nendstream\nendobj\n%%EOF\n"
+    )
+    assert pdf_has_redacted_text(trailing_secret, redactor) is True
+    assert pdf_has_redacted_text(trailing_clean, noop) is False
+
+    # 2. Nested sub-dict carrying /Subtype /Image /Filter /DCTDecode must not mask outer /Filter /FlateDecode
+    nested_single_secret = (
+        b"%PDF-1.4\n1 0 obj\n<< /Meta << /Subtype /Image /Filter /DCTDecode >> /Filter /FlateDecode >>\n"
+        b"stream\n" + secret_stream + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    nested_single_clean = (
+        b"%PDF-1.4\n1 0 obj\n<< /Meta << /Subtype /Image /Filter /DCTDecode >> /Filter /FlateDecode >>\n"
+        b"stream\n" + clean_stream + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    nested_array_secret = (
+        b"%PDF-1.4\n1 0 obj\n<< /Subtype /Image /Meta << /Filter [/DCTDecode] >> /Filter /FlateDecode >>\n"
+        b"stream\n" + secret_stream + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    dup_filter_pdf = (
+        b"%PDF-1.4\n1 0 obj\n<< /Subtype /Image /Filter /DCTDecode /Filter /FlateDecode >>\n"
+        b"stream\n" + clean_stream + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    assert pdf_has_redacted_text(nested_single_secret, redactor) is True
+    assert pdf_has_redacted_text(nested_single_clean, noop) is False
+    assert pdf_has_redacted_text(nested_array_secret, redactor) is True
+    assert pdf_has_redacted_text(dup_filter_pdf, noop) is True  # duplicate /Filter fails closed
+
+    # 3. Truncated PDF missing endstream must still scan the trailing stream
+    missing_endstream_secret = (
+        b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + secret_stream + b"\nendobj\n%%EOF\n"
+    )
+    missing_endstream_clean = (
+        b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + clean_stream + b"\nendobj\n%%EOF\n"
+    )
+    assert pdf_has_redacted_text(missing_endstream_secret, redactor) is True
+    assert pdf_has_redacted_text(missing_endstream_clean, noop) is False
+
+    # 3b. Standard ISO 32000-1 nested /DecodeParms << /Predictor >1 >> and indirect /Predictor fail closed
+    pred_stream = zlib.compress(b"\x02hello\x02world")
+    pred_dict_pdf = (
+        b"%PDF-1.4\n1 0 obj\n<< /Length " + str(len(pred_stream)).encode()
+        + b" /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 5 >> >>\n"
+        b"stream\n" + pred_stream + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    pred_arr_pdf = (
+        b"%PDF-1.4\n1 0 obj\n<< /Length " + str(len(pred_stream)).encode()
+        + b" /Filter [/FlateDecode] /DecodeParms [<< /Predictor 12 /Columns 5 >>] >>\n"
+        b"stream\n" + pred_stream + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    pred_indirect_pdf = (
+        b"%PDF-1.4\n1 0 obj\n<< /Length " + str(len(pred_stream)).encode()
+        + b" /Filter /FlateDecode /DecodeParms << /Predictor 2 0 R >> >>\n"
+        b"stream\n" + pred_stream + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    assert pdf_has_redacted_text(pred_dict_pdf, noop) is True
+    assert pdf_has_redacted_text(pred_arr_pdf, noop) is True
+    assert pdf_has_redacted_text(pred_indirect_pdf, noop) is True
+
+    # 4. Audio magic rejects AVIF/HEIC ISO BMFF still-image brands; MIME tables stay Gemini-canonical
+    assert is_valid_audio_bytes(b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00") is False
+    assert is_valid_audio_bytes(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00") is False
+    assert is_valid_audio_bytes(b"\x00\x00\x00\x18ftypHEIC\x00\x00\x00\x00") is False
+    assert NATIVE_VIDEO_EXT_MIME[".wmv"] == "video/wmv"
+    assert ".ogv" not in NATIVE_VIDEO_EXT_MIME
+    assert NATIVE_AUDIO_EXT_MIME[".oga"] == "audio/ogg"
+
+
+@pytest.mark.require_symlinks
+def test_try_read_native_pdf_windows_symlink_falls_back_to_text_posix_refuses(tmp_path: Path):
+    from tools.builtin.files.tool import _try_read_native_pdf
+
+    real_pdf = tmp_path / "real.pdf"
+    real_pdf.write_bytes(_TINY_PDF)
+    sym_pdf = tmp_path / "link.pdf"
+    sym_pdf.symlink_to(real_pdf)
+
+    rt_patch = patch(
+        "agent.image_routing._runtime_main",
+        side_effect=lambda k: {"provider": "gemini", "model": "gemini-4-neon", "base_url": "", "requested_provider": "gemini"}.get(k, ""),
+    )
+    cfg_patch = patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}})
+
+    with rt_patch, cfg_patch:
+        with patch("tools.builtin.files.tool.facts.os_family", return_value="win32"):
+            assert _try_read_native_pdf(str(sym_pdf), sym_pdf, offset=1, task_id="win-sym") is None
+        with patch("tools.builtin.files.tool.facts.os_family", return_value="darwin"):
+            res = _try_read_native_pdf(str(sym_pdf), sym_pdf, offset=1, task_id="posix-sym")
+            assert isinstance(res, str) and "Refused" in res

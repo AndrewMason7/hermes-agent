@@ -329,7 +329,8 @@ class VisionMessagePrepMixin:
             if not supports_pdf_in_user_turns(provider, model, cfg, base_url=base_url, api_mode=api_mode):
                 return False
             verdict = _lookup_supports_pdf(
-                provider, model, cfg, requested_provider=requested_provider, allow_network=False, base_url=base_url,
+                provider, model, cfg, requested_provider=requested_provider, allow_network=False,
+                base_url=base_url, api_mode=api_mode,
             )
             if verdict is not None:
                 return verdict is True
@@ -428,7 +429,50 @@ class VisionMessagePrepMixin:
         """Replace unsupported native media parts on the outbound copy when the active model lacks support;
         capable models pass through unchanged (canonical history is never mutated).
         Audio and video groups first go through the route's audio policy (``agent.audio_eviction_policy``)."""
+        pre_tool_audio_idxs = {
+            idx for idx, m in enumerate(api_messages)
+            if isinstance(m, dict) and m.get("role") == "tool" and self._content_has_audio_parts(m.get("content"))
+        }
+        pre_part_cache_controls = {
+            idx: dict(cc)
+            for idx, m in enumerate(api_messages)
+            if isinstance(m, dict)
+            and isinstance(m.get("content"), list)
+            and m["content"]
+            and isinstance(m["content"][-1], dict)
+            and isinstance(cc := m["content"][-1].get("cache_control"), dict)
+        }
         api_messages = self._prepare_audio_for_route(api_messages)
+        if pre_part_cache_controls:
+            repaired_cc = False
+            for idx, cc in pre_part_cache_controls.items():
+                if idx < len(api_messages) and isinstance(api_messages[idx], dict):
+                    c = api_messages[idx].get("content")
+                    if isinstance(c, list) and c and isinstance(c[-1], dict) and "cache_control" not in c[-1]:
+                        if not repaired_cc:
+                            api_messages = list(api_messages)
+                            repaired_cc = True
+                        new_c = list(c)
+                        new_c[-1] = {**new_c[-1], "cache_control": dict(cc)}
+                        api_messages[idx] = {**api_messages[idx], "content": new_c}
+        if pre_tool_audio_idxs:
+            flattened_tool = False
+            for idx in pre_tool_audio_idxs:
+                if idx < len(api_messages) and isinstance(api_messages[idx], dict):
+                    msg = api_messages[idx]
+                    c = msg.get("content")
+                    if (
+                        isinstance(c, list)
+                        and not self._content_has_media_parts(c)
+                        and not any(isinstance(p, dict) and "cache_control" in p for p in c)
+                    ):
+                        if not flattened_tool:
+                            api_messages = list(api_messages)
+                            flattened_tool = True
+                        api_messages[idx] = {
+                            **msg,
+                            "content": "\n\n".join(_salvage_text_parts(c, any_dict_text=False)) or _AUDIO_OMITTED_NOTE,
+                        }
         has_images = any(isinstance(m, dict) and self._content_has_image_parts(m.get("content")) for m in api_messages)
         has_videos = any(isinstance(m, dict) and self._content_has_video_parts(m.get("content")) for m in api_messages)
         has_audio = any(isinstance(m, dict) and self._content_has_audio_parts(m.get("content")) for m in api_messages)
@@ -483,7 +527,7 @@ class VisionMessagePrepMixin:
             (strip_videos_user, _is_video_part, _VIDEO_OMITTED_NOTE),
             (strip_remote_videos_user, _is_non_data_video_part, _VIDEO_OMITTED_NOTE),
             (strip_audio_user, _is_audio_part, _AUDIO_OMITTED_NOTE),
-            (strip_raw_gemini_audio_user, lambda p: isinstance(p, dict) and p.get("type") == "audio", _AUDIO_OMITTED_NOTE),
+            (strip_raw_gemini_audio_user, lambda p: isinstance(p, dict) and p.get("type") in ("audio", "audio_url"), _AUDIO_OMITTED_NOTE),
             (strip_docs_user, _is_document_part, _DOCUMENT_OMITTED_NOTE),
         )
         tool_rules = (
@@ -509,15 +553,20 @@ class VisionMessagePrepMixin:
                 for part in new_content:
                     note = next((n for flag, pred, n in rules if flag and pred(part)), None)
                     if note is not None:
-                        replaced.append({"type": "text", "text": note})
+                        repl: dict[str, Any] = {"type": "text", "text": note}
+                        if isinstance(part, dict) and isinstance(cc := part.get("cache_control"), dict):
+                            repl["cache_control"] = dict(cc)
+                        replaced.append(repl)
                         msg_media_stripped = True
                         fallback_note = note
                     else:
                         replaced.append(part)
                 if msg_media_stripped:
                     # Strict OpenAI-compat providers (DeepSeek, Groq, MiMo) reject list-typed
-                    # ``role: "tool"`` content; flatten tool messages when no media parts remain.
-                    if msg.get("role") == "tool" and not self._content_has_media_parts(replaced):
+                    # ``role: "tool"`` content; flatten tool messages when no media parts remain,
+                    # unless a part carries an envelope-level ``cache_control`` breakpoint.
+                    has_part_cc = any(isinstance(p, dict) and "cache_control" in p for p in replaced)
+                    if msg.get("role") == "tool" and not self._content_has_media_parts(replaced) and not has_part_cc:
                         new_content = "\n\n".join(_salvage_text_parts(replaced, any_dict_text=False)) or fallback_note
                     else:
                         new_content = replaced
@@ -534,7 +583,47 @@ class VisionMessagePrepMixin:
     def _prepare_audio_for_route(self, api_messages: list) -> list:
         """Audio parts the active route can carry: markers when it takes no audio (fallback, model
         switch, resumed session), else the oldest clips retired past the request's audio budget."""
-        from agent.audio_eviction_policy import prepare_audio_for_route
+        from agent.audio_eviction_policy import (
+            collapse_video_groups,
+            has_audio_or_video,
+            outbound_audio_budget_seconds,
+            outbound_retired_audio_keys,
+            prepare_audio_for_route,
+            retire_outbound_audio,
+        )
+        if not has_audio_or_video(api_messages):
+            self._native_video_sent = False
+            return api_messages
+        if self._model_supports_audio():
+            from agent.media_input import decide_media_input_mode
+            from agent.native_video import attach_native_videos
+            from hermes_cli.config import load_config
+
+            try:
+                cfg = load_config()
+                provider = (getattr(self, "provider", "") or "").strip()
+                model = (getattr(self, "model", "") or "").strip()
+                req_provider = (getattr(self, "requested_provider", "") or "").strip()
+                api_mode = (getattr(self, "api_mode", "") or "").strip()
+                if decide_media_input_mode(
+                    "audio", provider, model, cfg, requested_provider=req_provider, api_mode=api_mode,
+                ) != "native":
+                    self._native_video_sent = False
+                    if decide_media_input_mode(
+                        "video", provider, model, cfg, requested_provider=req_provider,
+                    ) != "native":
+                        api_messages, _ = collapse_video_groups(api_messages, "this model does not take video input")
+                    else:
+                        api_messages = attach_native_videos(self, api_messages, cfg)
+                    return retire_outbound_audio(
+                        api_messages,
+                        outbound_retired_audio_keys(self),
+                        budget_seconds=outbound_audio_budget_seconds(self),
+                    )[0]
+            except Exception:
+                self._native_video_sent = False
+                logger.warning("audio route preparation failed; sending messages unchanged", exc_info=True)
+                return api_messages
         return prepare_audio_for_route(self, api_messages)
 
     # Same transform for the Anthropic route (callers/tests patch this name independently).
@@ -757,7 +846,9 @@ def media_part_budget_chars(part: dict[str, Any], image_chars: int, chars_per_to
     if ptype in _IMAGE_PART_TYPES:
         return image_chars
     if ptype in AUDIO_PART_TYPES:
-        return audio_part_context_tokens(part) * chars_per_token
+        audio_tokens = audio_part_context_tokens(part)
+        if audio_tokens > 0:
+            return audio_tokens * chars_per_token
     if ptype in _ALL_MEDIA_PART_TYPES:
         return estimate_non_image_media_tokens({"content": [part]}) * chars_per_token
     return len(part.get("text", "") or "")

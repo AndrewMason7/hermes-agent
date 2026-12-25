@@ -125,8 +125,12 @@ def normalize_youtube_url(url: str) -> Optional[str]:
     if not raw or any(ch.isspace() for ch in raw):
         return None
     from urllib.parse import parse_qs, urlsplit
-    parsed = urlsplit(raw)
-    if parsed.scheme.lower() not in ("http", "https") or parsed.username or parsed.password or parsed.port is not None:
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or parsed.username or parsed.password or port is not None:
         return None
     host = (parsed.hostname or "").lower()
     path = parsed.path or ""

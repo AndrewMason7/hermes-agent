@@ -410,20 +410,22 @@ def test_compute_host_forwards_staged_native_media_and_pdf_attach_security_edges
         host._executor.shutdown(wait=False)
         server._sessions.pop("s-ch", None)
 
-    # 2. pdf.attach on secret-bearing PDF never stages native_document=True (falls through to pdftoppm -> 5028 if absent)
+    # 2. Finding #3: pdf.attach on secret-bearing PDF fails closed with 4017 even when pdftoppm IS installed
     secret_pdf_b64 = base64.b64encode(b"%PDF-1.4\n(ghp_A1b2C3d4E5f6G7h8I9j0) Tj\n%%EOF\n").decode("ascii")
     sid_sec = "pdf-secret-fallback"
     s_sec = _make_session(tmp_path, sid_sec, provider="gemini", model="gemini-4-neon")
     server._sessions[sid_sec] = s_sec
     try:
         with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}), \
-             patch("shutil.which", return_value=None):
+             patch("shutil.which", return_value="/usr/bin/pdftoppm"), \
+             patch("subprocess.run", side_effect=AssertionError("pdftoppm must not run on secret PDF")):
             resp_sec = server.handle_request({
                 "jsonrpc": "2.0", "id": 101, "method": "pdf.attach",
                 "params": {"session_id": sid_sec, "content_base64": secret_pdf_b64, "filename": "secret.pdf"},
             })
-        assert resp_sec.get("error", {}).get("code") == 5028
+        assert resp_sec.get("error", {}).get("code") == 4017
         assert s_sec["attached_documents"] == []
+        assert s_sec["attached_images"] == []
     finally:
         server._sessions.pop(sid_sec, None)
 
@@ -463,3 +465,60 @@ def test_compute_host_forwards_staged_native_media_and_pdf_attach_security_edges
             max_attachments=0, max_total_bytes=1024,
         )
     assert isinstance(capped_out, str) and "p1.pdf" in capped_out
+
+
+def test_claim_submit_turn_goal_resume_recognizes_attached_documents(tmp_path: Path):
+    """Finding #5: _claim_submit_turn passes media=True when attached_documents is non-empty so
+    idle PDF submits with a stale goal_resume token are not silently cancelled."""
+    session = _make_session(tmp_path, "s-goal-pdf", provider="gemini", model="gemini-4-neon")
+    session["attached_documents"] = [
+        {"path": str(tmp_path / "doc.pdf"), "filename": "doc.pdf", "mime_type": "application/pdf"}
+    ]
+    seen: list[bool] = []
+
+    def _fake_resolve(_sess, _text, _token, *, media=False):
+        seen.append(media)
+        return "What's in this attachment?" if media else None
+
+    with patch.object(server, "_resolved_resume_text", side_effect=_fake_resolve), \
+         patch.object(server, "_lock_in_submit_turn", return_value=(None, {})):
+        err, _fields, text = server._claim_submit_turn(
+            "r-goal", "s-goal-pdf", session, "stale", {"goal_resume": "tok"}, False, None, None, None, False,
+        )
+    assert err is None
+    assert seen == [True]
+    assert text == "What's in this attachment?"
+
+
+def test_compute_host_prunes_referenced_staged_native_media_only(tmp_path: Path):
+    """Finding #8: _submit_prompt_to_compute_host prunes referenced staged_native_media entries
+    from the parent while preserving unreferenced and concurrently re-staged entries."""
+    sent_entry = {"path": str(tmp_path / "a.pdf"), "filename": "a.pdf", "kind": "document", "mime_type": "application/pdf"}
+    kept_entry = {"path": str(tmp_path / "b.pdf"), "filename": "b.pdf", "kind": "document", "mime_type": "application/pdf"}
+    raced_old = {"path": str(tmp_path / "c_old.pdf"), "filename": "c_old.pdf", "kind": "document", "mime_type": "application/pdf"}
+    raced_new = {"path": str(tmp_path / "c_new.pdf"), "filename": "c_new.pdf", "kind": "document", "mime_type": "application/pdf"}
+
+    session = _make_session(tmp_path, "s-prune", provider="gemini", model="gemini-4-neon")
+    session["staged_native_media"] = {
+        "a.pdf": dict(sent_entry),
+        "b.pdf": dict(kept_entry),
+        "c.pdf": dict(raced_old),
+    }
+
+    def _submit_turn(frame, on_complete=None):
+        assert set(frame["staged_native_media"].keys()) == {"a.pdf", "b.pdf", "c.pdf"}
+        # Simulate concurrent re-attach of c.pdf while submit_turn was dispatching
+        session["staged_native_media"]["c.pdf"] = dict(raced_new)
+
+    with patch.object(server, "_load_dashboard_process_isolation_config", return_value={"turn_isolation": True}), \
+         patch.object(server, "_get_compute_host_supervisor", return_value=SimpleNamespace(submit_turn=_submit_turn)), \
+         patch.object(server, "_session_cwd", return_value=str(tmp_path)), \
+         patch.object(server, "_context_cwd_is_launch_artifact", return_value=False), \
+         patch.object(server, "_session_source", return_value="desktop"), \
+         patch.object(server, "_session_auth_user_id", return_value=None):
+        res = server._submit_prompt_to_compute_host("r-p", "s-prune", session, "Check @file:a.pdf and @file:c.pdf")
+
+    assert "result" in res
+    assert "a.pdf" not in session["staged_native_media"]
+    assert session["staged_native_media"]["b.pdf"] == kept_entry
+    assert session["staged_native_media"]["c.pdf"] == raced_new

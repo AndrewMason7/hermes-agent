@@ -9,13 +9,13 @@ import stat
 import uuid
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 import httpx
 
 from agent import native_media_routing as _native_routing
-from agent.file_safety import get_nt_namespace_error, raise_if_read_blocked
+from agent.file_safety import get_nt_namespace_error, is_nt_namespace_path, raise_if_read_blocked
 from agent.gemini_urls import normalize_youtube_url
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from tools import context as _tool_context
@@ -31,29 +31,17 @@ from tools.website_policy import check_website_access
 
 logger = logging.getLogger(__name__)
 
-_VIDEO_MIME_TYPES = {
-    ".mp4": "video/mp4",
-    ".webm": "video/webm",
-    ".mov": "video/quicktime",
-    ".avi": "video/x-msvideo",
-    ".mkv": "video/x-matroska",
-    ".mpeg": "video/mpeg",
-    ".mpg": "video/mpeg",
-    ".flv": "video/x-flv",
-    ".ogv": "video/ogg",
-    ".wmv": "video/x-ms-wmv",
-}
-
-_AUDIO_MIME_TYPES = {
-    ".mp3": "audio/mpeg",
-    ".wav": "audio/wav",
-    ".ogg": "audio/ogg",
-    ".opus": "audio/opus",
-    ".flac": "audio/flac",
-    ".aac": "audio/aac",
-    ".m4a": "audio/mp4",
-    ".aiff": "audio/aiff",
-    ".aif": "audio/aiff",
+_VIDEO_MIME_TYPES = dict(_media_io.NATIVE_VIDEO_EXT_MIME)
+_AUDIO_MIME_TYPES = dict(_media_io.NATIVE_AUDIO_EXT_MIME)
+_AUX_AUDIO_FORMATS: dict[str, str] = {
+    "audio/mpeg": "mp3",
+    "audio/wav": "wav",
+    "audio/ogg": "ogg",
+    "audio/opus": "ogg",
+    "audio/flac": "flac",
+    "audio/aac": "aac",
+    "audio/mp4": "m4a",
+    "audio/aiff": "aiff",
 }
 
 _MAX_VIDEO_BASE64_BYTES = 50 * 1024 * 1024
@@ -108,11 +96,20 @@ def _has_video_container_magic(head: bytes) -> bool:
 
 
 def _parse_file_uri(raw: str) -> str:
-    """Convert a ``file://`` URI (including percent-encoding, ``localhost``, Windows drive paths) to a local path."""
+    """Convert a ``file://`` URI (including percent-encoding, ``localhost``, Windows drive paths) to a local path.
+
+    Preserves Windows NT/device-namespace suffixes verbatim before ``urlparse`` so ``?`` or
+    ``\\\\.\\`` are never truncated or mangled past :func:`get_nt_namespace_error`.
+    """
     if not raw.lower().startswith("file://"):
         return raw
+    after_scheme = raw[len("file://"):]
+    if is_nt_namespace_path(after_scheme):
+        return after_scheme
+    if after_scheme.startswith("/") and is_nt_namespace_path(after_scheme[1:]):
+        return after_scheme[1:]
     parsed = urlparse(raw)
-    path = url2pathname(unquote(parsed.path))
+    path = url2pathname(parsed.path)
     if parsed.netloc and parsed.netloc.lower() != "localhost":
         return f"//{parsed.netloc}{path}"
     return path
@@ -337,10 +334,12 @@ def _build_native_video_tool_result(
 def _build_native_audio_tool_result(
     audio_url: str,
     question: str,
-    audio_payload_url: str,
+    audio_mime_type: str,
+    audio_base64: str,
     *,
     audio_size_bytes: int = 0,
 ) -> dict[str, Any]:
+    mime = _media_io.normalize_audio_mime(audio_mime_type) or "audio/mpeg"
     text_part = (
         "Audio loaded into your context — you can listen to it natively now. "
         "Use your built-in multimodal audio understanding to answer the user."
@@ -355,15 +354,28 @@ def _build_native_audio_tool_result(
         "_multimodal": True,
         "content": [
             {"type": "text", "text": text_part},
-            {"type": "audio_url", "audio_url": {"url": audio_payload_url}},
+            {"type": "audio", "mime_type": mime, "data": audio_base64},
         ],
         "text_summary": summary,
         "meta": {"audio_url": audio_url[:200], "native_audio": True, "size_bytes": audio_size_bytes},
     }
 
 
+def _normalize_http_scheme(url: str) -> str:
+    """Lowercase an ``http://`` or ``https://`` scheme prefix without touching the host/path/query."""
+    if url.lower().startswith(("http://", "https://")):
+        sep = url.index("://")
+        return url[:sep].lower() + url[sep:]
+    return url
+
+
 async def materialize_media(
-    video_url: str, task_id: Optional[str], temp_paths: list, *, max_bytes: int = _MAX_VIDEO_BASE64_BYTES,
+    video_url: str,
+    task_id: Optional[str],
+    temp_paths: list,
+    *,
+    max_bytes: int = _MAX_VIDEO_BASE64_BYTES,
+    native_video_exts: bool = False,
 ) -> Path:
     """Resolve a local path, ``file://`` URI, terminal-backend path, or HTTP(S) URL for video/audio."""
     from tools import vision_tools as _vt  # health: allow PLC0415 -- breaks circular import with tools.vision_tools
@@ -382,11 +394,14 @@ async def materialize_media(
             "Inline data: URLs are not supported as video_url inputs; "
             "provide a local file path, a direct HTTP/HTTPS video URL, or a public YouTube URL."
         )
+    allowed_video = _VIDEO_MIME_TYPES if native_video_exts else _vt._VIDEO_MIME_TYPES
     source = _parse_file_uri(video_url)
     path_like = bool(lowered) and not lowered.startswith(("http://", "https://", "data:"))
     if not _is_local_terminal_backend() and path_like:
+        if nt_err := get_nt_namespace_error(source, verb="Read"):
+            raise ValueError(nt_err)
         suffix = Path(source).suffix.lower()
-        if suffix not in _VIDEO_MIME_TYPES and suffix not in _AUDIO_MIME_TYPES:
+        if suffix not in allowed_video and suffix not in _AUDIO_MIME_TYPES:
             raise ValueError(_unsupported_media_format(suffix))
         try:
             resolved = await resolve_image_source(
@@ -404,21 +419,24 @@ async def materialize_media(
         if await asyncio.to_thread(local_path.is_file):
             raise_if_read_blocked(str(local_path))
             return local_path
-    if await _vt._validate_image_url_async(video_url):
-        blocked = check_website_access(video_url)
+    http_url = _normalize_http_scheme(video_url)
+    if await _vt._validate_image_url_async(http_url):
+        blocked = check_website_access(http_url)
         if blocked:
             raise PermissionError(blocked["message"])
+        url_suffix = Path(urlparse(http_url).path).suffix.lower()
+        if url_suffix and url_suffix in _VIDEO_MIME_TYPES and url_suffix not in allowed_video:
+            raise ValueError(_vt._unsupported_video_format(url_suffix))
         temp_dir = _vt._secure_cache_dir("cache/video", "temp_video_files")
-        url_suffix = Path(urlparse(video_url).path).suffix.lower()
         dl_suffix = (
             url_suffix
-            if (url_suffix in _VIDEO_MIME_TYPES or url_suffix in _AUDIO_MIME_TYPES)
+            if (url_suffix in allowed_video or url_suffix in _AUDIO_MIME_TYPES)
             else ".mp4"
         )
         path = temp_dir / f"temp_video_{uuid.uuid4()}{dl_suffix}"
         temp_paths.append(path)
         await _vt._download_media(
-            video_url, path, 3, media_label="Video", accept="video/*,audio/*,*/*;q=0.8",
+            http_url, path, 3, media_label="Video", accept="video/*,audio/*,*/*;q=0.8",
             max_bytes=max_bytes, timeout=60.0, retry_all=True)
         return path
     raise ValueError("Invalid video source. Provide an HTTP/HTTPS URL or a valid local file path.")
@@ -461,7 +479,9 @@ async def video_analyze_native(
         if _tool_context.is_interrupted():
             return tool_error("Interrupted", success=False)
         max_raw_bytes = max(((_MAX_NATIVE_VIDEO_BASE64_BYTES - 64) * 3) // 4, 0)
-        temp_video_path = await materialize_media(video_url, task_id, temp_paths, max_bytes=max_raw_bytes)
+        temp_video_path = await materialize_media(
+            video_url, task_id, temp_paths, max_bytes=max_raw_bytes, native_video_exts=True,
+        )
         detected_mime, is_audio = _detect_video_or_audio_mime_type(temp_video_path)
         if not detected_mime:
             return tool_error(_unsupported_media_format(temp_video_path.suffix), success=False)
@@ -483,9 +503,10 @@ async def video_analyze_native(
         if reserved_key is None:
             _record_embed(video_url)
         if is_audio:
+            raw_b64 = media_data_url.split(",", 1)[1]
             return _build_native_audio_tool_result(
-                audio_url=video_url, question=question, audio_payload_url=media_data_url,
-                audio_size_bytes=video_size_bytes)
+                audio_url=video_url, question=question, audio_mime_type=detected_mime,
+                audio_base64=raw_b64, audio_size_bytes=video_size_bytes)
         return _build_native_video_tool_result(
             video_url=video_url, question=question, video_payload_url=media_data_url,
             video_size_bytes=video_size_bytes)
@@ -524,7 +545,15 @@ async def aux_audio_analyze_tool(
         if err or not data_url:
             raise ValueError(err or "Could not encode audio file.")
         debug_call_data["video_size_bytes"] = size_bytes
-        messages = _vt._media_messages(prompt, "audio_url", data_url)
+        raw_b64 = data_url.split(",", 1)[1]
+        audio_fmt = _AUX_AUDIO_FORMATS.get(_media_io.normalize_audio_mime(detected_mime), "mp3")
+        messages = [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "input_audio", "input_audio": {"data": raw_b64, "format": audio_fmt}},
+            ],
+        }]
         call_kwargs = _vt._aux_call_kwargs(messages, model, 180.0, min_timeout=180.0)
         analysis = await _vt._call_vision_llm(call_kwargs, "Empty audio response, retrying once")
         return analysis, None
