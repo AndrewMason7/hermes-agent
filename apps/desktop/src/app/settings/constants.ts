@@ -268,8 +268,8 @@ const GEMINI_VOICES = [
 export const ENUM_OPTIONS: Record<string, string[]> = {
   'agent.image_input_mode': ['auto', 'native', 'text'],
   'agent.pdf_input_mode': ['auto', 'native', 'text'],
-  'agent.audio_input_mode': ['auto', 'native', 'auxiliary'],
-  'agent.video_input_mode': ['auto', 'native', 'auxiliary'],
+  'agent.audio_input_mode': ['auto', 'native', 'text'],
+  'agent.video_input_mode': ['auto', 'native', 'text'],
   'approvals.mode': ['manual', 'smart', 'off'],
   'code_execution.mode': ['project', 'strict'],
   // '' = inherit the agent's own effort; the rest is the shared scale. No model is known here, so

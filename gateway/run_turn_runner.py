@@ -1254,6 +1254,28 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         native_imgs = self._runner._consume_pending_native_image_paths(ctx.session_key)
         native_media = self._runner._consume_pending_native_media_attachments(ctx.session_key)
         media = consume_native_media(self._runner, ctx.session_key or "")  # audio files / videos
+        if native_media:
+            from agent.native_media_refs import split_local_av_records
+            ref_audio, ref_video, native_media = split_local_av_records(native_media)
+            if ref_video:
+                from gateway.run_inbound_native_media import _settle_video_kind
+                ref_audio, ref_video = _settle_video_kind(ref_audio, ref_video)
+            if ref_audio or ref_video:
+                if "video_audio" in media:
+                    video_audio = bool(media["video_audio"])
+                else:
+                    try:
+                        audio_mode, _ = self._runner._decide_media_input_modes(
+                            source=getattr(ctx, "source", None), session_key=ctx.session_key,
+                        )
+                        video_audio = audio_mode == "native"
+                    except Exception:
+                        video_audio = False
+                media = {
+                    "audio": [*(media.get("audio") or ()), *ref_audio],
+                    "video": [*(media.get("video") or ()), *ref_video],
+                    "video_audio": video_audio,
+                }
         if media and not native_media:
             return native_media_run_content(self, ctx.message, native_imgs, media)
         if not native_imgs and not native_media and not media:
@@ -1301,7 +1323,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             if media_parts:
                 if not parts:
                     parts = ([{"type": "text", "text": str(fallback_message)}] if str(fallback_message or "").strip() else [])
-                parts = [*parts, *media_parts]
+                from agent.native_media_refs import insert_parts_before_video_groups
+                parts = insert_parts_before_video_groups(parts, media_parts)
         return parts or fallback_message
 
     def _opening_prelude(self, agent, agent_history):

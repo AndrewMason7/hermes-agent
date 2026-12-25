@@ -584,15 +584,16 @@ def _try_read_native_pdf(path: str, _resolved, offset: int, task_id: str, tail: 
     if not _file_ops_uses_host_paths(file_ops):
         return None
     try:
+        from agent import native_media_routing as _native_routing  # health: allow PLC0415 -- lazy import during tool load
         from hermes_cli.config import load_config  # health: allow PLC0415 -- avoid circular import with hermes_cli.config during tool-stack load
         provider = _image_routing._runtime_main("provider")
         model = _image_routing._runtime_main("model")
         base_url = _image_routing._runtime_main("base_url")
         requested_provider = _image_routing._runtime_main("requested_provider")
         cfg = load_config()
-        if not _image_routing.supports_pdf_in_tool_results(provider, model, cfg, base_url=base_url):
+        if not _native_routing.supports_pdf_in_tool_results(provider, model, cfg, base_url=base_url):
             return None
-        if _image_routing.decide_pdf_input_mode(
+        if _native_routing.decide_pdf_input_mode(
             provider, model, cfg, requested_provider=requested_provider, allow_network=False, base_url=base_url,
         ) != "native":
             return None

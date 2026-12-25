@@ -1139,7 +1139,7 @@ def _session_supports_native_pdf(session: dict) -> bool:
     pending switch, metadata mirror, session ``model_override``, or profile-scoped ``config.yaml``.
     """
     try:
-        from agent.image_routing import decide_pdf_input_mode, supports_pdf_in_user_turns
+        from agent.native_media_routing import decide_pdf_input_mode, supports_pdf_in_user_turns
         from hermes_cli.config import load_config as _tui_load_config
         cfg = _tui_load_config()
         agent = session.get("agent")

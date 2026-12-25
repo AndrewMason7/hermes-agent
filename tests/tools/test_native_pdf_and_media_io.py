@@ -350,8 +350,8 @@ def test_try_read_native_pdf_slot_release_deleted_fallback_and_main_loop_guard(t
         patch("tools.builtin.files.tool._get_file_ops"),
         patch("tools.builtin.files.tool._file_ops_uses_host_paths", return_value=True),
         patch("agent.image_routing._runtime_main", return_value="gemini-3-flash"),
-        patch("agent.image_routing.supports_pdf_in_tool_results", return_value=True),
-        patch("agent.image_routing.decide_pdf_input_mode", return_value="native"),
+        patch("agent.native_media_routing.supports_pdf_in_tool_results", return_value=True),
+        patch("agent.native_media_routing.decide_pdf_input_mode", return_value="native"),
         patch("tools.vision_tools_history_budget.resolve_repeat_cap", return_value=1),
         patch("tools.media_io.pdf_has_redacted_text", side_effect=RuntimeError("boom")),
     ):
@@ -365,8 +365,8 @@ def test_try_read_native_pdf_slot_release_deleted_fallback_and_main_loop_guard(t
         patch("tools.builtin.files.tool._get_file_ops"),
         patch("tools.builtin.files.tool._file_ops_uses_host_paths", return_value=True),
         patch("agent.image_routing._runtime_main", return_value="gemini-3-flash"),
-        patch("agent.image_routing.supports_pdf_in_tool_results", return_value=True),
-        patch("agent.image_routing.decide_pdf_input_mode", return_value="native"),
+        patch("agent.native_media_routing.supports_pdf_in_tool_results", return_value=True),
+        patch("agent.native_media_routing.decide_pdf_input_mode", return_value="native"),
         patch("tools.vision_tools_history_budget.resolve_repeat_cap", return_value=1),
     ):
         assert _try_read_native_pdf(str(pdf_p), resolved, 1, "slot-gone") is None
@@ -377,8 +377,8 @@ def test_try_read_native_pdf_slot_release_deleted_fallback_and_main_loop_guard(t
         patch("tools.builtin.files.tool._get_file_ops"),
         patch("tools.builtin.files.tool._file_ops_uses_host_paths", return_value=True),
         patch("agent.image_routing._runtime_main", return_value="gemini-3-flash"),
-        patch("agent.image_routing.supports_pdf_in_tool_results", return_value=True),
-        patch("agent.image_routing.decide_pdf_input_mode", return_value="native"),
+        patch("agent.native_media_routing.supports_pdf_in_tool_results", return_value=True),
+        patch("agent.native_media_routing.decide_pdf_input_mode", return_value="native"),
         patch("tools.vision_tools_history_budget.resolve_repeat_cap", return_value=0),
     ):
         results = [read_file_tool(str(pdf_p), task_id=f"main-loop-{tmp_path.name}") for _ in range(5)]

@@ -15,7 +15,7 @@ from agent.context_references import (
 )
 from agent.gemini_urls import normalize_youtube_url
 from agent.redact import redact_sensitive_text
-from agent.image_routing import (
+from agent.native_media_routing import (
     decide_audio_input_mode,
     decide_pdf_input_mode,
     decide_video_input_mode,
@@ -429,6 +429,26 @@ def materialize_native_media_records(
     return parts, skipped
 
 
+def insert_parts_before_video_groups(
+    existing: list[dict[str, Any]],
+    new_parts: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Insert *new_parts* before any upstream ``media_input`` video group so ``agent.native_video._swap``
+    never swallows trailing ``document`` or YouTube ``video_url`` parts when swapping frames for an MP4."""
+    if not new_parts:
+        return list(existing)
+    from agent.media_input import VIDEO_GROUP_LABEL_PREFIX
+    for idx, item in enumerate(existing):
+        if (
+            isinstance(item, dict)
+            and item.get("type") in ("text", "input_text")
+            and isinstance(item.get("text"), str)
+            and item["text"].startswith(VIDEO_GROUP_LABEL_PREFIX)
+        ):
+            return [*existing[:idx], *new_parts, *existing[idx:]]
+    return [*existing, *new_parts]
+
+
 def attach_native_media_parts(
     run_message: Any,
     parts: list[dict[str, Any]],
@@ -449,7 +469,7 @@ def attach_native_media_parts(
                     break
             if note_block:
                 updated.insert(0, {"type": "text", "text": note_block})
-        return [*updated, *parts]
+        return insert_parts_before_video_groups(updated, parts)
     base_text = str(run_message or "").strip()
     combined = f"{base_text}\n\n{note_block}" if (base_text and note_block) else (base_text or note_block)
     text_part = [{"type": "text", "text": combined}] if combined else []
@@ -477,6 +497,154 @@ def _agent_native_flags(agent: Any) -> dict[str, bool]:
         api_mode=api_mode,
         requested_provider=requested_provider,
     )
+
+
+def _upstream_media_input_takes(agent: Any) -> dict[str, bool]:
+    """Check whether upstream ``agent.media_input.decide_media_input_mode`` accepts audio/video natively
+    for *agent*, preventing capability divergence when ``prompt_turn._route_turn_images`` re-checks it."""
+    api_mode = getattr(agent, "api_mode", "") or ""
+    if api_mode == "codex_app_server":
+        return {"audio": False, "video": False}
+    try:
+        from agent.media_input import decide_media_input_mode
+        provider = getattr(agent, "provider", "") or _read_main_provider()
+        model = getattr(agent, "model", "") or _read_main_model()
+        requested_provider = getattr(agent, "requested_provider", "") or ""
+        cfg = _hermes_config.load_config()
+        return {
+            kind: decide_media_input_mode(
+                kind, provider, model, cfg, requested_provider=requested_provider, api_mode=api_mode,
+            ) == "native"
+            for kind in ("audio", "video")
+        }
+    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ConfigBackendUnavailable):
+        return {"audio": False, "video": False}
+
+
+def split_local_av_records(
+    records: list[dict[str, str]],
+    *,
+    delegate_audio: bool = True,
+    delegate_video: bool = True,
+) -> tuple[list[str], list[str], list[dict[str, str]]]:
+    """Partition queued media records into ``(audio_paths, video_paths, pdf_and_url_records)``.
+
+    Local ``@file:`` audio and video paths route through upstream ``agent.media_input`` →
+    ``agent.native_video`` when the corresponding ``delegate_*`` flag is True, while YouTube
+    ``@url:``, native PDFs, and non-delegated records stay on ``materialize_native_media_records``.
+    """
+    audio_paths: list[str] = []
+    video_paths: list[str] = []
+    other_records: list[dict[str, str]] = []
+    for item in records:
+        kind = item.get("kind")
+        path = str(item.get("path") or "").strip()
+        if delegate_audio and path and not item.get("url") and kind == "audio":
+            audio_paths.append(path)
+        elif delegate_video and path and not item.get("url") and kind == "video":
+            video_paths.append(path)
+        else:
+            other_records.append(item)
+    return audio_paths, video_paths, other_records
+
+
+def collect_turn_native_media_split(
+    agent: Any,
+    session: dict,
+    prompt: Any,
+    cwd: str | Path,
+    *,
+    own_home: str | Path | None = None,
+    max_attachments: int = MAX_NATIVE_ATTACHMENTS_PER_TURN,
+    max_total_bytes: int = MAX_NATIVE_MEDIA_TURN_RAW_BYTES,
+) -> tuple[list[str], list[dict[str, Any]], list[str], set[tuple[int, int]]]:
+    """Resolve ``@file:`` and ``@url:`` native media refs, routing local audio/video paths to upstream
+    ``media_input`` and materializing only YouTube ``@url:`` and native PDF parts directly.
+
+    Returns ``(local_av_paths, other_parts, other_notes, handled_spans)``.
+    """
+    if not has_native_media_ref_syntax(prompt) or max_attachments <= 0 or max_total_bytes <= 0:
+        return [], [], [], set()
+
+    refs = [
+        ref for ref in parse_context_references(prompt, plugins=False)
+        if (ref.kind == "file" and ref.line_start is None) or ref.kind == "url"
+    ]
+    if not refs:
+        return [], [], [], set()
+
+    flags = _agent_native_flags(agent)
+    if not any(flags.values()):
+        return [], [], [], set()
+
+    staged_hits: dict[str, dict[str, str]] = {}
+    with session["history_lock"]:
+        staged = session.get("staged_native_media")
+        if isinstance(staged, dict) and staged:
+            for ref in refs:
+                if ref.kind == "file" and ref.target in staged:
+                    staged_hits[ref.target] = dict(staged[ref.target])
+
+    queued, handled_spans = resolve_native_media_file_refs(
+        prompt,
+        cwd,
+        flags,
+        staged_entries=staged_hits,
+        max_attachments=max_attachments,
+        max_total_bytes=max_total_bytes,
+        own_home=own_home,
+    )
+    if not queued:
+        return [], [], [], set()
+
+    upstream_av = _upstream_media_input_takes(agent)
+    audio_paths, video_paths, other_records = split_local_av_records(
+        queued,
+        delegate_audio=upstream_av["audio"],
+        delegate_video=upstream_av["video"],
+    )
+    local_av_paths = [*audio_paths, *video_paths]
+    av_path_set = set(local_av_paths)
+
+    other_parts: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    kept_other_records = other_records
+    if other_records:
+        other_parts, skipped = materialize_native_media_records(
+            other_records, max_attachments=max_attachments, max_total_bytes=max_total_bytes,
+        )
+        if skipped:
+            skipped_keys = {item.get("path") or item.get("url") for item in skipped}
+            kept_other_records = [
+                item for item in other_records if (item.get("path") or item.get("url")) not in skipped_keys
+            ]
+            kept_spans: set[tuple[int, int]] = set()
+            for ref in refs:
+                if (ref.start, ref.end) not in handled_spans:
+                    continue
+                if ref.kind == "url":
+                    key = normalize_youtube_url(ref.target)
+                else:
+                    staged_entry = staged_hits.get(ref.target)
+                    entry = staged_entry or _resolve_untracked_media_ref(ref.target, cwd, own_home=own_home)
+                    key = entry.get("path") if entry else None
+                if key and (key in av_path_set or key not in skipped_keys):
+                    kept_spans.add((ref.start, ref.end))
+            handled_spans = kept_spans
+
+    if not local_av_paths and not other_parts:
+        return [], [], [], set()
+
+    if staged_hits:
+        consumed_paths = av_path_set | {item.get("path") for item in kept_other_records if item.get("path")}
+        with session["history_lock"]:
+            staged = session.get("staged_native_media")
+            if isinstance(staged, dict):
+                for target_key, entry in staged_hits.items():
+                    if entry.get("path") in consumed_paths:
+                        staged.pop(target_key, None)
+
+    return local_av_paths, other_parts, native_media_guidance_notes(kept_other_records), handled_spans
 
 
 def collect_turn_native_media(

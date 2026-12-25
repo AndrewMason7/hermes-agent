@@ -1,4 +1,8 @@
-"""Native inbound audio/video/PDF routing and outbound part materialization for the messaging gateway."""
+"""Native inbound PDF routing, local ``@file:``/``@url:`` helpers, and outbound part materialization for the gateway.
+
+Inbound chat audio and video attachments are routed by upstream ``_route_inbound_native_media``
+(``agent.media_input`` → ``agent.native_video`` → ``agent.image_replay``).
+"""
 from __future__ import annotations
 
 import asyncio
@@ -8,13 +12,9 @@ import mimetypes
 import os
 from typing import TYPE_CHECKING, Any, Optional
 
-from agent.image_routing import (
-    decide_audio_input_mode,
+from agent.native_media_routing import (
     decide_pdf_input_mode,
-    decide_video_input_mode,
-    supports_audio_in_user_turns,
     supports_pdf_in_user_turns,
-    supports_video_in_user_turns,
 )
 from agent.native_media_refs import (
     MAX_NATIVE_ATTACHMENTS_PER_TURN,
@@ -28,11 +28,7 @@ from hermes_cli.config_backend import ConfigBackendUnavailable
 from tools.media_io import (
     MAX_NATIVE_MEDIA_RAW_BYTES,
     MAX_NATIVE_MEDIA_TURN_RAW_BYTES,
-    NATIVE_VIDEO_EXT_MIME,
-    is_valid_audio_bytes,
     is_valid_pdf_bytes,
-    is_valid_video_bytes,
-    normalize_audio_mime,
     peek_file_header_and_size_nofollow,
     read_file_bounded_nofollow,
 )
@@ -46,14 +42,8 @@ def _is_pdf_candidate(path: str, mtype: str) -> bool:
     return base_mime == "application/pdf" or os.path.splitext(path)[1].lower() == ".pdf"
 
 
-def has_native_media_candidates(
-    event: Any,
-    audio_file_paths: list[str],
-    video_file_paths: list[str] | None = None,
-) -> bool:
-    """True when *event* carries any candidate audio file, video file, or PDF eligible for native routing."""
-    if audio_file_paths or video_file_paths:
-        return True
+def has_native_pdf_candidates(event: Any) -> bool:
+    """True when *event* carries any candidate PDF eligible for native routing."""
     event_urls = list(getattr(event, "media_urls", None) or ())
     if not event_urls:
         return False
@@ -95,72 +85,6 @@ class _TurnMediaBudget:
     def consume(self, size: int) -> None:
         self.remaining_count = max(0, self.remaining_count - 1)
         self.remaining_bytes = max(0, self.remaining_bytes - max(0, size))
-
-
-def _queue_inbound_audio(
-    runner: Any,
-    audio_file_paths: list[str],
-    audio_native: bool,
-    mime_by_path: dict[str, str],
-    names: dict[str, str],
-    queued: list[dict[str, str]],
-    budget: _TurnMediaBudget,
-) -> list[str]:
-    remaining: list[str] = []
-    seen: set[str] = set()
-    for path in audio_file_paths:
-        if audio_native:
-            if path in seen:
-                continue
-            peeked = peek_file_header_and_size_nofollow(path, max_file_bytes=budget.file_limit())
-            if peeked is not None and is_valid_audio_bytes(peeked[0]):
-                declared = mime_by_path.get(path, "")
-                raw_mime = declared if declared.lower().startswith("audio/") else (mimetypes.guess_type(path)[0] or "audio/mpeg")
-                mime = normalize_audio_mime(raw_mime)
-                if mime.startswith("audio/"):
-                    display, _ = runner._inbound_attachment_display_name(path, names.get(path, ""))
-                    queued.append({"kind": "audio", "path": path, "mime_type": mime, "filename": display})
-                    seen.add(path)
-                    budget.consume(peeked[1])
-                    continue
-        remaining.append(path)
-    return remaining
-
-
-def _queue_inbound_videos(
-    runner: Any,
-    videos: list[str],
-    video_native: bool,
-    mime_by_path: dict[str, str],
-    names: dict[str, str],
-    queued: list[dict[str, str]],
-    budget: _TurnMediaBudget,
-) -> list[str]:
-    remaining: list[str] = []
-    seen: set[str] = set()
-    for path in videos:
-        if video_native:
-            if path in seen:
-                continue
-            peeked = peek_file_header_and_size_nofollow(
-                path, max_file_bytes=budget.file_limit(), header_bytes=256,
-            )
-            if peeked is not None and is_valid_video_bytes(peeked[0]):
-                declared = str(mime_by_path.get(path, "")).split(";", 1)[0].strip().lower()
-                ext = os.path.splitext(path)[1].lower()
-                mime = (
-                    declared
-                    if declared.startswith("video/")
-                    else (NATIVE_VIDEO_EXT_MIME.get(ext) or mimetypes.guess_type(path)[0] or "video/mp4")
-                )
-                if mime.startswith("video/"):
-                    display, _ = runner._inbound_attachment_display_name(path, names.get(path, ""))
-                    queued.append({"kind": "video", "path": path, "mime_type": mime, "filename": display})
-                    seen.add(path)
-                    budget.consume(peeked[1])
-                    continue
-        remaining.append(path)
-    return remaining
 
 
 def _queue_inbound_pdfs(
@@ -206,21 +130,22 @@ def _estimate_existing_attachment_bytes(items: list[dict[str, str]]) -> int:
     return total
 
 
-def _prepare_inbound_native_media_detailed(
+def prepare_inbound_native_pdfs(
     runner: Any,
     event: Any,
     source: Any,
     session_key: str,
-    audio_file_paths: list[str],
-    video_file_paths: list[str] | None = None,
     *,
     max_attachments: int = MAX_NATIVE_ATTACHMENTS_PER_TURN,
     max_total_bytes: int = MAX_NATIVE_MEDIA_TURN_RAW_BYTES,
-) -> tuple[list[str], list[str], set[str], list[dict[str, str]], bool, bool]:
-    """Detailed variant returning ``(remaining_audio, remaining_video, native_pdf_paths, queued, audio_native, video_native)``."""
-    videos = list(video_file_paths or ())
-    if not has_native_media_candidates(event, audio_file_paths, videos):
-        return audio_file_paths, videos, set(), [], False, False
+) -> tuple[set[str], list[dict[str, str]]]:
+    """Identify eligible inbound PDFs for native attachment without mutating session state.
+
+    Returns ``(native_pdf_paths, queued_attachments)``. Inbound chat audio and video are
+    handled upstream by ``_route_inbound_native_media``.
+    """
+    if max_attachments <= 0 or max_total_bytes <= 0 or not has_native_pdf_candidates(event):
+        return set(), []
     try:
         turn_model, runtime_kwargs = _resolve_runtime_readonly(
             runner, source=source, session_key=session_key,
@@ -231,150 +156,27 @@ def _prepare_inbound_native_media_detailed(
         requested_provider = str(rt.get("requested_provider") or provider).strip()
         api_mode = str(rt.get("api_mode") or "").strip()
         cfg = _hermes_config.load_config()
-        audio_native = (
-            bool(audio_file_paths)
-            and supports_audio_in_user_turns(provider, turn_model, cfg, base_url=base_url, api_mode=api_mode)
-            and decide_audio_input_mode(
-                provider, turn_model, cfg, requested_provider=requested_provider, allow_network=False, base_url=base_url,
-            ) == "native"
-        )
-        video_native = (
-            bool(videos)
-            and supports_video_in_user_turns(provider, turn_model, cfg, base_url=base_url, api_mode=api_mode)
-            and decide_video_input_mode(
-                provider, turn_model, cfg, requested_provider=requested_provider, allow_network=False, base_url=base_url,
-            ) == "native"
-        )
         pdf_native = (
-            bool(getattr(event, "media_urls", None))
-            and supports_pdf_in_user_turns(provider, turn_model, cfg, base_url=base_url, api_mode=api_mode)
+            supports_pdf_in_user_turns(provider, turn_model, cfg, base_url=base_url, api_mode=api_mode)
             and decide_pdf_input_mode(
-                provider, turn_model, cfg, requested_provider=requested_provider, allow_network=False, base_url=base_url, api_mode=api_mode,
+                provider, turn_model, cfg,
+                requested_provider=requested_provider, allow_network=False, base_url=base_url, api_mode=api_mode,
             ) == "native"
         )
     except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ConfigBackendUnavailable) as exc:
-        logger.debug("gateway native media capability probe failed: %s", exc)
-        return audio_file_paths, videos, set(), [], False, False
+        logger.debug("gateway native PDF capability probe failed: %s", exc)
+        return set(), []
 
-    if not (audio_native or video_native or pdf_native):
-        return audio_file_paths, videos, set(), [], False, False
+    if not pdf_native:
+        return set(), []
 
     queued: list[dict[str, str]] = []
     budget = _TurnMediaBudget(max_attachments, max_total_bytes)
     names = runner._inbound_original_names(event)
     event_urls: list[str] = list(getattr(event, "media_urls", None) or ())
     event_types: list[str] = list(getattr(event, "media_types", None) or ())
-    mime_by_path: dict[str, str] = {
-        p: str(event_types[i])
-        for i, p in enumerate(event_urls)
-        if i < len(event_types) and event_types[i]
-    }
-
-    remaining_audio = _queue_inbound_audio(
-        runner, audio_file_paths, audio_native, mime_by_path, names, queued, budget,
-    )
-    remaining_video = _queue_inbound_videos(
-        runner, videos, video_native, mime_by_path, names, queued, budget,
-    )
-    native_pdf_paths = (
-        _queue_inbound_pdfs(runner, event_urls, event_types, names, queued, budget)
-        if (pdf_native and event_urls)
-        else set()
-    )
-
-    return remaining_audio, remaining_video, native_pdf_paths, queued, audio_native, video_native
-
-
-def prepare_inbound_native_media(
-    runner: Any,
-    event: Any,
-    source: Any,
-    session_key: str,
-    audio_file_paths: list[str],
-    video_file_paths: list[str] | None = None,
-    *,
-    max_attachments: int = MAX_NATIVE_ATTACHMENTS_PER_TURN,
-    max_total_bytes: int = MAX_NATIVE_MEDIA_TURN_RAW_BYTES,
-) -> tuple[list[str], list[str], set[str], list[dict[str, str]]]:
-    """Identify eligible inbound audio files, video files, and PDFs for native attachment without mutating session state.
-
-    Returns ``(remaining_audio, remaining_video, native_pdf_paths, queued_attachments)``. Never touches ``MessageType.VOICE`` STT.
-    """
-    rem_a, rem_v, pdfs, queued, _, _ = _prepare_inbound_native_media_detailed(
-        runner,
-        event,
-        source,
-        session_key,
-        audio_file_paths,
-        video_file_paths,
-        max_attachments=max_attachments,
-        max_total_bytes=max_total_bytes,
-    )
-    return rem_a, rem_v, pdfs, queued
-
-
-def prepare_inbound_native_audio_and_pdfs(
-    runner: Any,
-    event: Any,
-    source: Any,
-    session_key: str,
-    audio_file_paths: list[str],
-) -> tuple[list[str], set[str], list[dict[str, str]]]:
-    """Identify eligible inbound audio files and PDFs for native attachment without mutating session state.
-
-    Returns ``(remaining_audio_file_paths, native_pdf_paths, queued_attachments)``. Never touches ``MessageType.VOICE`` STT.
-    """
-    remaining_audio, _, native_pdf_paths, queued = prepare_inbound_native_media(
-        runner, event, source, session_key, audio_file_paths,
-    )
-    return remaining_audio, native_pdf_paths, queued
-
-
-async def prepare_inbound_native_media_async(
-    runner: Any,
-    event: Any,
-    source: Any,
-    session_key: str,
-    audio_file_paths: list[str],
-    video_file_paths: list[str] | None = None,
-    *,
-    max_attachments: int = MAX_NATIVE_ATTACHMENTS_PER_TURN,
-    max_total_bytes: int = MAX_NATIVE_MEDIA_TURN_RAW_BYTES,
-) -> tuple[list[str], list[str], set[str], list[dict[str, str]]]:
-    """Event-loop wrapper: skip thread-pool dispatch when *event* has no audio/video/PDF candidates."""
-    videos = list(video_file_paths or ())
-    if max_attachments <= 0 or max_total_bytes <= 0 or not has_native_media_candidates(event, audio_file_paths, videos):
-        return audio_file_paths, videos, set(), []
-    return await asyncio.to_thread(
-        prepare_inbound_native_media,
-        runner,
-        event,
-        source,
-        session_key,
-        audio_file_paths,
-        videos,
-        max_attachments=max_attachments,
-        max_total_bytes=max_total_bytes,
-    )
-
-
-def route_inbound_native_audio_and_pdfs(
-    runner: Any,
-    event: Any,
-    source: Any,
-    session_key: str,
-    audio_file_paths: list[str],
-) -> tuple[list[str], set[str]]:
-    """Queue eligible inbound audio files and PDFs for native attachment.
-
-    Returns ``(remaining_audio_file_paths, native_pdf_paths)``. Never touches ``MessageType.VOICE`` STT.
-    """
-    remaining_audio, native_pdf_paths, queued = prepare_inbound_native_audio_and_pdfs(
-        runner, event, source, session_key, audio_file_paths,
-    )
-    if queued:
-        runner._session_state(session_key).persistent.native_media_attachments = queued
-    return remaining_audio, native_pdf_paths
+    native_pdf_paths = _queue_inbound_pdfs(runner, event_urls, event_types, names, queued, budget)
+    return native_pdf_paths, queued
 
 
 def queue_local_file_ref_native_media(
@@ -446,61 +248,33 @@ class GatewayInboundNativeMediaMixin:
             state.persistent.native_media_attachments = []
         return items
 
-    def _route_inbound_native_audio_and_pdfs(
-        self, event: Any, source: Any, session_key: str, audio_file_paths: list[str],
-    ) -> tuple[list[str], set[str]]:
-        return route_inbound_native_audio_and_pdfs(self, event, source, session_key, audio_file_paths)
-
-    async def _prepare_inbound_native_media_with_fallback(
+    async def _prepare_inbound_native_pdfs(
         self,
         event: Any,
         source: Any,
         session_key: str,
-        audio_file_paths: list[str],
-        video_file_paths: list[str] | None = None,
-    ) -> tuple[list[str], list[str], set[str], list[str], list[str]]:
-        """Route inbound media through #166474 and separate cap/validation rejections (note-only)
-        from route-ineligible clips that may fall through to #169673 ``_route_inbound_native_media``."""
-        videos = list(video_file_paths or ())
+    ) -> set[str]:
+        """Queue eligible inbound PDFs for native attachment while preserving authored ``@file:``/``@url:`` refs."""
+        if not has_native_pdf_candidates(event):
+            return set()
         state = self._peek_session_state(session_key)
         existing = list(state.persistent.native_media_attachments or []) if state is not None else []
         remaining_slots = max(0, MAX_NATIVE_ATTACHMENTS_PER_TURN - len(existing))
         remaining_bytes = max(0, MAX_NATIVE_MEDIA_TURN_RAW_BYTES - _estimate_existing_attachment_bytes(existing))
         if remaining_slots <= 0 or remaining_bytes <= 0:
-            return audio_file_paths, videos, set(), [], []
-        if not has_native_media_candidates(event, audio_file_paths, videos):
-            return [], [], set(), audio_file_paths, videos
-        rem_a, rem_v, pdfs, queued, audio_native, video_native = await asyncio.to_thread(
-            _prepare_inbound_native_media_detailed,
+            return set()
+        pdfs, queued = await asyncio.to_thread(
+            prepare_inbound_native_pdfs,
             self,
             event,
             source,
             session_key,
-            audio_file_paths,
-            videos,
             max_attachments=remaining_slots,
             max_total_bytes=remaining_bytes,
         )
         if queued:
             self._session_state(session_key).persistent.native_media_attachments = [*existing, *queued]
-        rejected_audio = rem_a if audio_native else []
-        rejected_video = rem_v if video_native else []
-        fallback_audio = [] if audio_native else rem_a
-        fallback_video = [] if video_native else rem_v
-        return rejected_audio, rejected_video, pdfs, fallback_audio, fallback_video
-
-    async def _prepare_inbound_native_media(
-        self,
-        event: Any,
-        source: Any,
-        session_key: str,
-        audio_file_paths: list[str],
-        video_file_paths: list[str] | None = None,
-    ) -> tuple[list[str], list[str], set[str]]:
-        rej_a, rej_v, pdfs, fb_a, fb_v = await self._prepare_inbound_native_media_with_fallback(
-            event, source, session_key, audio_file_paths, video_file_paths,
-        )
-        return [*rej_a, *fb_a], [*rej_v, *fb_v], pdfs
+        return pdfs
 
     def _decide_media_input_modes(self, *, source=None, session_key: Optional[str] = None) -> tuple[str, str]:
         """``(audio_mode, video_mode)``, each ``"native"`` or ``"text"``, for the session's turn model."""

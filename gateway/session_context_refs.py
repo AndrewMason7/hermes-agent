@@ -120,7 +120,9 @@ async def authored_reference_context(runner, event, source, session_key, message
             accepted = queued[:remaining_slots]
             if accepted:
                 persistent.native_media_attachments = [*existing, *accepted]
-                notes = "\n".join(native_media_guidance_notes(accepted))
+                from agent.native_media_refs import split_local_av_records
+                _, _, non_av_accepted = split_local_av_records(accepted)
+                notes = "\n".join(native_media_guidance_notes(non_av_accepted))
                 if notes:
                     expanded = f"{expanded}\n\n{notes}" if expanded else notes
         else:

@@ -14,15 +14,16 @@ from agent.context_compressor import (
     _strip_images_from_tool_msg,
     evict_stale_outbound_tool_images,
 )
-from agent.image_routing import (
+from agent.native_media_routing import (
     decide_audio_input_mode,
     decide_pdf_input_mode,
+    decide_video_input_mode,
     supports_audio_in_tool_results,
     supports_pdf_in_tool_results,
 )
 from agent.message_sanitization import record_media_rejection, strip_images_for_rejecting_model
 from agent.model_metadata import _count_image_tokens, _estimate_message_tokens_without_images
-from agent.models_dev import ModelCapabilities, _merge_catalog_entry_with_override
+from agent.models_dev import ModelInfo
 from agent.trace_upload import _part_to_block
 from agent.vision_message_prep import VisionMessagePrepMixin
 from session_rules.turns import _durable_content, is_content_blank
@@ -86,24 +87,82 @@ def test_session_rules_audio_and_document_persistence_and_non_blank():
 
 
 def test_models_dev_modality_overrides_generalized():
-    merged = _merge_catalog_entry_with_override(
-        {"modalities": {"input": ["text", "image"]}},
-        {"supports_audio": True, "supports_pdf": "yes", "supports_video": True},
-    )
-    assert set(merged["modalities"]["input"]) == {"text", "image", "audio", "pdf", "video"}
-    caps = ModelCapabilities(input_modalities=frozenset({"text", "audio", "pdf"}))
-    assert caps.supports_audio is True
-    assert caps.supports_pdf is True
-    assert caps.supports_modality("video") is False
+    info = ModelInfo(id="m", name="m", family="", provider_id="google", input_modalities=("text", "audio", "pdf"))
+    assert info.supports_audio_input() is True
+    assert info.supports_pdf() is True
+    assert info.supports_video_input() is False
+
+
+def test_option_a_review_regressions_video_swap_openrouter_and_auxiliary_alias():
+    """Pins Critical #1 (PDF/YouTube survives native_video._swap), Critical #2 (non-Gemini chat_completions
+    keeps inline data:video/mp4 swapped by attach_native_videos while stripping YouTube), and Critical #3
+    (media_input coerces legacy 'auxiliary' mode to 'text')."""
+    from agent.media_input import VIDEO_GROUP_LABEL_PREFIX, decide_media_input_mode
+    from agent.native_media_refs import attach_native_media_parts
+    from agent.native_video import _Group, _swap
+
+    # Critical #1: PDF + YouTube appended onto a message carrying an upstream VIDEO_GROUP stay BEFORE the group
+    video_group_msg = [
+        {"type": "text", "text": "Inspect both"},
+        {"type": "text", "text": f"{VIDEO_GROUP_LABEL_PREFIX}/tmp/clip.mp4 | 4 frames; soundtrack]"},
+        {"type": "image_url", "image_url": {"url": _TINY_1X1_PNG_URL}},
+    ]
+    pdf_part = {"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64, "filename": "spec.pdf"}
+    yt_part = {"type": "video_url", "video_url": {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}}
+    merged = attach_native_media_parts(video_group_msg, [pdf_part, yt_part], ["[Attached PDF natively: spec.pdf]"])
+    group_idx = next(i for i, p in enumerate(merged) if str(p.get("text", "")).startswith(VIDEO_GROUP_LABEL_PREFIX))
+    g = _Group(0, group_idx, "/tmp/clip.mp4", "k1", 100)
+    swapped = _swap(merged, {group_idx: g}, {"k1": b"\x00\x00\x00\x18ftypmp42"})
+    types_after_swap = [p["type"] for p in swapped]
+    assert "document" in types_after_swap
+    assert any(p.get("type") == "video_url" and "youtube.com" in p["video_url"]["url"] for p in swapped)
+    assert any(p.get("type") == "video_url" and p["video_url"]["url"].startswith("data:video/mp4;base64,") for p in swapped)
+
+    # Critical #2: OpenRouter / Nous Portal chat_completions keeps data:video/mp4 while stripping YouTube URLs
+    class _PortalVideoAgent(VisionMessagePrepMixin):
+        provider = "openrouter"
+        model = "qwen/qwen-vl-max"
+        api_mode = "chat_completions"
+        base_url = "https://openrouter.ai/api/v1"
+        requested_provider = "openrouter"
+        _no_list_tool_content_models = set()
+
+    portal = _PortalVideoAgent()
+    msg_portal = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Watch"},
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}},
+            {"type": "video_url", "video_url": {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}},
+        ],
+    }]
+    with (
+        patch("hermes_cli.config.load_config", return_value={}),
+        patch("agent.native_video.route_takes_video", return_value=True),
+    ):
+        prepared = portal._prepare_messages_for_non_vision_model(msg_portal)
+    assert prepared[0]["content"][1] == {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}
+    assert prepared[0]["content"][2]["type"] == "text" and "omitted" in prepared[0]["content"][2]["text"].lower()
+
+    # Critical #3: upstream media_input coerces legacy 'auxiliary' mode to 'text'
+    cfg_aux = {
+        "model": {"default": "gpt-6.3-astra", "provider": "openai-codex", "supports_audio": True},
+        "agent": {"audio_input_mode": "auxiliary", "video_input_mode": "auxiliary"},
+    }
+    with patch("agent.image_routing._lookup_supports_vision", return_value=True):
+        assert decide_media_input_mode("audio", "openai-codex", "gpt-6.3-astra", cfg_aux, api_mode="codex_responses") == "text"
+        assert decide_media_input_mode("video", "openai-codex", "gpt-6.3-astra", cfg_aux, api_mode="codex_responses") == "text"
 
 
 def test_image_routing_audio_and_pdf_modes_and_solstice_auto():
-    cfg_native = {"agent": {"audio_input_mode": "native", "pdf_input_mode": "native"}}
-    cfg_text = {"agent": {"audio_input_mode": "text", "pdf_input_mode": "auxiliary"}}
+    cfg_native = {"agent": {"audio_input_mode": "native", "pdf_input_mode": "native", "video_input_mode": "native"}}
+    cfg_text = {"agent": {"audio_input_mode": "text", "pdf_input_mode": "auxiliary", "video_input_mode": "auxiliary"}}
     assert decide_audio_input_mode("gemini", "gemini-4-neon", cfg_native, allow_network=False) == "native"
     assert decide_pdf_input_mode("gemini", "gemini-4-neon", cfg_native, allow_network=False) == "native"
-    assert decide_audio_input_mode("gemini", "gemini-4-neon", cfg_text, allow_network=False) == "auxiliary"
+    assert decide_video_input_mode("gemini", "gemini-4-neon", cfg_native, allow_network=False) == "native"
+    assert decide_audio_input_mode("gemini", "gemini-4-neon", cfg_text, allow_network=False) == "text"
     assert decide_pdf_input_mode("gemini", "gemini-4-neon", cfg_text, allow_network=False) == "text"
+    assert decide_video_input_mode("gemini", "gemini-4-neon", cfg_text, allow_network=False) == "text"
     assert supports_audio_in_tool_results("gemini", "gemini-3.5-flash", {}) is True
     assert supports_pdf_in_tool_results("gemini", "gemini-3.5-flash", {}) is True
     assert supports_pdf_in_tool_results("solstice", "gemini-4-neon", {}) is True
@@ -113,7 +172,7 @@ def test_image_routing_audio_and_pdf_modes_and_solstice_auto():
     assert decide_audio_input_mode("solstice", "gemini-4-neon", {}, allow_network=False) == "native"
     assert decide_pdf_input_mode("solstice", "gemini-4-neon", {}, allow_network=False) == "native"
     override_cfg = {"model_overrides": {"solstice": {"gemini-4-neon": {"supports_pdf": False, "supports_audio": False}}}}
-    assert decide_audio_input_mode("solstice", "gemini-4-neon", override_cfg, allow_network=False) == "auxiliary"
+    assert decide_audio_input_mode("solstice", "gemini-4-neon", override_cfg, allow_network=False) == "text"
     assert decide_pdf_input_mode("solstice", "gemini-4-neon", override_cfg, allow_network=False) == "text"
 
 
@@ -190,10 +249,10 @@ def test_cross_provider_stripping_anthropic_codex_bedrock_and_user_vs_tool_gatin
         _no_list_tool_content_models = set()
 
     g25 = _Gemini25Agent()
-    caps_25 = ModelCapabilities(supports_vision=True, input_modalities=frozenset({"text", "image", "audio", "pdf"}))
+    info_25 = ModelInfo(id="gemini-2.5-pro", name="gemini-2.5-pro", family="gemini", provider_id="google", input_modalities=("text", "image", "audio", "pdf"))
     with (
         patch("hermes_cli.config.load_config", return_value={}),
-        patch("agent.models_dev.get_model_capabilities", return_value=caps_25),
+        patch("agent.models_dev.get_model_info", return_value=info_25),
     ):
         assert g25._model_supports_audio() is True
         assert g25._model_supports_document() is True
@@ -302,7 +361,7 @@ def test_token_estimation_traces_and_many_image_safe_eviction():
 
 
 def test_bedrock_user_turn_omission_anthropic_gemini_parity_and_user_turn_helpers():
-    from agent.image_routing import supports_audio_in_user_turns, supports_pdf_in_user_turns
+    from agent.native_media_routing import supports_audio_in_user_turns, supports_pdf_in_user_turns
 
     # User-turn helpers allow Anthropic (PDF) and Gemini 2.5 (audio & PDF) while tool-result gating stays Gemini 3+
     assert supports_pdf_in_user_turns("anthropic", "claude-sonnet-4-5", {}, api_mode="anthropic_messages") is True
@@ -365,12 +424,12 @@ def test_chat_completions_transport_gating_mixed_rejection_and_corrupt_image_iso
         _no_list_tool_content_models = set()
 
     oa = _OpenAIChatAgent()
-    caps_all = ModelCapabilities(supports_vision=True, input_modalities=frozenset({"text", "image", "audio", "pdf"}))
+    info_all = ModelInfo(id="gpt-4o-audio-preview", name="gpt-4o-audio-preview", family="gpt-4o", provider_id="openai", input_modalities=("text", "image", "audio", "pdf"))
     with (
         patch("hermes_cli.config.load_config", return_value={}),
-        patch("agent.models_dev.get_model_capabilities", return_value=caps_all),
+        patch("agent.models_dev.get_model_info", return_value=info_all),
     ):
-        assert oa._model_supports_audio() is False
+        assert oa._model_supports_raw_gemini_audio() is False
         assert oa._model_supports_document() is False
         raw_user = [{
             "role": "user",
@@ -455,36 +514,22 @@ def test_tool_result_base64_leak_guard_anthropic_and_bedrock():
 
 
 def test_models_dev_sparse_modality_override_and_bool_string_coercion():
-    from agent.image_routing import _lookup_supports_audio, _lookup_supports_pdf
-    from agent.models_dev import get_model_capabilities
+    from agent.native_media_routing import _lookup_supports_audio, _lookup_supports_pdf, _lookup_supports_video
 
-    # Setting supports_audio=True on a catalog-miss model leaves vision/video/pdf as None (unknown), not False
+    # Explicit model_overrides flags resolve cleanly through native_media_routing without patching models_dev.py
     cfg_aud = {"model_overrides": {"custom": {"unk-model": {"supports_audio": True}}}}
-    caps = get_model_capabilities("custom", "unk-model", allow_network=False, config=cfg_aud)
-    assert caps is not None
-    assert caps.supports_audio is True
-    assert caps.supports_vision is None
-    assert caps.supports_video is None
-    assert caps.supports_pdf is None
+    assert _lookup_supports_audio("custom", "unk-model", cfg_aud, allow_network=False) is True
+    assert _lookup_supports_video("custom", "unk-model", cfg_aud, allow_network=False) is None
+    assert _lookup_supports_pdf("custom", "unk-model", cfg_aud, allow_network=False) is None
 
     # Setting supports_vision=True on an unindexed Gemini model preserves Gemini audio/PDF fallbacks
     cfg_vis = {"model_overrides": {"gemini": {"gemini-99-unk": {"supports_vision": True}}}}
     assert _lookup_supports_audio("gemini", "gemini-99-unk", cfg_vis, allow_network=False) is True
     assert _lookup_supports_pdf("gemini", "gemini-99-unk", cfg_vis, allow_network=False) is True
 
-    # String "false" for supports_vision coerces to False (not bool("false") == True)
-    cfg_false = {"model_overrides": {"custom": {"unk-model": {"supports_vision": "false"}}}}
-    caps_f = get_model_capabilities("custom", "unk-model", allow_network=False, config=cfg_false)
-    assert caps_f is not None and caps_f.supports_vision is False
-
-    # Sparse supports_pdf override on a catalog-miss Claude 3+ slug keeps Claude vision fill-gap,
-    # while explicit supports_vision=False still wins over the fill-gap.
-    cfg_claude_pdf = {"model_overrides": {"anthropic": {"claude-opus-9-9": {"supports_pdf": True}}}}
-    caps_cp = get_model_capabilities("anthropic", "claude-opus-9-9", allow_network=False, config=cfg_claude_pdf)
-    assert caps_cp is not None and caps_cp.supports_pdf is True and caps_cp.supports_vision is True
-    cfg_claude_novis = {"model_overrides": {"anthropic": {"claude-opus-9-9": {"supports_vision": False}}}}
-    caps_cnv = get_model_capabilities("anthropic", "claude-opus-9-9", allow_network=False, config=cfg_claude_novis)
-    assert caps_cnv is not None and caps_cnv.supports_vision is False
+    # String "false" coerces to False (not bool("false") == True)
+    cfg_false = {"model_overrides": {"gemini": {"gemini-99-unk": {"supports_video": "false"}}}}
+    assert _lookup_supports_video("gemini", "gemini-99-unk", cfg_false, allow_network=False) is False
 
     # Provider aliases (e.g. claude-oauth -> anthropic) resolve PDF capability consistently
     assert _lookup_supports_pdf("claude-oauth", "claude-opus-9-9", {}, allow_network=False) is True
@@ -494,7 +539,7 @@ def test_anthropic_pdf_gating_native_google_v1_and_token_accounting_fixes():
     from types import SimpleNamespace
     from agent.chat_completion_helpers import estimate_request_context_tokens
     from agent.vision_message_prep import extract_media_payloads
-    from agent.image_routing import (
+    from agent.native_media_routing import (
         is_native_gemini_video_route,
         supports_audio_in_user_turns,
         supports_pdf_in_user_turns,
@@ -679,7 +724,7 @@ def test_mixed_image_and_pdf_turn_skips_ema_calibration_while_image_only_calibra
 
 def test_multiplex_aux_video_override_and_main_scoped_capability_flags():
     """UnscopedSecretError fails closed, auxiliary.video 'auto' is not explicit, and model.supports_* stays main-scoped."""
-    from agent.image_routing import (
+    from agent.native_media_routing import (
         _explicit_aux_video_override,
         _lookup_supports_pdf,
         _lookup_supports_video,

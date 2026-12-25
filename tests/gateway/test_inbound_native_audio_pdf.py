@@ -12,13 +12,13 @@ from gateway.session_state import PersistentState
 _TINY_PDF = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n"
 
 
-def test_gateway_inbound_native_audio_pdf_auto_and_spoof_rejection(tmp_path: Path):
+def test_gateway_inbound_native_pdf_auto_and_spoof_rejection(tmp_path: Path):
+    from gateway.run_inbound_native_media import prepare_inbound_native_pdfs
+
     pdf_path = tmp_path / "invoice.pdf"
     pdf_path.write_bytes(_TINY_PDF)
-    wav_path = tmp_path / "clip.wav"
-    wav_path.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
-    spoof_audio = tmp_path / "fake.mp3"
-    spoof_audio.write_text("<html>not audio</html>", encoding="utf-8")
+    spoof_pdf = tmp_path / "fake.pdf"
+    spoof_pdf.write_text("<html>not a pdf</html>", encoding="utf-8")
 
     class _FakeRunner(GatewayInboundMixin):
         def __init__(self, provider: str, model: str):
@@ -36,44 +36,29 @@ def test_gateway_inbound_native_audio_pdf_auto_and_spoof_rejection(tmp_path: Pat
             return self._st
 
     event = SimpleNamespace(
-        media_urls=[str(wav_path), str(pdf_path), str(spoof_audio)],
-        media_types=["audio/x-wav", "application/pdf", "audio/mpeg"],
-        media_filenames=["clip.wav", "invoice.pdf", "fake.mp3"],
+        media_urls=[str(pdf_path), str(spoof_pdf)],
+        media_types=["application/pdf", "application/pdf"],
+        media_filenames=["invoice.pdf", "fake.pdf"],
     )
-    # Default empty config {} activates native audio & PDF on solstice/gemini-4-neon
+    # Default empty config {} activates native PDF on solstice/gemini-4-neon while rejecting HTML-spoofed fake.pdf
     with patch("hermes_cli.config.load_config", return_value={}):
         runner = _FakeRunner("solstice", "gemini-4-neon")
-        rem_audio, native_pdfs = runner._route_inbound_native_audio_and_pdfs(
-            event, None, "s1", [str(wav_path), str(spoof_audio)]
-        )
-        # Valid WAV is queued with normalized audio/wav; HTML-spoofed fake.mp3 stays on fallback
-        assert rem_audio == [str(spoof_audio)]
+        native_pdfs, queued = prepare_inbound_native_pdfs(runner, event, None, "s1")
         assert native_pdfs == {str(pdf_path)}
-        queued = runner._consume_pending_native_media_attachments("s1")
-        assert [(q["kind"], q["mime_type"]) for q in queued] == [("audio", "audio/wav"), ("document", "application/pdf")]
-        assert runner._consume_pending_native_media_attachments("s1") == []
+        assert [(q["kind"], q["mime_type"]) for q in queued] == [("document", "application/pdf")]
 
-        # Non-native model leaves both audio_file_paths and PDFs on fallback path
+        # Non-native model leaves PDFs on fallback path
         ds = _FakeRunner("deepseek", "deepseek-chat")
-        rem_audio_ds, native_pdfs_ds = ds._route_inbound_native_audio_and_pdfs(
-            event, None, "s2", [str(wav_path)]
-        )
-        assert rem_audio_ds == [str(wav_path)]
-        assert native_pdfs_ds == set()
+        native_pdfs_ds, queued_ds = prepare_inbound_native_pdfs(ds, event, None, "s2")
+        assert native_pdfs_ds == set() and queued_ds == []
 
-        # Anthropic user-turn PDFs and Gemini 2.5 user-turn audio+PDFs route natively
+        # Anthropic and Gemini 2.5 user-turn PDFs route natively
         ant = _FakeRunner("anthropic", "claude-sonnet-4-5")
-        rem_audio_ant, native_pdfs_ant = ant._route_inbound_native_audio_and_pdfs(
-            event, None, "s3", [str(wav_path)]
-        )
-        assert rem_audio_ant == [str(wav_path)]
+        native_pdfs_ant, _ = prepare_inbound_native_pdfs(ant, event, None, "s3")
         assert native_pdfs_ant == {str(pdf_path)}
 
         g25 = _FakeRunner("gemini", "gemini-2.5-pro")
-        rem_audio_25, native_pdfs_25 = g25._route_inbound_native_audio_and_pdfs(
-            event, None, "s4", [str(wav_path)]
-        )
-        assert rem_audio_25 == []
+        native_pdfs_25, _ = prepare_inbound_native_pdfs(g25, event, None, "s4")
         assert native_pdfs_25 == {str(pdf_path)}
 
 
@@ -83,8 +68,15 @@ def test_turn_runner_native_media_materialization(tmp_path: Path):
     wav_path = tmp_path / "voice.wav"
     wav_path.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
 
+    upstream_media_calls: list[dict] = []
+
+    def _fake_native_media_run_content(_runner, message, imgs, media):
+        upstream_media_calls.append(dict(media))
+        return [{"type": "text", "text": message}, {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}]
+
     fake_runner = SimpleNamespace(
         _consume_pending_native_image_paths=lambda sid: [],
+        _decide_media_input_modes=lambda source=None, session_key=None: ("native", "native"),
         _consume_pending_native_media_attachments=lambda sid: [
             {"kind": "audio", "path": str(wav_path), "mime_type": "audio/x-wav", "filename": "voice.wav"},
             {"kind": "document", "path": str(pdf_path), "mime_type": "application/pdf", "filename": "doc.pdf"},
@@ -93,9 +85,11 @@ def test_turn_runner_native_media_materialization(tmp_path: Path):
     tr = object.__new__(TurnRunner)
     tr._runner = fake_runner
     tr._ctx = SimpleNamespace(session_key="s1", message="Check attachments")
-    out = tr._native_image_run_message()
+    with patch("gateway.run_inbound_native_media.native_media_run_content", side_effect=_fake_native_media_run_content):
+        out = tr._native_image_run_message()
+    assert upstream_media_calls == [{"audio": [str(wav_path)], "video": [], "video_audio": True}]
     assert isinstance(out, list) and len(out) == 3
-    assert out[1]["type"] == "audio" and out[1]["mime_type"] == "audio/wav"
+    assert out[1]["type"] == "input_audio"
     assert out[2]["type"] == "document" and out[2]["filename"] == "doc.pdf"
 
     # Missing file at materialization time emits a fallback path note instead of silently vanishing
@@ -112,10 +106,8 @@ def test_turn_runner_native_media_materialization(tmp_path: Path):
 
 
 def test_gateway_native_media_preserves_fallback_notice_api_mode_mime_and_dedupe(tmp_path: Path):
-    from gateway.run_inbound_native_media import prepare_inbound_native_audio_and_pdfs
+    from gateway.run_inbound_native_media import prepare_inbound_native_pdfs
 
-    wav = tmp_path / "a.wav"
-    wav.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
     blob_pdf = tmp_path / "cached_blob_no_ext"
     blob_pdf.write_bytes(_TINY_PDF)
     dup_pdf = tmp_path / "dup.pdf"
@@ -144,18 +136,18 @@ def test_gateway_native_media_preserves_fallback_notice_api_mode_mime_and_dedupe
     # 1. Text-only message short-circuits without touching runtime resolution or _pre_agent_fallback_notice
     r_text = _NoticeRunner("solstice", "gemini-4-neon")
     empty_event = SimpleNamespace(media_urls=[], media_types=[], media_filenames=[])
-    assert prepare_inbound_native_audio_and_pdfs(r_text, empty_event, None, "s-empty", []) == ([], set(), [])
+    assert prepare_inbound_native_pdfs(r_text, empty_event, None, "s-empty") == (set(), [])
     assert calls == []
     assert r_text._pre_agent_fallback_notice == "KEEP_ME"
 
-    with patch("hermes_cli.config.load_config", return_value={"agent": {"audio_input_mode": "native", "pdf_input_mode": "native"}}):
-        # 2. Candidate audio on codex_responses api_mode passes record_notice=False AND respects api_mode gate
+    with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}):
+        # 2. Candidate PDF on codex_responses api_mode passes record_notice=False AND respects api_mode gate
         r_codex = _NoticeRunner("google", "gemini-2.5-flash", api_mode="codex_responses")
-        evt_wav = SimpleNamespace(media_urls=[str(wav)], media_types=["audio/wav"], media_filenames=["a.wav"])
-        rem, pdfs, queued = prepare_inbound_native_audio_and_pdfs(r_codex, evt_wav, None, "s-wav", [str(wav)])
+        evt_pdf = SimpleNamespace(media_urls=[str(dup_pdf)], media_types=["application/pdf"], media_filenames=["dup.pdf"])
+        pdfs, queued = prepare_inbound_native_pdfs(r_codex, evt_pdf, None, "s-pdf-codex")
         assert calls == [False]
         assert r_codex._pre_agent_fallback_notice == "KEEP_ME"
-        assert rem == [str(wav)] and pdfs == set() and queued == []
+        assert pdfs == set() and queued == []
 
         # 3. Parameterized PDF MIME ("application/pdf; charset=binary") on extensionless blob + duplicate URL dedupe
         r_sol = _NoticeRunner("solstice", "gemini-4-neon")
@@ -164,76 +156,23 @@ def test_gateway_native_media_preserves_fallback_notice_api_mode_mime_and_dedupe
             media_types=["application/pdf; charset=binary", "application/pdf", "application/pdf"],
             media_filenames=["report.pdf", "dup.pdf", "dup.pdf"],
         )
-        rem2, pdfs2, queued2 = prepare_inbound_native_audio_and_pdfs(r_sol, evt_pdfs, None, "s-pdf", [])
-        assert rem2 == []
+        pdfs2, queued2 = prepare_inbound_native_pdfs(r_sol, evt_pdfs, None, "s-pdf")
         assert pdfs2 == {str(blob_pdf), str(dup_pdf)}
         assert len(queued2) == 2
         assert [q["path"] for q in queued2] == [str(blob_pdf), str(dup_pdf)]
 
 
-def test_gateway_inbound_native_video_routing_and_materialization(tmp_path: Path):
-    from gateway.run_inbound_native_media import (
-        materialize_native_media_parts,
-        prepare_inbound_native_media,
-    )
+def test_gateway_inbound_video_materialization_helper(tmp_path: Path):
+    from gateway.run_inbound_native_media import materialize_native_media_parts
 
     mp4_path = tmp_path / "clip.mp4"
     mp4_path.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00")
-    spoof_mp4 = tmp_path / "spoof.mp4"
-    spoof_mp4.write_text("<html>not video</html>", encoding="utf-8")
-
-    class _VideoRunner(GatewayInboundMixin):
-        def __init__(self, provider: str, model: str):
-            self._provider = provider
-            self._model = model
-            self._st = SimpleNamespace(persistent=PersistentState())
-
-        def _resolve_session_agent_runtime(self, *, source=None, session_key=None, record_notice: bool = True):
-            return self._model, {"provider": self._provider, "base_url": "", "requested_provider": self._provider}
-
-        def _session_state(self, session_key):
-            return self._st
-
-        def _peek_session_state(self, session_key):
-            return self._st
-
-    event = SimpleNamespace(
-        media_urls=[str(mp4_path), str(spoof_mp4)],
-        media_types=["video/mp4", "video/mp4"],
-        media_filenames=["clip.mp4", "spoof.mp4"],
+    parts = materialize_native_media_parts(
+        [{"kind": "video", "path": str(mp4_path), "mime_type": "video/mp4", "filename": "clip.mp4"}]
     )
-
-    # Native Gemini route queues valid MP4 directly and leaves spoofed HTML on fallback
-    with patch("hermes_cli.config.load_config", return_value={}):
-        g25 = _VideoRunner("gemini", "gemini-2.5-flash")
-        rem_audio, rem_video, native_pdfs, queued = prepare_inbound_native_media(
-            g25, event, None, "sv1", [], [str(mp4_path), str(spoof_mp4)],
-        )
-        assert rem_audio == []
-        assert rem_video == [str(spoof_mp4)]
-        assert native_pdfs == set()
-        assert [(q["kind"], q["mime_type"]) for q in queued] == [("video", "video/mp4")]
-        parts = materialize_native_media_parts(queued)
-        assert len(parts) == 1
-        assert parts[0]["type"] == "video_url"
-        assert parts[0]["video_url"]["url"].startswith("data:video/mp4;base64,")
-
-        # Non-video provider (Anthropic) leaves video on fallback
-        ant = _VideoRunner("anthropic", "claude-sonnet-4-6")
-        _, rem_video_ant, _, queued_ant = prepare_inbound_native_media(
-            ant, event, None, "sv2", [], [str(mp4_path)],
-        )
-        assert rem_video_ant == [str(mp4_path)]
-        assert queued_ant == []
-
-    # Explicit auxiliary mode disables direct video attachment even on Gemini
-    with patch("hermes_cli.config.load_config", return_value={"agent": {"video_input_mode": "auxiliary"}}):
-        g25 = _VideoRunner("gemini", "gemini-2.5-flash")
-        _, rem_video_aux, _, queued_aux = prepare_inbound_native_media(
-            g25, event, None, "sv3", [], [str(mp4_path)],
-        )
-        assert rem_video_aux == [str(mp4_path)]
-        assert queued_aux == []
+    assert len(parts) == 1
+    assert parts[0]["type"] == "video_url"
+    assert parts[0]["video_url"]["url"].startswith("data:video/mp4;base64,")
 
 
 def test_canonical_gateway_local_file_refs_native_media_and_mixed_expansion(tmp_path: Path):
@@ -299,15 +238,33 @@ def test_canonical_gateway_local_file_refs_native_media_and_mixed_expansion(tmp_
     )
     assert isinstance(expanded_all, str)
     assert "binary file, not inlined as text" not in expanded_all
-    assert "Attached video natively: clip.mp4" in expanded_all
+    assert "Attached PDF natively: spec.pdf" in expanded_all
+    # Important #5: local AV deferred to upstream media_input does NOT emit a premature "Attached video natively" note
+    assert "Attached video natively: clip.mp4" not in expanded_all
     assert [q["kind"] for q in runner_all._st.persistent.native_media_attachments] == [
         "video", "audio", "document",
     ]
     ctx_all = SimpleNamespace(session_key="local-sess", message=expanded_all)
     tr_all = TurnRunner(runner_all, ctx_all)
-    run_msg_all = tr_all._native_image_run_message()
+    routed_av: list[dict] = []
+
+    def _fake_upstream_media(_tr, message, imgs, media):
+        routed_av.append(dict(media))
+        return [
+            {"type": "text", "text": message},
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}},
+            {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
+        ]
+
+    with (
+        patch("gateway.run_inbound_native_media.native_media_run_content", side_effect=_fake_upstream_media),
+        patch("gateway.run_inbound_native_media._settle_video_kind", side_effect=lambda a, v: (a, v)),
+        patch.object(runner_all, "_decide_media_input_modes", return_value=("native", "native")),
+    ):
+        run_msg_all = tr_all._native_image_run_message()
+    assert routed_av == [{"audio": [str(wav_path.resolve())], "video": [str(mp4_path.resolve())], "video_audio": True}]
     assert isinstance(run_msg_all, list)
-    assert [p["type"] for p in run_msg_all] == ["text", "video_url", "audio", "document"]
+    assert [p["type"] for p in run_msg_all] == ["text", "video_url", "input_audio", "document"]
     assert runner_all._st.persistent.native_media_attachments == []
 
     # 2. Mixed @file:clip.mp4 + @file:app.py preserves code expansion and omits binary stub for clip.mp4
@@ -317,11 +274,17 @@ def test_canonical_gateway_local_file_refs_native_media_and_mixed_expansion(tmp_
     assert isinstance(expanded_mix, str)
     assert "binary file, not inlined as text" not in expanded_mix
     assert "def hello():" in expanded_mix
-    assert "Attached video natively: clip.mp4" in expanded_mix
     tr_mix = TurnRunner(runner_mix, SimpleNamespace(session_key="local-sess", message=expanded_mix))
-    run_msg_mix = tr_mix._native_image_run_message()
+    with (
+        patch("gateway.run_inbound_native_media.native_media_run_content", side_effect=_fake_upstream_media),
+        patch("gateway.run_inbound_native_media._settle_video_kind", side_effect=lambda a, v: (a, v)),
+        patch.object(runner_mix, "_decide_media_input_modes", return_value=("text", "native")),
+    ):
+        run_msg_mix = tr_mix._native_image_run_message()
     assert isinstance(run_msg_mix, list)
-    assert [p["type"] for p in run_msg_mix] == ["text", "video_url"]
+    assert run_msg_mix[1]["type"] == "video_url"
+    # Important #5: video_audio respects audio_input_mode='text' (False, not blind True)
+    assert routed_av[-1] == {"audio": [], "video": [str(mp4_path.resolve())], "video_audio": False}
 
     # 3. video_input_mode: auxiliary falls back to normal context-ref binary stub
     runner_aux, expanded_aux = asyncio.run(
@@ -335,7 +298,7 @@ def test_canonical_gateway_local_file_refs_native_media_and_mixed_expansion(tmp_
 def test_gateway_inbound_secret_pdf_skips_native_attach(tmp_path: Path):
     from gateway.run_inbound_native_media import (
         materialize_native_media_parts_with_skipped,
-        prepare_inbound_native_audio_and_pdfs,
+        prepare_inbound_native_pdfs,
     )
 
     secret_pdf = tmp_path / "creds.pdf"
@@ -356,9 +319,8 @@ def test_gateway_inbound_secret_pdf_skips_native_attach(tmp_path: Path):
         media_filenames=["creds.pdf"],
     )
     with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}):
-        rem, native_pdfs, queued = prepare_inbound_native_audio_and_pdfs(_PdfRunner(), evt, None, "s-sec", [])
+        native_pdfs, queued = prepare_inbound_native_pdfs(_PdfRunner(), evt, None, "s-sec")
 
-    assert rem == []
     assert native_pdfs == set()
     assert queued == []
 
@@ -372,14 +334,14 @@ def test_gateway_inbound_secret_pdf_skips_native_attach(tmp_path: Path):
 
 def test_gateway_inbound_native_media_enforces_count_and_aggregate_byte_caps(tmp_path: Path):
     from agent.native_media_refs import materialize_native_media_records
-    from gateway.run_inbound_native_media import prepare_inbound_native_media
+    from gateway.run_inbound_native_media import prepare_inbound_native_pdfs
 
-    wav_header = b"RIFF\x24\x00\x00\x00WAVEfmt "
-    clips = []
+    pdfs = []
+    padded_pdf = _TINY_PDF + (b"%" * (400 - len(_TINY_PDF)))
     for i in range(4):
-        clip = tmp_path / f"clip_{i}.wav"
-        clip.write_bytes(wav_header + (b"\x00" * 384))  # 400 bytes each
-        clips.append(str(clip))
+        pdf = tmp_path / f"doc_{i}.pdf"
+        pdf.write_bytes(padded_pdf)  # 400 bytes each
+        pdfs.append(str(pdf))
 
     class _CapRunner(GatewayInboundMixin):
         def _resolve_session_agent_runtime(self, *, source=None, session_key=None, record_notice: bool = True):
@@ -391,35 +353,35 @@ def test_gateway_inbound_native_media_enforces_count_and_aggregate_byte_caps(tmp
             }
 
     evt = SimpleNamespace(
-        media_urls=clips,
-        media_types=["audio/wav"] * len(clips),
-        media_filenames=[f"clip_{i}.wav" for i in range(len(clips))],
+        media_urls=pdfs,
+        media_types=["application/pdf"] * len(pdfs),
+        media_filenames=[f"doc_{i}.pdf" for i in range(len(pdfs))],
     )
-    with patch("hermes_cli.config.load_config", return_value={"agent": {"audio_input_mode": "native"}}):
-        # Count cap = 2 leaves clips[2:] in remaining_audio
-        rem_cnt, _, _, q_cnt = prepare_inbound_native_media(
-            _CapRunner(), evt, None, "s-cnt", clips, max_attachments=2,
+    with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}):
+        # Count cap = 2 leaves pdfs[2:] unqueued
+        matched_cnt, q_cnt = prepare_inbound_native_pdfs(
+            _CapRunner(), evt, None, "s-cnt", max_attachments=2,
         )
         assert len(q_cnt) == 2
-        assert rem_cnt == clips[2:]
+        assert matched_cnt == set(pdfs[:2])
 
-        # Aggregate byte cap = 900 bytes fits two 400-byte clips (800 <= 900) and spills clips[2:]
-        rem_bytes, _, _, q_bytes = prepare_inbound_native_media(
-            _CapRunner(), evt, None, "s-bytes", clips, max_attachments=8, max_total_bytes=900,
+        # Aggregate byte cap = 900 bytes fits two 400-byte PDFs (800 <= 900) and spills pdfs[2:]
+        matched_bytes, q_bytes = prepare_inbound_native_pdfs(
+            _CapRunner(), evt, None, "s-bytes", max_attachments=8, max_total_bytes=900,
         )
         assert len(q_bytes) == 2
-        assert rem_bytes == clips[2:]
+        assert matched_bytes == set(pdfs[:2])
 
     # Defense-in-depth at materialization time enforces both caps too
     all_records = [
-        {"kind": "audio", "path": p, "mime_type": "audio/wav", "filename": f"clip_{i}.wav"}
-        for i, p in enumerate(clips)
+        {"kind": "document", "path": p, "mime_type": "application/pdf", "filename": f"doc_{i}.pdf"}
+        for i, p in enumerate(pdfs)
     ]
     mat_parts, mat_skipped = materialize_native_media_records(
         all_records, max_attachments=3, max_total_bytes=900,
     )
     assert len(mat_parts) == 2
-    assert [s["path"] for s in mat_skipped] == clips[2:]
+    assert [s["path"] for s in mat_skipped] == pdfs[2:]
 
 
 def test_authored_reference_context_refusal_does_not_leak_queued_native_media(tmp_path: Path):
@@ -508,8 +470,11 @@ def test_prepare_inbound_preserves_authored_native_media_refs_after_inbound_medi
 
     pdf_path = tmp_path / "authored.pdf"
     pdf_path.write_bytes(_TINY_PDF)
+    inbound_pdf = tmp_path / "inbound.pdf"
+    inbound_pdf.write_bytes(_TINY_PDF)
     wav_path = tmp_path / "inbound.wav"
     wav_path.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+    upstream_route_calls: list[tuple[list[str], list[str]]] = []
 
     class _PrepRunner(GatewayInboundMixin):
         def __init__(self):
@@ -544,9 +509,14 @@ def test_prepare_inbound_preserves_authored_native_media_refs_after_inbound_medi
             del event, pending_stt_prepared
             return [], [], [str(wav_path)], []
 
+        async def _route_inbound_native_media(self, source, session_key, audio_paths, video_paths, *, settle_video=True):
+            del source, session_key, settle_video
+            upstream_route_calls.append((list(audio_paths), list(video_paths)))
+            return [], []
+
         def _inbound_original_names(self, event):
             del event
-            return {str(wav_path): "inbound.wav"}
+            return {str(wav_path): "inbound.wav", str(inbound_pdf): "inbound.pdf"}
 
         def _prepend_inbound_media_file_notes(self, message_text, audio_paths, video_paths, names):
             del audio_paths, video_paths, names
@@ -565,9 +535,9 @@ def test_prepare_inbound_preserves_authored_native_media_refs_after_inbound_medi
     event = SimpleNamespace(
         message_id="msg-prep",
         text="  Inspect @file:authored.pdf",
-        media_urls=[str(wav_path)],
-        media_types=["audio/wav"],
-        media_filenames=["inbound.wav"],
+        media_urls=[str(wav_path), str(inbound_pdf)],
+        media_types=["audio/wav", "application/pdf"],
+        media_filenames=["inbound.wav", "inbound.pdf"],
         media_text_inlined=[],
     )
     with (
@@ -581,25 +551,28 @@ def test_prepare_inbound_preserves_authored_native_media_refs_after_inbound_medi
 
     assert isinstance(prepared, str)
     assert "Attached PDF natively: authored.pdf" in prepared
+    # Upstream _route_inbound_native_media owns inbound chat audio/video, while custom queue holds authored + inbound PDFs
+    assert upstream_route_calls == [([str(wav_path)], [])]
     queued = runner._st.persistent.native_media_attachments
-    assert [item["filename"] for item in queued] == ["authored.pdf", "inbound.wav"]
+    assert [item["filename"] for item in queued] == ["authored.pdf", "inbound.pdf"]
 
 
-def test_prepare_inbound_no_fallthrough_on_166474_rejection_settle_video_and_hx017(tmp_path: Path, caplog):
-    """Covers: (1) #166474 magic/cap-rejected audio on Gemini does NOT fall through to #169673;
-    (2) non-native Astra route DOES call #169673 with settle_video=False after _settle_video_kind;
-    (3) shared @file: + inbound byte budget rejects overflow; (4) HX017 WARNING omits raw user paths."""
+def test_prepare_inbound_delegates_av_to_upstream_and_preserves_hx017(tmp_path: Path, caplog):
+    """Covers: (1) inbound chat audio/video goes straight to upstream _route_inbound_native_media on Gemini;
+    (2) mixed inbound PDF + video routes PDF natively without duplicating doc notes;
+    (3) HX017 WARNING omits raw user paths."""
     import asyncio
     import logging
     from gateway.config import Platform
 
-    bad_wav = tmp_path / "spoofed_audio.wav"
-    bad_wav.write_bytes(b"<html>not audio</html>")
-    audio_mp4 = tmp_path / "voice_only.mp4"
-    audio_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32)
+    clip_mp4 = tmp_path / "clip.mp4"
+    clip_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32)
+    doc_pdf = tmp_path / "report.pdf"
+    doc_pdf.write_bytes(_TINY_PDF)
     route_calls: list[dict] = []
+    skipped_doc_paths: list[set[str]] = []
 
-    class _FallbackRunner(GatewayInboundMixin):
+    class _DelegationRunner(GatewayInboundMixin):
         def __init__(self, provider: str, model: str, audio_paths: list[str], video_paths: list[str]):
             self._prov = provider
             self._mod = model
@@ -629,13 +602,14 @@ def test_prepare_inbound_no_fallthrough_on_166474_rejection_settle_video_and_hx0
             return [], [], list(self._audio), list(self._video)
 
         def _inbound_original_names(self, event):
-            return {p: Path(p).name for p in (*self._audio, *self._video)}
+            return {p: Path(p).name for p in (*self._audio, *self._video, str(doc_pdf))}
 
         def _prepend_inbound_media_file_notes(self, message_text, audio_paths, video_paths, names):
             notes = [f"[note:{Path(p).name}]" for p in (*audio_paths, *video_paths)]
             return f"{' '.join(notes)} {message_text}".strip()
 
         def _prepend_inbound_document_notes(self, event, message_text, *, skip_paths=None):
+            skipped_doc_paths.append(set(skip_paths or ()))
             return message_text
 
         def _prepend_inbound_reply_context(self, event, source, message_text):
@@ -643,30 +617,29 @@ def test_prepare_inbound_no_fallthrough_on_166474_rejection_settle_video_and_hx0
 
         async def _route_inbound_native_media(self, source, session_key, audio_paths, video_paths, *, settle_video=True):
             route_calls.append({"audio": list(audio_paths), "video": list(video_paths), "settle_video": settle_video})
-            return audio_paths, video_paths
+            return [], []
 
     source = SimpleNamespace(platform=Platform.LOCAL, chat_id="c-fb")
-    event = SimpleNamespace(message_id="m1", text="hi", media_urls=[], media_types=[], media_filenames=[], media_text_inlined=[])
+    event = SimpleNamespace(
+        message_id="m1",
+        text="hi",
+        media_urls=[str(clip_mp4), str(doc_pdf)],
+        media_types=["video/mp4", "application/pdf"],
+        media_filenames=["clip.mp4", "report.pdf"],
+        media_text_inlined=[],
+    )
 
-    # 1. Gemini native route: spoofed WAV is rejected by #166474 -> note only, NO #169673 fallthrough!
-    gem_runner = _FallbackRunner("gemini", "gemini-2.5-flash", [str(bad_wav)], [])
+    # 1. Mixed Gemini inbound video + PDF: upstream owns video, custom owns PDF and skips doc note
+    gem_runner = _DelegationRunner("gemini", "gemini-2.5-flash", [], [str(clip_mp4)])
     with patch("hermes_cli.config.load_config", return_value={}), patch("gateway.run_inbound.rehome_inbound_media"):
-        out_gem = asyncio.run(gem_runner._prepare_inbound_message_text(event=event, source=source, history=[], session_key="s-g"))
-    assert route_calls == []
-    assert "[note:spoofed_audio.wav]" in out_gem
-
-    # 2. Non-native Astra route + audio-only .mp4 in video_paths: _settle_video_kind moves it to audio BEFORE #166474/#169673
-    astra_runner = _FallbackRunner("openai-codex", "gpt-6.3-astra", [], [str(audio_mp4)])
-    with patch("hermes_cli.config.load_config", return_value={}), \
-         patch("gateway.run_inbound.rehome_inbound_media"), \
-         patch("agent.media_input.media_kind", return_value="audio"):
-        asyncio.run(astra_runner._prepare_inbound_message_text(event=event, source=source, history=[], session_key="s-a"))
+        asyncio.run(gem_runner._prepare_inbound_message_text(event=event, source=source, history=[], session_key="s-g"))
     assert len(route_calls) == 1
-    assert route_calls[0]["audio"] == [str(audio_mp4)]
-    assert route_calls[0]["video"] == []
-    assert route_calls[0]["settle_video"] is False
+    assert route_calls[0]["video"] == [str(clip_mp4)]
+    assert route_calls[0]["settle_video"] is True
+    assert skipped_doc_paths == [{str(doc_pdf)}]
+    assert [item["filename"] for item in gem_runner._st.persistent.native_media_attachments] == ["report.pdf"]
 
-    # 3. HX017: run_turn_runner WARNING log omits raw missing filename/path
+    # 2. HX017: run_turn_runner WARNING log omits raw missing filename/path
     secret_missing = tmp_path / "very_private_invoice_path.pdf"
     tr = object.__new__(TurnRunner)
     tr._runner = SimpleNamespace(

@@ -1800,20 +1800,8 @@ class GatewayInboundMixin(
             message_text = record_vision_note(event, message_text, enriched, image_paths)
         if audio_paths:
             message_text = await self._enrich_inbound_voice(event, source, message_text, audio_paths)
-        if video_paths:
-            from gateway.run_inbound_native_media import _settle_video_kind
-            audio_file_paths, video_paths = await asyncio.to_thread(_settle_video_kind, audio_file_paths, video_paths)
-        rejected_audio, rejected_video, native_pdf_paths, fallback_audio, fallback_video = (
-            await self._prepare_inbound_native_media_with_fallback(
-                event, source, session_key, audio_file_paths, video_paths)
-        )
-        if fallback_audio or fallback_video:
-            fb_audio, fb_video = await self._route_inbound_native_media(
-                source, session_key, fallback_audio, fallback_video, settle_video=False)
-            audio_file_paths = [*rejected_audio, *fb_audio]
-            video_paths = [*rejected_video, *fb_video]
-        else:
-            audio_file_paths, video_paths = rejected_audio, rejected_video
+        audio_file_paths, video_paths = await self._route_inbound_native_media(source, session_key, audio_file_paths, video_paths)
+        native_pdf_paths = await self._prepare_inbound_native_pdfs(event, source, session_key)
         message_text = self._prepend_inbound_media_file_notes(
             message_text, audio_file_paths, video_paths, self._inbound_original_names(event))
         message_text = self._prepend_inbound_document_notes(event, message_text, skip_paths=native_pdf_paths)

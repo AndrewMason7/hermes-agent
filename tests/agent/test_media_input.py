@@ -182,20 +182,6 @@ def test_video_goes_to_a_seeing_main_model_even_with_an_auxiliary_vision_backend
     assert decide_media_input_mode("video", "openai-api", "gpt-6.3-astra", cfg, api_mode="codex_responses") == "native"
 
 
-def test_auxiliary_mode_aliases_text_for_audio_and_video(monkeypatch):
-    """Desktop Settings writes ``auxiliary`` for audio/video_input_mode; media_input treats it as ``text``."""
-    from agent import image_routing
-    from agent.media_input import decide_media_input_mode
-
-    monkeypatch.setattr(image_routing, "_lookup_supports_vision", lambda *a, **k: True)
-    cfg = {
-        "model": {"default": "gpt-6.3-astra", "provider": "openai-codex", "supports_audio": True},
-        "agent": {"audio_input_mode": "auxiliary", "video_input_mode": "auxiliary"},
-    }
-    assert decide_media_input_mode("audio", "openai-codex", "gpt-6.3-astra", cfg, api_mode="codex_responses") == "text"
-    assert decide_media_input_mode("video", "openai-codex", "gpt-6.3-astra", cfg, api_mode="codex_responses") == "text"
-
-
 def test_audio_plus_document_prices_both_without_inflating_short_audio():
     """Duration-priced audio keeps its exact duration cost even when paired with a PDF in the same message."""
     import base64

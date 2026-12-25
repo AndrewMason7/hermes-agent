@@ -236,7 +236,7 @@ class TestNativeVideoFastPath:
         video = tmp_path / "demo.mp4"
         video.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
 
-        with patch("tools.vision_tools._should_use_native_video_fast_path", return_value=True):
+        with patch("tools.vision_tools_native_fast_path.should_use_native_video_fast_path", return_value=True):
             result = registry.dispatch(
                 "video_analyze",
                 {"video_url": str(video), "question": "What happens in this clip?"},
@@ -253,8 +253,8 @@ class TestNativeVideoFastPath:
         from tools.registry import registry
 
         with (
-            patch("tools.vision_tools._should_use_native_video_fast_path", return_value=True),
-            patch("tools.vision_tools._materialize_video", side_effect=AssertionError("must not download YouTube")),
+            patch("tools.vision_tools_native_fast_path.should_use_native_video_fast_path", return_value=True),
+            patch("tools.vision_tools_native_fast_path.materialize_media", side_effect=AssertionError("must not download YouTube")),
         ):
             result = registry.dispatch(
                 "video_analyze",
@@ -271,7 +271,7 @@ class TestNativeVideoFastPath:
 
     def test_non_gemini_or_openai_compat_route_falls_back_to_auxiliary_for_youtube(self, monkeypatch):
         """Non-Gemini models (Claude/OpenAI) and OpenRouter/OpenAI-compat Vertex never take the native YouTube path."""
-        from agent.image_routing import is_native_gemini_video_route
+        from agent.native_media_routing import is_native_gemini_video_route
 
         assert is_native_gemini_video_route("anthropic", "claude-sonnet-4-6", {}) is False
         assert is_native_gemini_video_route("openai", "gpt-5", {}) is False
@@ -298,7 +298,7 @@ class TestNativeVideoFastPath:
         ) is False
 
         with (
-            patch("tools.vision_tools._should_use_native_video_fast_path", return_value=False),
+            patch("tools.vision_tools_native_fast_path.should_use_native_video_fast_path", return_value=False),
             patch("tools.vision_tools.video_analyze_tool", new_callable=AsyncMock) as mock_aux,
         ):
             mock_aux.return_value = json.dumps({"success": True, "analysis": "aux summary"})
@@ -313,7 +313,7 @@ class TestNativeVideoFastPath:
         from tools.registry import registry
 
         with (
-            patch("tools.vision_tools._should_use_native_video_fast_path", return_value=True),
+            patch("tools.vision_tools_native_fast_path.should_use_native_video_fast_path", return_value=True),
             patch("tools.context.host_feature_enabled", return_value=False),
         ):
             res_hosted = registry.dispatch(
@@ -324,8 +324,8 @@ class TestNativeVideoFastPath:
         assert json.loads(res_hosted)["success"] is False
 
         with (
-            patch("tools.vision_tools._should_use_native_video_fast_path", return_value=True),
-            patch("tools.vision_tools.check_website_access", return_value={"message": "Blocked by website policy"}),
+            patch("tools.vision_tools_native_fast_path.should_use_native_video_fast_path", return_value=True),
+            patch("tools.vision_tools_native_fast_path.check_website_access", return_value={"message": "Blocked by website policy"}),
         ):
             res_blocked = registry.dispatch(
                 "video_analyze",
@@ -343,7 +343,7 @@ class TestNativeVideoFastPath:
         fake_mp4 = tmp_path / "webpage.mp4"
         fake_mp4.write_bytes(b"<!DOCTYPE html><html><body>Not a video</body></html>")
 
-        with patch("tools.vision_tools._should_use_native_video_fast_path", return_value=True):
+        with patch("tools.vision_tools_native_fast_path.should_use_native_video_fast_path", return_value=True):
             native_res = registry.dispatch(
                 "video_analyze",
                 {"video_url": str(fake_mp4), "question": "Describe"},
@@ -368,8 +368,8 @@ class TestNativeVideoFastPath:
         clip.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
 
         with (
-            patch("tools.vision_tools._should_use_native_video_fast_path", return_value=True),
-            patch("tools.vision_tools._MAX_NATIVE_VIDEO_BASE64_BYTES", 10),
+            patch("tools.vision_tools_native_fast_path.should_use_native_video_fast_path", return_value=True),
+            patch("tools.vision_tools_native_fast_path._MAX_NATIVE_VIDEO_BASE64_BYTES", 10),
         ):
             res = registry.dispatch(
                 "video_analyze",
@@ -385,7 +385,7 @@ class TestNativeVideoFastPath:
         from tools.vision_tools import check_video_requirements
 
         with (
-            patch("tools.vision_tools._should_use_native_video_fast_path", return_value=True),
+            patch("tools.vision_tools_native_fast_path.should_use_native_video_fast_path", return_value=True),
             patch("tools.vision_tools._has_aux_vision_client", return_value=False),
         ):
             assert check_video_requirements() is True
@@ -432,7 +432,7 @@ class TestNativeVideoFastPath:
     def test_auto_mode_unmocked_models_dev_capabilities_and_history_budget(self, tmp_path, monkeypatch):
         """Default auto mode works end-to-end against a real seeded models.dev cache & model_overrides, real website_blocklist, and canonical YouTube repeat budget."""
         from agent import models_dev
-        from agent.image_routing import decide_video_input_mode
+        from agent.native_media_routing import _lookup_supports_video, decide_video_input_mode
         from agent.runtime_scope import bind_profile_scope
         from hermes_cli.config import set_config_value
         from tools.registry import registry
@@ -467,14 +467,14 @@ class TestNativeVideoFastPath:
                 {"auxiliary": {"vision": {"provider": "", "model": "auto"}}},
                 allow_network=False,
             ) == "native"
-            assert decide_video_input_mode("gemini", "gemini-text-only", {}, allow_network=False) == "auxiliary"
+            assert decide_video_input_mode("gemini", "gemini-text-only", {}, allow_network=False) == "text"
             # Strict bool override ("false" must not coerce to True)
-            caps_overridden = models_dev.get_model_capabilities(
+            assert _lookup_supports_video(
                 "gemini",
                 "gemini-3.8-flash",
-                config={"model_overrides": {"google": {"gemini-3.8-flash": {"supports_video": "false"}}}},
-            )
-            assert caps_overridden is not None and caps_overridden.supports_video is False
+                {"model_overrides": {"google": {"gemini-3.8-flash": {"supports_video": "false"}}}},
+                allow_network=False,
+            ) is False
 
             # Real check_video_requirements without mocking _should_use_native_video_fast_path
             with patch("tools.vision_tools._has_aux_vision_client", return_value=False):
@@ -521,10 +521,10 @@ class TestNativeVideoFastPath:
         """NT-namespace paths never reach Path.resolve(); NUL bytes return tool_error; blocked .env returns error tuple."""
         import os
         from pathlib import Path
-        from tools.vision_tools import (
+        from tools.vision_tools import _vision_analyze_native
+        from tools.vision_tools_native_fast_path import (
             _read_and_encode_video_bounded,
-            _video_analyze_native,
-            _vision_analyze_native,
+            video_analyze_native as _video_analyze_native,
         )
 
         resolved_calls: list[str] = []
@@ -560,7 +560,7 @@ class TestNativeVideoFastPath:
 def test_read_and_encode_video_bounded_refuses_fifo(tmp_path):
     """POSIX FIFO is rejected immediately via O_NONBLOCK without hanging."""
     import os
-    from tools.vision_tools import _read_and_encode_video_bounded
+    from tools.vision_tools_native_fast_path import _read_and_encode_video_bounded
 
     fifo = tmp_path / "hang.mp4"
     os.mkfifo(fifo)
@@ -575,11 +575,11 @@ def test_native_video_security_nul_nt_namespace_and_bmff_magic(tmp_path, caplog)
     """Verify NUL-byte, NT-namespace, ISO BMFF image rejection, UnscopedSecretError fail-closed, allow_network=False, and HX017 logs."""
     import logging
     from agent.secret_scope import UnscopedSecretError
-    from tools.vision_tools import (
-        _configured_aux_model,
+    from tools.vision_tools import _configured_aux_model
+    from tools.vision_tools_native_fast_path import (
         _has_video_container_magic,
         _native_tool_result_video,
-        _video_analyze_native,
+        video_analyze_native as _video_analyze_native,
     )
     from tools.vision_tools_history_budget import _image_key
 
@@ -603,7 +603,7 @@ def test_native_video_security_nul_nt_namespace_and_bmff_magic(tmp_path, caplog)
         assert _configured_aux_model(("video", "vision"), ("AUXILIARY_VIDEO_MODEL",)) is None
 
     # _native_tool_result_video never triggers outbound network lookups
-    with patch("agent.image_routing.decide_video_input_mode", return_value="native") as dec:
+    with patch("agent.native_media_routing.decide_video_input_mode", return_value="native") as dec:
         assert _native_tool_result_video("gemini", "gemini-3-pro", {}) is True
         assert dec.call_args.kwargs.get("allow_network") is False
 
@@ -622,7 +622,7 @@ def test_open_regular_video_nofollow_refuses_symlinks(tmp_path):
     target.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32)
     link = tmp_path / "sym.mp4"
     link.symlink_to(target)
-    from tools.vision_tools import _open_regular_video_nofollow
+    from tools.vision_tools_native_fast_path import _open_regular_video_nofollow
     fd, st, open_err = _open_regular_video_nofollow(link)
     assert fd is None and st is None and open_err is not None
 
@@ -650,7 +650,7 @@ class TestAudioAnalyzeSupport:
         ],
     )
     def test_detect_audio_mime_types(self, tmp_path, filename, expected_mime):
-        from tools.vision_tools import _detect_audio_mime_type, _detect_video_or_audio_mime_type
+        from tools.vision_tools_native_fast_path import _detect_audio_mime_type, _detect_video_or_audio_mime_type
 
         p = tmp_path / filename
         p.write_bytes(b"\x00" * 8)
@@ -658,7 +658,7 @@ class TestAudioAnalyzeSupport:
         assert _detect_video_or_audio_mime_type(p) == (expected_mime, True)
 
     def test_native_audio_wav_and_mp3_fast_path(self, tmp_path):
-        from tools.vision_tools import _video_analyze_native
+        from tools.vision_tools_native_fast_path import video_analyze_native as _video_analyze_native
 
         wav = tmp_path / "voice.wav"
         wav.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 32)
@@ -677,7 +677,7 @@ class TestAudioAnalyzeSupport:
         assert res_mp3["meta"]["native_audio"] is True
 
     def test_native_audio_rejects_spoofed_bytes(self, tmp_path):
-        from tools.vision_tools import _video_analyze_native
+        from tools.vision_tools_native_fast_path import video_analyze_native as _video_analyze_native
 
         html_as_mp3 = tmp_path / "evil.mp3"
         html_as_mp3.write_bytes(b"<html><body>not audio</body></html>")
@@ -702,9 +702,11 @@ class TestAudioAnalyzeSupport:
             mock_response.choices[0].message.content = "Heard speech."
             return mock_response
 
+        from tools.vision_tools_native_fast_path import aux_audio_analyze_tool
+
         with patch("tools.vision_tools.async_call_llm", side_effect=capture_llm):
             with patch("tools.vision_tools.extract_content_or_reasoning", return_value="Heard speech."):
-                raw = asyncio.run(video_analyze_tool(str(mp3), "Transcribe this"))
+                raw = asyncio.run(aux_audio_analyze_tool(str(mp3), "Transcribe this"))
 
         assert json.loads(raw)["success"] is True
         part = captured_kwargs["messages"][0]["content"][1]
@@ -715,13 +717,13 @@ class TestAudioAnalyzeSupport:
         mp3 = tmp_path / "memo.mp3"
         mp3.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\x00" * 16)
 
-        with patch("tools.vision_tools._should_use_native_audio_fast_path", return_value=True):
+        with patch("tools.vision_tools_native_fast_path.should_use_native_audio_fast_path", return_value=True):
             res_native = asyncio.run(_handle_video_analyze({"video_url": str(mp3), "question": "summarize"}))
         assert res_native["_multimodal"] is True
         assert res_native["meta"]["native_audio"] is True
 
-        with patch("tools.vision_tools._should_use_native_audio_fast_path", return_value=False):
-            with patch("tools.vision_tools.video_analyze_tool", new_callable=AsyncMock) as mock_aux:
+        with patch("tools.vision_tools_native_fast_path.should_use_native_audio_fast_path", return_value=False):
+            with patch("tools.vision_tools_native_fast_path.aux_audio_analyze_tool", new_callable=AsyncMock) as mock_aux:
                 mock_aux.return_value = json.dumps({"success": True, "analysis": "ok"})
                 asyncio.run(_handle_video_analyze({"video_url": str(mp3), "question": "summarize"}))
                 assert "listen to and analyze this audio" in mock_aux.call_args[0][1].lower()
@@ -743,7 +745,7 @@ class TestAudioAnalyzeSupport:
                 execute=lambda cmd, **kw: {"returncode": 0, "output": remote_b64}
             ),
         )
-        from tools.vision_tools import _video_analyze_native
+        from tools.vision_tools_native_fast_path import video_analyze_native as _video_analyze_native
 
         res = asyncio.run(_video_analyze_native("/workspace/voice.mp3", "What is said?", task_id="t1"))
         assert res["_multimodal"] is True
@@ -758,7 +760,13 @@ class TestAudioAnalyzeSupport:
             assert ext in desc
 
     def test_solstice_gemini4_routes_video_and_audio_natively(self):
-        from agent.image_routing import decide_audio_input_mode, decide_video_input_mode
+        from agent.native_media_routing import decide_audio_input_mode, decide_video_input_mode
+        from tools.vision_tools import _supports_media_in_tool_results
 
         assert decide_video_input_mode("solstice", "gemini-4-hydrogen", {}, allow_network=False) == "native"
         assert decide_audio_input_mode("solstice", "gemini-4-hydrogen", {}, allow_network=False) == "native"
+        # Important #4: Gemini 4.x / gemini-helium / gemini-flash-latest stay enabled in _supports_media_in_tool_results
+        assert _supports_media_in_tool_results("gemini", "gemini-helium") is True
+        assert _supports_media_in_tool_results("gemini", "gemini-4-neon") is True
+        assert _supports_media_in_tool_results("gemini", "gemini-flash-latest") is True
+        assert _supports_media_in_tool_results("gemini", "gemini-2.5-flash") is False

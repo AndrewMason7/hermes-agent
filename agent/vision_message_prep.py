@@ -224,7 +224,7 @@ class VisionMessagePrepMixin:
         videos aren't stripped from video-capable models)."""
         try:
             from hermes_cli.config import load_config
-            from agent.image_routing import _coerce_video_mode, _lookup_supports_video, supports_video_in_user_turns
+            from agent.native_media_routing import _coerce_video_mode, _lookup_supports_video, supports_video_in_user_turns
             provider = (getattr(self, "provider", "") or "").strip()
             model = (getattr(self, "model", "") or "").strip()
             base_url = (getattr(self, "base_url", "") or "").strip()
@@ -243,13 +243,23 @@ class VisionMessagePrepMixin:
         except (ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, ConfigBackendUnavailable):
             return False
 
+    def _model_supports_native_video_bytes(self) -> bool:
+        """True when upstream ``agent.native_video.route_takes_video`` accepts inline ``data:video/...`` parts
+        (e.g. OpenRouter, Nous Portal, Qwen, MiMo, Kimi, GLM on ``chat_completions``)."""
+        try:
+            from agent.native_video import route_takes_video
+            from hermes_cli.config import load_config
+            return route_takes_video(self, load_config())
+        except (ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, ConfigBackendUnavailable):
+            return False
+
     def _model_supports_video_in_tool_results(self) -> bool:
         """True if the active provider+model accepts native video inside tool-result messages."""
         if not self._model_supports_video():
             return False
         try:
             from hermes_cli.config import load_config
-            from agent.image_routing import supports_video_in_tool_results
+            from agent.native_media_routing import supports_video_in_tool_results
             return supports_video_in_tool_results(
                 (getattr(self, "provider", "") or "").strip(),
                 (getattr(self, "model", "") or "").strip(),
@@ -264,7 +274,7 @@ class VisionMessagePrepMixin:
         """True if the active provider+model+transport accepts Hermes native audio parts in user turns."""
         try:
             from hermes_cli.config import load_config
-            from agent.image_routing import _coerce_audio_mode, _lookup_supports_audio, supports_audio_in_user_turns
+            from agent.native_media_routing import _coerce_audio_mode, _lookup_supports_audio, supports_audio_in_user_turns
             provider = (getattr(self, "provider", "") or "").strip()
             model = (getattr(self, "model", "") or "").strip()
             base_url = (getattr(self, "base_url", "") or "").strip()
@@ -285,11 +295,26 @@ class VisionMessagePrepMixin:
         except (ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, ConfigBackendUnavailable):
             return False
 
+    def _model_supports_raw_gemini_audio(self) -> bool:
+        """True when the active route accepts raw Gemini-shaped ``{"type": "audio", "mime_type", "data"}`` parts."""
+        try:
+            from hermes_cli.config import load_config
+            from agent.native_media_routing import supports_audio_in_user_turns
+            return supports_audio_in_user_turns(
+                (getattr(self, "provider", "") or "").strip(),
+                (getattr(self, "model", "") or "").strip(),
+                load_config(),
+                base_url=(getattr(self, "base_url", "") or "").strip(),
+                api_mode=(getattr(self, "api_mode", "") or "").strip(),
+            )
+        except (ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, ConfigBackendUnavailable):
+            return False
+
     def _model_supports_document(self) -> bool:
         """True if the active provider+model+transport accepts Hermes native document (PDF) parts in user turns."""
         try:
             from hermes_cli.config import load_config
-            from agent.image_routing import (
+            from agent.native_media_routing import (
                 _coerce_pdf_mode,
                 _is_native_anthropic_pdf_route,
                 _lookup_supports_pdf,
@@ -320,7 +345,7 @@ class VisionMessagePrepMixin:
             return False
         try:
             from hermes_cli.config import load_config
-            from agent.image_routing import supports_audio_in_tool_results
+            from agent.native_media_routing import supports_audio_in_tool_results
             return supports_audio_in_tool_results(
                 (getattr(self, "provider", "") or "").strip(),
                 (getattr(self, "model", "") or "").strip(),
@@ -337,7 +362,7 @@ class VisionMessagePrepMixin:
             return False
         try:
             from hermes_cli.config import load_config
-            from agent.image_routing import supports_pdf_in_tool_results
+            from agent.native_media_routing import supports_pdf_in_tool_results
             return supports_pdf_in_tool_results(
                 (getattr(self, "provider", "") or "").strip(),
                 (getattr(self, "model", "") or "").strip(),
@@ -422,8 +447,12 @@ class VisionMessagePrepMixin:
         )
 
         strip_images = has_images and not self._model_supports_vision()
-        strip_videos_user = has_videos and not self._model_supports_video()
+        supports_full_video = has_videos and self._model_supports_video()
+        supports_inline_video_only = has_videos and not supports_full_video and self._model_supports_native_video_bytes()
+        strip_videos_user = has_videos and not supports_full_video and not supports_inline_video_only
+        strip_remote_videos_user = supports_inline_video_only
         strip_audio_user = has_audio and not self._model_supports_audio()
+        strip_raw_gemini_audio_user = has_audio and not strip_audio_user and not self._model_supports_raw_gemini_audio()
         strip_docs_user = has_docs and not self._model_supports_document()
         strip_videos_tool = has_tool_videos and (strip_videos_user or not self._model_supports_video_in_tool_results())
         strip_audio_tool = has_tool_audio and (strip_audio_user or not self._model_supports_audio_in_tool_results())
@@ -431,7 +460,9 @@ class VisionMessagePrepMixin:
         if not (
             strip_images
             or strip_videos_user
+            or strip_remote_videos_user
             or strip_audio_user
+            or strip_raw_gemini_audio_user
             or strip_docs_user
             or strip_videos_tool
             or strip_audio_tool
@@ -439,9 +470,20 @@ class VisionMessagePrepMixin:
         ):
             return api_messages
 
+        def _is_non_data_video_part(part: Any) -> bool:
+            if not _is_video_part(part):
+                return False
+            if part.get("type") == "video_url":
+                vu = part.get("video_url")
+                url = vu.get("url") if isinstance(vu, dict) else vu
+                return not (isinstance(url, str) and url.startswith("data:"))
+            return True
+
         user_rules = (
             (strip_videos_user, _is_video_part, _VIDEO_OMITTED_NOTE),
+            (strip_remote_videos_user, _is_non_data_video_part, _VIDEO_OMITTED_NOTE),
             (strip_audio_user, _is_audio_part, _AUDIO_OMITTED_NOTE),
+            (strip_raw_gemini_audio_user, lambda p: isinstance(p, dict) and p.get("type") == "audio", _AUDIO_OMITTED_NOTE),
             (strip_docs_user, _is_document_part, _DOCUMENT_OMITTED_NOTE),
         )
         tool_rules = (

@@ -297,7 +297,7 @@ def test_video_hardening_no_base64_leaks_ema_isolation_and_rejection_isolation()
     from agent.anthropic_message_convert import _tool_result_content
     from agent.bedrock_adapter import convert_messages_to_converse
     from agent.context_compressor import evict_stale_outbound_tool_images
-    from agent.image_routing import supports_video_in_tool_results
+    from agent.native_media_routing import supports_video_in_tool_results
     from agent.message_sanitization import record_media_rejection, strip_images_for_rejecting_model
     from agent.model_metadata import _count_image_tokens, estimate_messages_tokens_rough
     from agent.models_dev import _merge_catalog_entry_with_override, get_model_capabilities
@@ -385,31 +385,23 @@ def test_video_hardening_no_base64_leaks_ema_isolation_and_rejection_isolation()
     )
     assert evict_stale_outbound_tool_images(msgs) == 0
 
-    # 7. Catalog-miss supports_video override preserves supports_vision=None and strict bool coercion
-    merged = _merge_catalog_entry_with_override({}, {"supports_video": True})
-    assert "modalities" not in merged
-    assert merged["_modality_overrides"] == {"video": True}
+    # 7. Catalog-miss supports_video override via native_media_routing with strict bool coercion
+    from agent.native_media_routing import _lookup_supports_video
 
-    overrides = {
-        "custom-unknown-provider": {
-            "custom-vid-model": {"supports_video": True},
-            "custom-vid-model-2": {"supports_vision": "false"},
+    cfg_ov = {
+        "model_overrides": {
+            "custom-unknown-provider": {
+                "custom-vid-model": {"supports_video": True},
+                "custom-vid-model-2": {"supports_video": "false"},
+            }
         }
     }
-    with patch("agent.models_dev._load_model_overrides", return_value=overrides), patch(
-        "agent.models_dev.fetch_models_dev", return_value={}
-    ):
-        caps = get_model_capabilities("custom-unknown-provider", "custom-vid-model", allow_network=False)
-        caps_false = get_model_capabilities("custom-unknown-provider", "custom-vid-model-2", allow_network=False)
-    assert caps is not None
-    assert caps.supports_video is True
-    assert caps.supports_vision is None
-    assert caps_false is not None
-    assert caps_false.supports_vision is False
+    assert _lookup_supports_video("custom-unknown-provider", "custom-vid-model", cfg_ov, allow_network=False) is True
+    assert _lookup_supports_video("custom-unknown-provider", "custom-vid-model-2", cfg_ov, allow_network=False) is False
 
 
 def test_gemini_25_retains_user_turn_video_but_strips_tool_result_video():
-    from agent.image_routing import supports_video_in_tool_results, supports_video_in_user_turns
+    from agent.native_media_routing import supports_video_in_tool_results, supports_video_in_user_turns
 
     assert supports_video_in_user_turns("gemini", "gemini-2.5-flash", {}) is True
     assert supports_video_in_tool_results("gemini", "gemini-2.5-flash", {}) is False

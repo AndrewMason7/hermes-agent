@@ -254,3 +254,55 @@ def test_collect_turn_native_media_unmasks_span_when_materialization_skips(tmp_p
     masked = mask_handled_file_refs(prompt, handled)
     assert "@file:clean.pdf" not in masked
     assert "@file:flaky.pdf" in masked
+
+
+def test_collect_turn_native_media_split_routes_local_av_to_upstream_and_keeps_pdf_and_youtube(tmp_path: Path):
+    from agent.native_media_refs import collect_turn_native_media_split
+
+    mp4 = tmp_path / "clip.mp4"
+    mp4.write_bytes(_TINY_MP4)
+    wav = tmp_path / "voice.wav"
+    wav.write_bytes(_TINY_WAV)
+    pdf = tmp_path / "clean.pdf"
+    pdf.write_bytes(_TINY_PDF)
+    secret_pdf = tmp_path / "secret.pdf"
+    secret_pdf.write_bytes(b"%PDF-1.4\n(sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA)\n%%EOF\n")
+
+    session = _make_session()
+    agent = _make_agent("gemini", "gemini-2.5-flash")
+    prompt = (
+        "Check @file:clip.mp4 @file:voice.wav @file:clean.pdf @file:secret.pdf "
+        "@url:https://youtu.be/dQw4w9WgXcQ"
+    )
+    with (
+        patch("hermes_cli.config.load_config", return_value={}),
+        patch("agent.native_media_refs._upstream_media_input_takes", return_value={"audio": True, "video": True}),
+    ):
+        av_paths, other_parts, other_notes, handled = collect_turn_native_media_split(
+            agent, session, prompt, tmp_path
+        )
+
+    assert av_paths == [str(wav.resolve()), str(mp4.resolve())]
+    assert [p["type"] for p in other_parts] == ["document", "video_url"]
+    assert other_parts[0]["filename"] == "clean.pdf"
+    assert other_parts[1]["video_url"]["url"] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert len(other_notes) == 2
+    masked = mask_handled_file_refs(prompt, handled)
+    assert "@file:clip.mp4" not in masked
+    assert "@file:voice.wav" not in masked
+    assert "@file:clean.pdf" not in masked
+    assert "@url:https://youtu.be/dQw4w9WgXcQ" not in masked
+    # Secret PDF fails closed and remains unmasked (never attached natively)
+    assert "@file:secret.pdf" in masked
+
+    # Important #6: when upstream media_input does NOT recognize an unlisted Gemini/Solstice model,
+    # collect_turn_native_media_split materializes local AV directly instead of dropping it
+    with (
+        patch("hermes_cli.config.load_config", return_value={}),
+        patch("agent.native_media_refs._upstream_media_input_takes", return_value={"audio": False, "video": False}),
+    ):
+        av_fallback, direct_parts, _, _ = collect_turn_native_media_split(
+            agent, session, "Check @file:clip.mp4 @file:voice.wav", tmp_path
+        )
+    assert av_fallback == []
+    assert [p["type"] for p in direct_parts] == ["video_url", "audio"]

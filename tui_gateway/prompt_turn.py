@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 from agent.native_media_refs import (
     attach_native_media_parts,
-    collect_turn_native_media,
+    collect_turn_native_media_split,
     mask_handled_file_refs,
     merge_masked_context_expansion,
 )
@@ -345,7 +345,7 @@ def _route_turn_documents(
     import base64 as _b64
     from pathlib import Path as _Path
     try:
-        from agent.image_routing import decide_pdf_input_mode, supports_pdf_in_user_turns
+        from agent.native_media_routing import decide_pdf_input_mode, supports_pdf_in_user_turns
         from hermes_cli.config import load_config as _tui_load_config
         _provider, _model = _active_image_routing_identity(agent)
         _base_url = getattr(agent, "base_url", "") or ""
@@ -397,7 +397,8 @@ def _route_turn_documents(
     if not doc_parts:
         return run_message
     if isinstance(run_message, list):
-        return [*run_message, *doc_parts]
+        from agent.native_media_refs import insert_parts_before_video_groups
+        return insert_parts_before_video_groups(run_message, doc_parts)
     text_part = [{"type": "text", "text": str(run_message)}] if str(run_message or "").strip() else []
     return [*text_part, *doc_parts]
 
@@ -889,11 +890,12 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
     cols = session.get("cols", 80)
     streamer = make_stream_renderer(cols)
     prompt = text
+    native_av_paths: list[str] = []
     native_media_parts: list[dict[str, Any]] = []
     native_media_notes: list[str] = []
     handled_media_spans: set[tuple[int, int]] = set()
     if isinstance(prompt, str) and ("@file:" in prompt or "@url:" in prompt):
-        native_media_parts, native_media_notes, handled_media_spans = collect_turn_native_media(
+        native_av_paths, native_media_parts, native_media_notes, handled_media_spans = collect_turn_native_media_split(
             agent, session, prompt, cwd, own_home=session.get("profile_home") or None)
     if isinstance(prompt, str) and "@" in prompt:
         ref_prompt = mask_handled_file_refs(prompt, handled_media_spans) if handled_media_spans else prompt
@@ -917,7 +919,8 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
                 if handled_media_spans else ctx.message
             )
     st.prompt_text = prompt if isinstance(prompt, str) else ""
-    run_message: Any = _route_turn_images(agent, prompt, images) if images else prompt
+    all_route_attachments = [*images, *native_av_paths]
+    run_message: Any = _route_turn_images(agent, prompt, all_route_attachments) if all_route_attachments else prompt
     with session["history_lock"]:
         docs = list(session.pop("_turn_attached_documents", []))
     if docs:
