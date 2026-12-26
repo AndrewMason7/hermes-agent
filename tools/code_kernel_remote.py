@@ -34,7 +34,9 @@ from agent.delegation_context import is_delegated_child_context
 from hermes_time import get_timezone_name
 from terminal_backends import hosted_scope as _hosted_scope
 from tools import context as _tools_context
-from tools.code_execution_rpc import RpcLog, _execute_checked, _private_dirs_cmd, _remote_write, tool_errors_since
+from tools.code_execution_rpc import (
+    RpcLog, _execute_checked, _private_dirs_cmd, _remote_write, in_flight_fields, tool_errors_since,
+)
 from tools.code_kernel import (
     RUNNER_CELL_SOURCE, KernelRegistry, _resolve_owner, lost_state_note, stale_modules_warning,
 )
@@ -843,6 +845,7 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
         _REGISTRY.discard(key, kernel, lost=(lost_why or "failed") if (lost_why or reused) else "")
         raise
     finally:
+        in_flight = in_flight_fields(tool_call_log)
         stop_event.set()
         if rpc_thread is not None:
             rpc_thread.join(timeout=5)
@@ -858,6 +861,8 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
         "traceback": traceback_val, "tool_calls_made": tool_call_counter[0], "kernel": kernel_info,
         "tool_errors": tool_errors_since(tool_call_log),
     }
+    if cell_status not in ("ok", "exit"):
+        result["in_flight"] = in_flight or in_flight_fields(tool_call_log)
     if cell_status in ("timeout", "protocol-error", "no-result", "interrupted", "dead"):
         # No safe way to interrupt one cell in place (same contract as local): kill, report, respawn.
         _REGISTRY.discard(key, kernel)

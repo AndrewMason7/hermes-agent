@@ -403,7 +403,7 @@ def _strip_media_types_from_messages(
             continue
         new_parts = []
         removed_types: set[str] = set()
-        relocated_cc: Optional[dict] = None
+        relocated_cc: dict | None = None
         for p in content:
             if isinstance(p, dict) and p.get("type") in media_types:
                 removed_types.add(str(p.get("type")))

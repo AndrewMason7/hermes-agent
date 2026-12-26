@@ -8,6 +8,7 @@ stdout drain thread used by ``BaseEnvironment._wait_for_process``.
 import codecs
 import os
 import re
+import secrets
 import subprocess
 import threading
 import time
@@ -393,7 +394,7 @@ def _new_output_collector(proc, bounded_capture: bool, control_marker: str = "",
                                        trailing_markers=trailing_markers, watch=watch)
     try:
         spill_dir = get_hermes_home() / "cache" / "terminal-output"
-        spill_path = spill_dir / f"out-{int(time.time())}-{os.getpid()}-{id(proc) & 0xffff:x}.log"
+        spill_path = spill_dir / f"out-{int(time.time())}-{os.getpid()}-{secrets.token_hex(8)}.log"
         _maybe_prune_spill_dir(spill_dir)
     except Exception:
         spill_path = None

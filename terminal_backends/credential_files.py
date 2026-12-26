@@ -450,11 +450,22 @@ _CACHE_DIRS: list[tuple[str, str]] = [
 ]
 
 
-def _cache_dir_roots(container_base: str, *, create_missing: bool) -> Iterator[tuple[Path, str]]:
-    """Yield ``(host_dir, container_root)`` per cache dir; always maps to the *new* container layout."""
+def _cache_dir_roots(container_base: str, *, create_missing: bool, holding: Path | None = None) -> Iterator[tuple[Path, str]]:
+    """Yield ``(host_dir, container_root)`` per cache dir; always maps to the *new* container layout.
+
+    *holding* skips the dirs whose name rules that host path out, before any of them is looked up on disk:
+    a caller translating one path needs one dir, not the whole table."""
     base = container_base.rstrip("/")
+    home = get_hermes_home()
+    if holding is not None:
+        try:
+            under_home = os.path.normcase(holding.relative_to(home)).replace("\\", "/") + "/"
+        except ValueError:
+            return  # every cache dir is spelled under the home
     for new_subpath, old_name in _CACHE_DIRS:
-        host_dir = get_hermes_dir(new_subpath, old_name)
+        if holding is not None and not under_home.startswith((f"{new_subpath}/", f"{old_name}/")):
+            continue
+        host_dir = get_hermes_dir(new_subpath, old_name, home=home)
         if not host_dir.is_dir():
             if not create_missing:
                 continue
