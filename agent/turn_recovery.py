@@ -29,15 +29,12 @@ from agent.retry_utils import is_zai_coding_overload_error, zai_coding_overload_
 from agent.error_classifier import CONTEXT_PRESSURE_REASONS, FailoverReason, classify_api_error
 from agent.error_surface import auth_kind
 from agent.message_sanitization import (
-    _looks_like_corrupt_image_rejection,
-    _looks_like_image_content_rejection,
-    _looks_like_video_content_rejection,
-    _sanitize_messages_non_ascii,
-    _sanitize_messages_surrogates, _sanitize_structure_non_ascii, _sanitize_structure_surrogates,
-    _strip_non_ascii, record_media_rejection, record_reasoning_field_rejection, strip_request_images,
+    _looks_like_corrupt_image_rejection, _looks_like_image_content_rejection, _looks_like_video_content_rejection,
+    _sanitize_messages_non_ascii, _sanitize_messages_surrogates, _sanitize_structure_non_ascii,
+    _sanitize_structure_surrogates, _strip_non_ascii, record_media_rejection, record_reasoning_field_rejection,
+    strip_request_images,
 )
 from agent.thinking_timeout_guidance import build_thinking_timeout_guidance, is_thinking_timeout
-from agent.vision_message_prep import _provider_model_key
 from agent.turn_failure_copy import (
     _NONRETRYABLE_LABELS, _REASON_EXTRA_LINES, CONTENT_POLICY_NEXT_STEPS, content_policy_copy, exhausted_copy, limit_reset_copy, nonretryable_copy,
     provider_label_for, site_copy, stamp_failure,
@@ -45,6 +42,7 @@ from agent.turn_failure_copy import (
 from agent.route_verdicts import route_visit
 from agent.turn_interrupt_exit import end_turn_on_compression_interrupt, is_interrupt_requested, restart_after_compression
 from agent.turn_retry_state import TurnRetryState
+from agent.turn_surface_tools import request_tools
 from agent.turn_recovery_codex import (
     _codex_soft_failure_error, _is_codex_token_expired, _is_xai_bad_credentials_403, _recover_stale_codex_reasoning,
 )
@@ -293,34 +291,24 @@ def recover_before_classification(
     # 4xx-only gate: 5xx/timeouts are transient and take the retry path.
     _status_ok = _err_status is None or (400 <= int(_err_status) < 500)
     _sent_wire = (
-        api_kwargs.get("messages")
-        if isinstance(api_kwargs, dict)
-        and isinstance(api_kwargs.get("messages"), list)
+        api_kwargs.get("messages") if isinstance(api_kwargs, dict) and isinstance(api_kwargs.get("messages"), list)
         and getattr(agent, "api_mode", "") != "bedrock_converse"
         else (api_kwargs.get("input") if isinstance(api_kwargs, dict) and isinstance(api_kwargs.get("input"), list) else None)
     )
     if _status_ok and _looks_like_corrupt_image_rejection(_err_body):
-        # A bad payload says nothing about the model's capability: strip images on this attempt
-        # only and leave the model unmarked so a later good image (and any healthy video) rides.
+        # Bad payload says nothing about model capability: strip images for this attempt only.
         if _strip_request_images_and_retry(agent, api_messages):
             return True, active_system_prompt
     elif _status_ok and getattr(agent, "_native_video_sent", False) is True and (
         recover_video_refused(agent, api_error)
-        or (
-            (_looks_like_video_content_rejection(_err_body) or _looks_like_image_content_rejection(_err_body))
-            and _fallback_native_video_to_frames(agent)
-        )
+        or ((_looks_like_video_content_rejection(_err_body) or _looks_like_image_content_rejection(_err_body))
+            and _fallback_native_video_to_frames(agent))
     ):
-        # Clips swapped in by attach_native_videos fall back to sampled frames via _video_refused_by;
-        # intercept before record_media_rejection so we neither re-send the rejected MP4 nor poison audio.
+        # Clips swapped in by attach_native_videos fall back to frames via _video_refused_by before record_media_rejection.
         _vlines(agent, f"🎞️  {agent.model} did not accept the video file — sending frames instead and retrying...")
         return True, active_system_prompt
     elif _status_ok and (rejected_kind := record_media_rejection(agent, _err_body, _sent_wire if _sent_wire is not None else (api_messages or messages))):
-        _vlines(
-            agent,
-            f"⚠️  Server rejected {rejected_kind} content — sending without {rejected_kind} to this model; "
-            "media stays in session history.",
-        )
+        _vlines(agent, f"⚠️  Server rejected {rejected_kind} content — sending without {rejected_kind} to this model; media stays in session history.")
         return True, active_system_prompt
 
     # A strict schema rejected a replayed reasoning key BY NAME: record it per (provider, host, model)
@@ -508,7 +496,7 @@ def _recover_format_errors(
         _retry.llama_cpp_grammar_retry_attempted = True
         try:
             from tools.schema_sanitizer import strip_pattern_and_format
-            _, _stripped = strip_pattern_and_format(agent.tools)
+            _, _stripped = strip_pattern_and_format(request_tools(agent, agent.tools))
         except Exception as _strip_exc:  # pragma: no cover — defensive
             logger.warning("%sllama.cpp grammar recovery: strip helper failed: %s", agent.log_prefix, _strip_exc)
             _stripped = 0
@@ -612,6 +600,18 @@ def _pool_error_context(agent, classified: Any, error_context: Any) -> Any:
         return error_context
     return {**(error_context if isinstance(error_context, dict) else {}), "usage_window": True,
             **_usage_window_reset_context(agent)}
+
+
+def _fallback_on_usage_window() -> bool:
+    """Whether the user opted in to switching providers on a usage-window 402."""
+    try:
+        from hermes_cli.config_schema import FallbackSection
+        from hermes_cli.config_store import ConfigStore, OnReadError
+        config = ConfigStore.active().read(on_error=OnReadError.RAISE, readonly=True)
+        return FallbackSection.from_config(config).on_usage_window
+    except Exception:
+        logger.debug("Could not read usage-window fallback setting; keeping fallback off", exc_info=True)
+        return False
 
 
 def _usage_window_reset_context(agent) -> dict[str, float]:
@@ -762,7 +762,7 @@ def recover_after_classification(
     # Shrink oversized native image parts in-place and retry once.
     if classified.reason == FailoverReason.image_too_large and not _retry.image_shrink_retry_attempted:
         _retry.image_shrink_retry_attempted = True
-        from agent.compaction.conversation_compression_image_shrink import shrink_and_cache_image_parts
+        from agent.compaction.media import shrink_and_cache_image_parts
         if shrink_and_cache_image_parts(agent, api_messages, max_dimension=_image_error_max_dimension(api_error) or 8000):
             _vlines(agent, "📐 Image(s) exceeded provider size limit — shrank and retrying...")
             return True, recovered_with_pool
@@ -1768,7 +1768,9 @@ def _is_genuine_nous_rate_limit(agent: Any, api_error: Exception, error_context:
     _genuine = False
     try:
         from agent.nous_rate_guard import (
-            is_genuine_nous_rate_limit, is_long_welcome_rate_limit, record_turn_rate_limit)
+            is_genuine_nous_rate_limit, is_long_welcome_rate_limit, on_chatgpt_plan, record_turn_rate_limit)
+        if on_chatgpt_plan(agent.api_key, agent.model):
+            return False  # OpenAI's limit; last-known state may be another model's
         _err_resp = getattr(api_error, "response", None)
         _err_hdrs = getattr(_err_resp, "headers", None)
         from hermes_cli.anon_auth import is_anonymous_agent
@@ -1881,7 +1883,7 @@ def route_classified_error(
                 # last_prompt_tokens — which is 0 in the no-usage fallback, hiding the true request size
                 # from the engine's overflow guard (upstream PR #77169 review).
                 messages, system_message,
-                approx_tokens=estimate_request_tokens_rough(api_messages, tools=agent.tools or None),
+                approx_tokens=estimate_request_tokens_rough(api_messages, tools=request_tools(agent, agent.tools) or None),
                 task_id=effective_task_id, bypass_cooldown=True, trigger="overflow",
                 overflow_reason=classified.reason.value,
             )
@@ -1933,7 +1935,9 @@ def route_classified_error(
     _should_fallback = (
         (is_rate_limited and _wrapped_output_cap_budget is None)
         or (_is_transport_failure and retry_count >= 2)
-    ) and not _err_ctx.get("usage_window") and not _err_ctx.get("hook_declines_fallback")  # never switch models on a plan limit or hook opt-out
+    ) and not _err_ctx.get("hook_declines_fallback") and (
+        not _err_ctx.get("usage_window") or _fallback_on_usage_window()
+    )
     if _should_fallback and agent._fallback_index < len(agent._fallback_chain):
         # No eager fallback while credential pool rotation may recover. Exception: an
         # upstream-aggregator 429 — the pool can't help, always fall back.
@@ -1945,6 +1949,9 @@ def route_classified_error(
         if not pool_may_recover:
             agent._buffer_diagnostic_status(_eager_fallback_status(classified, _is_upstream, _is_transport_failure))
             reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
+            if reset_at is None and _err_ctx.get("usage_window"):
+                # Bench the refused model until the plan resets, not just the default cooldown.
+                reset_at = _usage_window_reset_context(agent).get("reset_at")
             if agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at):
                 return _fallback_break()
 

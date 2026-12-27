@@ -19,6 +19,7 @@ from pm.downloader import DownloadPaused, ProgressFn
 from pm.environments import remember_inherited_path
 from pm.filesystem import native, remove_tree, retry_held
 from pm.lock import Facts, Lockfile
+from pm.lookup import shared
 from pm.nix_admission import REMEDY as NIX_REMEDY, NixPackage, nix_package
 from pm.package import (
     InstallError, Package, Runner, StatePackage, application_control_remedy, compose_env,
@@ -120,7 +121,7 @@ def _installed_location(package: Package, lockfile: Lockfile, target: str, *,
             binary = package.binary(store.entry(fact["entry"]), target)
             if binary is not None and not binary.is_file():
                 continue
-            if binary is not None and target == current_target() and not _heal_exec_bit(binary, heal=heal):
+            if binary is not None and target == shared("target", current_target) and not _heal_exec_bit(binary, heal=heal):
                 continue
             if verify and not _entry_verified(package, fact, store, target):
                 continue
@@ -724,65 +725,22 @@ def ensure(
 
 
 def _store_snapshot() -> tuple[tuple[Path, ...], dict[Path, Facts]]:
-    """Share installed facts within a single lookup, never across commands."""
+    """Share installed facts within a single lookup (and one ``one_store_lookup`` block), never across commands."""
     primary = paths.store_root()
     roots = tuple(dict.fromkeys((primary, paths.writable_store_root())))
     # Only consult the writable fallback when a package misses the primary.
-    return roots, {primary: _facts()}
-
-
-def _file_sig(path: str | Path) -> tuple[int, int, int, int] | None:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
-
-
-_ORIG_LOCKFILE = _lockfile
-_ORIG_FACTS = _facts
-_ORIG_INSTALLED_LOCATION = _installed_location
-_ORIG_STORE_SNAPSHOT = _store_snapshot
-_ORIG_CURRENT_TARGET = current_target
-_STORE_PATH_DIRS_CACHE: dict[tuple, list[str]] = {}
-_ENV_DIFFS_CACHE: dict[tuple, tuple[dict, ...]] = {}
+    return roots, {primary: shared("facts", _facts)}
 
 
 def clear_install_caches() -> None:
-    """Clear cached store PATH dirs and package env diffs."""
-    _STORE_PATH_DIRS_CACHE.clear()
-    _ENV_DIFFS_CACHE.clear()
+    """Compatibility no-op: per-call store sharing now lives in ``pm.lookup.one_store_lookup``."""
 
 
-def _pm_cache_key() -> tuple | None:
-    if (
-        _lockfile is not _ORIG_LOCKFILE
-        or _facts is not _ORIG_FACTS
-        or _installed_location is not _ORIG_INSTALLED_LOCATION
-        or _store_snapshot is not _ORIG_STORE_SNAPSHOT
-        or current_target is not _ORIG_CURRENT_TARGET
-    ):
-        return None
-    primary = paths.store_root()
-    writable = paths.writable_store_root()
-    lock_path = paths.lockfile_path()
-    primary_facts = paths.facts_path()
-    return (
-        str(primary),
-        str(writable),
-        current_target(),
-        str(lock_path),
-        _file_sig(lock_path),
-        str(primary_facts),
-        _file_sig(primary_facts),
-        _file_sig(writable / "facts.json") if writable != primary else None,
-        _file_sig(primary.parent / "manifest.json"),
-    )
-
-
-def _env_diffs_for(names: tuple[str, ...]) -> list[dict]:
-    lockfile = _lockfile()
-    target = current_target()
+def env_for(*names: str, base_env: Optional[dict] = None) -> dict[str, str]:
+    """Composed env of already-installed packages only. Never installs,
+    never raises on missing packages — they contribute nothing."""
+    lockfile = shared("lockfile", _lockfile)
+    target = shared("target", current_target)
     known = []
     for name in names:
         try:
@@ -796,31 +754,14 @@ def _env_diffs_for(names: tuple[str, ...]) -> list[dict]:
     # repeat would put node's bundled npm ahead of the pinned one on PATH.
     packages = [package for package in walk(known) if not package.internal]
     if not packages:
-        return diffs
+        return compose_env(diffs, base=base_env)
     roots, root_facts = _store_snapshot()
     for package in packages:
         location = _installed_location(package, lockfile, target, roots=roots, root_facts=root_facts)
         if location:
             facts, store = location
             diffs.append(facts.env_for(package.name, store.root))
-    return diffs
-
-
-def env_for(*names: str, base_env: Optional[dict] = None) -> dict[str, str]:
-    """Composed env of already-installed packages only. Never installs,
-    never raises on missing packages — they contribute nothing."""
-    key = _pm_cache_key()
-    if key is not None:
-        cache_key = (names, key)
-        cached = _ENV_DIFFS_CACHE.get(cache_key)
-        if cached is not None:
-            return compose_env(list(cached), base=base_env)
-        diffs = _env_diffs_for(names)
-        if len(_ENV_DIFFS_CACHE) >= 64:
-            _ENV_DIFFS_CACHE.clear()
-        _ENV_DIFFS_CACHE[cache_key] = tuple(diffs)
-        return compose_env(diffs, base=base_env)
-    return compose_env(_env_diffs_for(names), base=base_env)
+    return compose_env(diffs, base=base_env)
 
 
 def _runtime_state_matches(fact: dict, stamp: str, *, project_root: Path | None = None) -> bool:
@@ -1334,9 +1275,17 @@ def _dependents_first(names: list[str]) -> list[str]:
     return order
 
 
-def _compute_store_path_dirs() -> list[str]:
-    lockfile = _lockfile()
-    target = current_target()
+def _store_path_dirs() -> list[str]:
+    """Composed PATH dirs of all installed (non-internal, on_path) store
+    packages, each package ahead of its dependencies (``_dependents_first``),
+    deduped. Includes optional packages that are
+    *installed* (facts say so) — an installed git/gh must be on PATH even
+    though it's not in the root closure. A package whose dependency chain is
+    not fully installed contributes nothing: store npm over a missing store
+    node would run the user's node, a partial toolchain. Never installs."""
+
+    lockfile = shared("lockfile", _lockfile)
+    target = shared("target", current_target)
     # Resolved once per call, not once per package: each resolution walks the install stamp and
     # payload manifest from disk and re-reads facts.json, and every terminal command composes this
     # PATH (~11 ms -> <1 ms).
@@ -1375,31 +1324,6 @@ def _compute_store_path_dirs() -> list[str]:
             if directory and native(directory) not in dirs:
                 dirs.append(native(directory))
     return dirs
-
-
-def _store_path_dirs() -> list[str]:
-    """Composed PATH dirs of all installed (non-internal, on_path) store
-    packages, each package ahead of its dependencies (``_dependents_first``),
-    deduped. Includes optional packages that are
-    *installed* (facts say so) — an installed git/gh must be on PATH even
-    though it's not in the root closure. A package whose dependency chain is
-    not fully installed contributes nothing: store npm over a missing store
-    node would run the user's node, a partial toolchain. Never installs."""
-    key = _pm_cache_key()
-    if key is not None:
-        cached = _STORE_PATH_DIRS_CACHE.get(key)
-        if cached is not None:
-            return list(cached)
-        dirs = _compute_store_path_dirs()
-        if len(_STORE_PATH_DIRS_CACHE) >= 64:
-            _STORE_PATH_DIRS_CACHE.clear()
-        _STORE_PATH_DIRS_CACHE[key] = list(dirs)
-        return dirs
-    return _compute_store_path_dirs()
-
-
-_ORIG_STORE_PATH_DIRS = _store_path_dirs
-_ORIG_ENV_FOR = env_for
 
 
 def activate(*, allow_incomplete: bool = False, venv_current: bool | None = None) -> list[str]:

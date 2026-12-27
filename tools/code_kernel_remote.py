@@ -308,6 +308,10 @@ class RemoteKernel:
                 "      owned=0; "
                 "    fi; "
                 "  fi; "
+                'elif command -v ps >/dev/null 2>&1; then '
+                '  if ! ps -p "$pid" -o args= 2>/dev/null | grep -q "kernel_runner.py"; then '
+                "    owned=0; "
+                "  fi; "
                 "fi; "
                 'if [ "$owned" = 1 ]; then '
                 '  kill -TERM -- "-$pid" 2>/dev/null || { pkill -TERM -P "$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null; }; '

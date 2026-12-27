@@ -252,7 +252,7 @@ def test_persistence_trajectory_and_trace_upload_never_leak_base64_video_or_scre
 
 def test_video_does_not_poison_image_ema_or_vision_rejection_and_preserves_model_defaults(monkeypatch):
     from types import SimpleNamespace
-    from agent.image_token_cost import calibrate_from_usage, count_images
+    from agent.compaction.context_accounting import calibrate_from_usage, count_images
     from agent.message_sanitization import record_media_rejection, strip_images_for_rejecting_model
 
     # 1. Video parts are excluded from count_images so video turns never poison image_token_costs.json EMA
@@ -261,14 +261,14 @@ def test_video_does_not_poison_image_ema_or_vision_rejection_and_preserves_model
         {"role": "user", "content": [{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}]},
     ]
     assert count_images(vid_msgs) == 0
-    monkeypatch.setattr("agent.image_token_cost._LEARNED", {})
-    monkeypatch.setattr("agent.image_token_cost._LOADED", True)
+    monkeypatch.setattr("agent.compaction.context_accounting._LEARNED", {})
+    monkeypatch.setattr("agent.compaction.context_accounting._LOADED", True)
     ag_ema = SimpleNamespace(
         model="gemini-3-flash-ema-test",
         base_url="https://generativelanguage.googleapis.com/v1beta",
         _usage_anchor={"base_count": 1, "prompt_tokens": 500, "base_msg_ids": []},
     )
-    with patch("agent.usage_anchor.anchored_context_tokens", return_value=520), patch("utils.atomic_json_write") as w:
+    with patch("agent.compaction.context_accounting.anchored_context_tokens", return_value=520), patch("utils.atomic_json_write") as w:
         assert calibrate_from_usage(ag_ema, vid_msgs, prompt_tokens=18_520) is None
         assert not w.called
 

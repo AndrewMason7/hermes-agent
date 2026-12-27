@@ -21,18 +21,21 @@ from contextlib import ExitStack
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Optional
 
-from agent.file_safety import get_nt_namespace_error, get_read_block_error, is_blocked_device_path
+from agent.file_safety import (
+    get_nt_namespace_error, get_read_block_error, get_write_denied_error, is_blocked_device_path, write_approval_key)
 from tools.results import GUARDRAIL_REFUSAL_KEY, current_archive_path, expired_archive_fields
 from tools.user_device.routes import current_machine_shell
+from tools.builtin.files.fuzzy import fuzzy_find_and_replace
 from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape
 from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
+from tools.builtin.files.result_paths import ResultPaths
 from tools.skill_provenance import is_background_review
 from tools.builtin.files.operations import ShellFileOperations
 from tools.builtin.files.models import (
     DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing,
     normalize_read_pagination, normalize_search_pagination,
     tail_request, tail_start)
-from tools.builtin.files import state as file_state
+from tools.builtin.files import guards as _write_guards, state as file_state
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_platform.host import facts
 from agent import image_routing as _image_routing
@@ -51,8 +54,8 @@ from tools.builtin.files.guards import (
     _write_precheck_error, _writes_host_filesystem)
 from tools.builtin.files.tracking import (
     _bump_consecutive, _cap_read_tracker_data,
-    _check_not_found_cache, _dedup_lookup,
-    _file_metadata, _file_version, _invalidate_dedup_for_path, _on_host,
+    _check_not_found_cache, _dedup_lookup, _dedup_version,
+    _file_metadata, _file_version, _invalidate_dedup_for_path, _is_unchanged, _on_host,
     _mark_verification_stale, _note_read_coverage, _note_read_served, _patch_failure_lock,
     _patch_failure_tracker, _programmatic_read, _read_tracker, _read_tracker_lock, _record_not_found,
     _record_patch_failure, _reset_patch_failures, _snapshot_with_known_sha, _task_data, is_programmatic_read)
@@ -278,77 +281,19 @@ def _is_blocked_device(
     return is_blocked_device_path(resolved)
 
 
-def _resolved_match_path(path: str, task_id: str) -> str:
-    """Best-effort task-cwd resolution of a search hit's path.
-
-    Search backends may return cwd-relative paths while the process cwd differs, so both the
-    read-block filter and the redaction classifier must resolve against the task cwd. An
-    unresolvable path is used as-is (the raw path is still worth classifying).
-    """
-    try:
-        return str(_resolve_path_for_task(path, task_id))
-    except (OSError, ValueError, RuntimeError):
-        return path
-
-
-def _redact_search_matches(
-    result,
-    task_id: str,
-    resolved_cache: dict[str, str],
-    secret_cache: dict[str, bool],
-) -> None:
-    """Redact sensitive text in search matches, caching resolved/secret lookups per path."""
-    for m in getattr(result, "matches", None) or ():
-        if getattr(m, "content", None):
-            rp = resolved_cache.get(m.path)
-            if rp is None:
-                rp = resolved_cache[m.path] = _resolved_match_path(m.path, task_id)
-            is_secret = secret_cache.get(rp)
-            if is_secret is None:
-                is_secret = secret_cache[rp] = _is_secret_file_arg(rp)
-            m.content = redact_sensitive_text(
-                m.content, file_read=True, secret_file=is_secret)
-
-
-def _search_blocked(
-    path: str,
-    task_id: str,
-    resolved_cache: dict[str, str],
-    blocked_cache: dict[str, bool],
-) -> bool:
-    """Cached read-block check for a search path within a single search call."""
-    rp = resolved_cache.get(path)
-    if rp is None:
-        rp = resolved_cache[path] = _resolved_match_path(path, task_id)
-    is_blocked = blocked_cache.get(rp)
-    if is_blocked is None:
-        is_blocked = blocked_cache[rp] = bool(get_read_block_error(rp, allow_project_env=True))
-    return is_blocked
-
-
-def _filter_read_blocked_search_results(
-    result,
-    task_id: str = "default",
-    *,
-    resolved_cache: dict[str, str] | None = None,
-    blocked_cache: dict[str, bool] | None = None,
-) -> int:
+def _filter_read_blocked_search_results(result, paths: ResultPaths) -> int:
     """Remove credential/cache/env paths from a SearchResult in-place; return the omitted count.
 
-    Each path is resolved against the task cwd first (search backends may
-    return cwd-relative paths; the process cwd can differ). Adjusts
-    ``result.total_count`` so blocked credential counts are not leaked.
+    Adjusts ``result.total_count`` on untruncated searches so exact blocked-file counts aren't leaked.
     """
     omitted = 0
     removed_matches = 0
     removed_files = 0
     removed_counts = 0
-    r_cache = resolved_cache if resolved_cache is not None else {}
-    b_cache = blocked_cache if blocked_cache is not None else {}
 
     def _allowed(path: str) -> bool:
         nonlocal omitted
-        if _search_blocked(path, task_id, r_cache, b_cache):
+        if paths.blocked(path):
             omitted += 1
             return False
         return True
@@ -833,7 +778,7 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
         count, dedup = _note_read_served(task_data, dedup_key, path, offset, limit, content)
         task_data["read_history"].add((path, offset, limit))
         if stable and snap is not None and count < 4:
-            dedup[dedup_key] = version_before
+            dedup[dedup_key] = _dedup_version(snap)
             complete = ledger.has_complete_view(task_id, resolved_str, ledger_version)
             if not complete:
                 complete = not partial
@@ -896,7 +841,7 @@ def _read_page(file_ops, resolved, path, task_id, offset, limit, tail):
     key = (resolved, offset, limit)
     data, cached, served = _dedup_lookup(task_id, key)
     # A review fork shares its parent's task ID but needs its own read (#95976).
-    if (served and cached is not None and before == cached and not is_background_review()
+    if (served and not is_background_review() and _is_unchanged(resolved, cached, before)
             and (tail is None or _file_metadata(resolved) == before)):
         return offset, None, before, data, key
     if result is None:
@@ -1078,6 +1023,66 @@ def _resolve_or_none(filepath: str, task_id: str, *, entry: bool = False) -> str
         return None
 
 
+def _current_text(path: str, task_id: str) -> str | None:
+    """The file's text before a write, read through the task's own file ops (the backend the write
+    targets): ``""`` for a file that does not exist yet, None when it cannot be read as text or is (a link
+    to) a file the agent may not read or write, whose content no prompt may show."""
+    real = os.path.realpath(path)
+    if get_read_block_error(real) or get_write_denied_error(real) or (
+            _is_secret_file_arg(real) and not write_approval_key(real)):  # a shell startup file shows its change
+        return None
+    try:
+        result = _get_file_ops(task_id).read_file_raw(path)
+        if result.not_found:
+            return ""
+        return None if result.error or result.is_binary else result.content
+    except Exception:  # boundary: any backend failure only downgrades the diff to the full content
+        logger.debug("protected-write preview: current file unreadable", exc_info=True)
+        return None
+
+
+def _preview_context(path: str) -> int:
+    """Unchanged lines shown around a change: none in a shell startup or SSH config file, where a neighbour
+    (``alias db='mysql -p...'``) can hold a password the edit never touched."""
+    return 0 if write_approval_key(path) else 3
+
+
+def _write_file_preview(path: str, content: str, task_id: str):
+    """Approval-prompt preview for a protected ``write_file`` (#101655): a diff against the current
+    file, or the whole new content when that cannot be read. Built lazily, only once the gate fires."""
+    def build() -> tuple[str, dict | None]:
+        target = _resolve_or_none(path, task_id) or path
+        old = _current_text(target, task_id)
+        if old is None:
+            return _write_guards._protected_instruction_preview(
+                "write_file", target, content, body=f"(the current file could not be read)\n{content}")
+        return _write_guards._protected_instruction_preview(
+            "write_file" if old else "write_file (new file)", target, content, old=old,
+            context=_preview_context(target))
+    return build
+
+
+def _patch_preview(path: str | None, old_string: str | None, new_string: str | None, patch: str | None,
+                   paths: list[str], task_id: str, replace_all: bool = False):
+    """Approval-prompt preview for a protected ``patch`` (#101655): the V4A patch as sent, or the
+    find/replace as the edit engine's own matcher will apply it to the file."""
+    def build() -> tuple[str, dict | None]:
+        if patch is not None:
+            targets = ", ".join(dict.fromkeys(_resolve_or_none(p, task_id) or p for p in paths))
+            return _write_guards._protected_instruction_preview(
+                "patch", targets, patch, body=patch, patch=True, payload_label="full patch")
+        target = _resolve_or_none(path or "", task_id) or path or ""
+        old, new = old_string or "", new_string or ""
+        current = _current_text(target, task_id)
+        if current:
+            edited, found, _, error = fuzzy_find_and_replace(current, old, new, replace_all, keep_line_endings=True)
+            if found and not error:  # else the edit will be refused: the two strings are all there is to show
+                old, new = current, edited
+        return _write_guards._protected_instruction_preview(
+            "patch (replace all occurrences)" if replace_all else "patch (replace)", target,
+            new_string or "", old=old, new=new, payload_label="replacement text",
+            context=_preview_context(target))
+    return build
 def _edit_warnings(
     paths: list[str],
     path_to_resolved: dict,
@@ -1237,11 +1242,12 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     _r_raw = _resolved_raw_map.get(path)
     _exp = _expanded_map.get(path)
     # write_file checks the binary-document guard before the mirror guard.
+    preview = _write_file_preview(path, content, task_id)
     err = (_check_sensitive_path(path, task_id, resolved=_r_raw, expanded=_exp)
            or _check_binary_document_write(path, task_id, resolved=_r_raw)
            or _check_protected_instruction_write(
-               [path], task_id, resolved_map=_resolved_raw_map, expanded_map=_expanded_map)
-           or _check_approval_required_write([path], task_id, resolved_map=_resolved_raw_map)
+               [path], task_id, preview, resolved_map=_resolved_raw_map, expanded_map=_expanded_map)
+           or _check_approval_required_write([path], task_id, preview, resolved_map=_resolved_raw_map)
            or (None if cross_profile else _check_cross_profile_path(path, task_id, resolved=_r_raw)))
     if not err and _is_internal_file_tool_content(content):
         err = ("Refusing to write internal read_file display text as file content. "
@@ -1456,6 +1462,8 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
     _resolved_none_map, _resolved_raw_map, _expanded_map = _resolve_guard_paths(_paths_to_check, task_id)
     precheck_err = _write_precheck_error(
         _paths_to_check, _content_write_paths, task_id, cross_profile,
+        _patch_preview(path, old_string, new_string, patch if shape is PatchShape.V4A else None, _paths_to_check,
+                       task_id, replace_all),
         resolved_map=_resolved_raw_map, expanded_map=_expanded_map,
     )
     if precheck_err:
@@ -1605,13 +1613,16 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             limit=limit, offset=offset, output_mode=output_mode, context=context, order=order)
         # Local override (7bbbaaac0ee) intentionally keeps credential filenames visible in
         # target="files" (pinned by test_filename_search_finds_blocked_credential_filenames).
-        _resolved_cache: dict[str, str] = {}
-        _blocked_cache: dict[str, bool] = {}
-        _secret_cache: dict[str, bool] = {}
-        omitted = 0 if target == "files" else _filter_read_blocked_search_results(
-            result, task_id, resolved_cache=_resolved_cache, blocked_cache=_blocked_cache
-        )
-        _redact_search_matches(result, task_id, _resolved_cache, _secret_cache)
+        paths = ResultPaths(task_id, allow_project_env=True)
+        omitted = 0 if target == "files" else _filter_read_blocked_search_results(result, paths)
+        secret_cache: dict[str, bool] = {}
+        for m in getattr(result, "matches", None) or ():
+            if getattr(m, "content", None):
+                rp = paths.resolved(m.path)
+                is_secret = secret_cache.get(rp)
+                if is_secret is None:
+                    is_secret = secret_cache[rp] = _is_secret_file_arg(rp)
+                m.content = redact_sensitive_text(m.content, file_read=True, secret_file=is_secret)
         # The path-grouped text block saves the model tokens; a cell also gets the match dicts, always
         # present for a content search (an empty list when nothing matched) so code can iterate them,
         # beside the grouped keys existing cells already read.
@@ -1648,7 +1659,7 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         elif target == "content" and offset == 0 and not is_programmatic_read():
             _note_search_complete(_get_file_ops(task_id), result, result_dict,
                                   pattern=pattern, path=path, file_glob=file_glob, output_mode=output_mode,
-                                  task_id=task_id, resolved_cache=_resolved_cache, blocked_cache=_blocked_cache)
+                                  task_id=task_id, paths=paths)
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
         return tool_error(str(e))
@@ -1664,8 +1675,7 @@ def _note_search_complete(
     file_glob: str | None,
     output_mode: str,
     task_id: str,
-    resolved_cache: dict[str, str] | None = None,
-    blocked_cache: dict[str, bool] | None = None,
+    paths: ResultPaths | None = None,
 ) -> None:
     """State that a first-page, untruncated content search is the whole answer, and whether the
     hidden/gitignored files it skips hold more: in the live routing eval Opus re-ran every
@@ -1691,9 +1701,8 @@ def _note_search_complete(
     if everywhere is None:
         note += ". Hidden and gitignored files were not verified."
     else:
-        r_cache = resolved_cache if resolved_cache is not None else {}
-        b_cache = blocked_cache if blocked_cache is not None else {}
-        if any(_search_blocked(p, task_id, r_cache, b_cache) for p in everywhere):
+        _paths = paths or ResultPaths(task_id, allow_project_env=True)
+        if any(map(_paths.blocked, everywhere)):
             return  # same policy as the primary rows: an omitted match means no completeness claim
         skipped = sorted(p for p in everywhere if p not in visible)
         note += (" (hidden and gitignored files checked too, except dependency/build trees such as "

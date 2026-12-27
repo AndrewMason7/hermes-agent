@@ -11,23 +11,30 @@ import logging
 import os
 from typing import Any, Mapping, Optional
 
-from hermes_cli.gateway_connections import read_registry, store_path
+from agent.memory_provider import spawn_context_thread
+from hermes_cli.gateway_connections import find_connection, read_registry, store_path
 from hermes_cli.gateway_connections_normalize import RESERVED_DEVICE_NAMES
 from hermes_cli.gateway_connections_ssh_transport import SshReachError, validate_key_path, validate_ssh_target
+from hermes_cli.machine_facts import normalize_description, normalize_facts
+from hermes_cli.machine_notes import NOTES_NAME
 
 logger = logging.getLogger(__name__)
 
-_MISSING_SIG: tuple[int, int, int] = (-1, -1, -1)
-# Cache keyed by resolved store path -> ((st_mtime_ns, st_size, st_ino), machines_tuple).
-_machines_cache: dict[str, tuple[tuple[int, int, int], tuple[dict[str, Any], ...]]] = {}
+_MISSING_SIG: tuple[int, int, int, int] = (-1, -1, -1, -1)
+# Cache keyed by resolved store path -> ((reg_sig, notes_sig), machines_tuple).
+_machines_cache: dict[str, tuple[tuple[tuple[int, int, int, int], tuple[int, int, int, int]], tuple[dict[str, Any], ...]]] = {}
 
 
-def _registry_stat_sig(path: str) -> tuple[int, int, int]:
+def _file_stat_sig(path: str) -> tuple[int, int, int, int]:
     try:
         st = os.stat(path)
     except OSError:
         return _MISSING_SIG
-    return (st.st_mtime_ns, st.st_size, st.st_ino)
+    return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+
+
+def _registry_stat_sig(path: str) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    return (_file_stat_sig(path), _file_stat_sig(os.path.join(os.path.dirname(path), NOTES_NAME)))
 
 
 def _machine_entry(entry: Mapping[str, Any]) -> Optional[dict[str, Any]]:
@@ -48,7 +55,9 @@ def _machine_entry(entry: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         logger.warning("Skipping unsafe SSH machine %r: %s", mid, exc)
         return None
     label = " ".join(str(entry.get("label") or mid).split()) or mid
-    return {"id": mid, "label": label, "host": host, "user": user, "port": port, "key_path": key_path}
+    return {"id": mid, "label": label, "host": host, "user": user, "port": port, "key_path": key_path,
+            "description": normalize_description(entry.get("description")),
+            "facts": normalize_facts(entry.get("facts"))}
 
 
 def list_agent_machines() -> tuple[dict[str, Any], ...]:
@@ -64,7 +73,7 @@ def list_agent_machines() -> tuple[dict[str, Any], ...]:
     cached = _machines_cache.get(path)
     if cached is not None and cached[0] == sig:
         return tuple(dict(m) for m in cached[1])
-    if sig == _MISSING_SIG:
+    if sig[0] == _MISSING_SIG:
         _machines_cache[path] = (sig, ())
         return ()
     try:
@@ -109,6 +118,28 @@ def machine_target(machine: Mapping[str, Any]) -> str:
     port = int(machine.get("port") or 22)
     base = f"{user}@{host}" if user else host
     return f"{base}:{port}" if port != 22 else base
+
+
+_measured: set[str] = set()
+
+
+def measure_new_machine(machine: Mapping[str, Any]) -> None:
+    """Measure a machine saved without a probe (Settings, an older Hermes) once it has answered a tool call,
+    so the next chat knows its hardware. In the background, at most once per process; this chat's prompt stays."""
+    if machine.get("facts") or machine["id"] in _measured:
+        return
+    _measured.add(machine["id"])
+
+    def run() -> None:
+        from hermes_cli.machines_cmd import probe_and_save_facts  # health: allow PLC0415 -- the CLI module imports machine_target from here
+        try:
+            if entry := find_connection(machine["id"]):
+                probe_and_save_facts(entry)
+        except Exception:
+            logger.warning("Could not measure SSH machine %r; run `hermes machines test %s`",
+                           machine["id"], machine["id"], exc_info=True)
+
+    spawn_context_thread(run, name="measure-machine").start()
 
 
 def ssh_machine_overrides(machine: Mapping[str, Any]) -> dict[str, Any]:

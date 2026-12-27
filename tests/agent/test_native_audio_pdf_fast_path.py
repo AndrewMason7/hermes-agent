@@ -99,7 +99,7 @@ def test_option_a_review_regressions_video_swap_openrouter_and_auxiliary_alias()
     (media_input coerces legacy 'auxiliary' mode to 'text')."""
     from agent.media_input import VIDEO_GROUP_LABEL_PREFIX, decide_media_input_mode
     from agent.native_media_refs import attach_native_media_parts
-    from agent.native_video import _Group, _swap
+    from agent.native_video import _swap
 
     # Critical #1: PDF + YouTube appended onto a message carrying an upstream VIDEO_GROUP stay BEFORE the group
     video_group_msg = [
@@ -111,8 +111,7 @@ def test_option_a_review_regressions_video_swap_openrouter_and_auxiliary_alias()
     yt_part = {"type": "video_url", "video_url": {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}}
     merged = attach_native_media_parts(video_group_msg, [pdf_part, yt_part], ["[Attached PDF natively: spec.pdf]"])
     group_idx = next(i for i, p in enumerate(merged) if str(p.get("text", "")).startswith(VIDEO_GROUP_LABEL_PREFIX))
-    g = _Group(0, group_idx, "/tmp/clip.mp4", "k1", 100)
-    swapped = _swap(merged, {group_idx: g}, {"k1": b"\x00\x00\x00\x18ftypmp42"})
+    swapped = _swap(merged, {group_idx: ("/tmp/clip.mp4", "data:video/mp4;base64,AAAAGGZ0eXBtcDQy")})
     types_after_swap = [p["type"] for p in swapped]
     assert "document" in types_after_swap
     assert any(p.get("type") == "video_url" and "youtube.com" in p["video_url"]["url"] for p in swapped)
@@ -692,11 +691,10 @@ def test_trace_upload_strips_multimodal_tool_result_dict():
 def test_mixed_image_and_pdf_turn_skips_ema_calibration_while_image_only_calibrates(monkeypatch):
     """Valid anchor control calibrates image-only turns, whereas mixed image+PDF skips EMA calibration."""
     from types import SimpleNamespace
-    from agent.image_token_cost import calibrate_from_usage
-    from agent.usage_anchor import capture_usage_anchor
+    from agent.compaction.context_accounting import calibrate_from_usage, capture_usage_anchor
 
-    monkeypatch.setattr("agent.image_token_cost._LEARNED", {})
-    monkeypatch.setattr("agent.image_token_cost._LOADED", True)
+    monkeypatch.setattr("agent.compaction.context_accounting._LEARNED", {})
+    monkeypatch.setattr("agent.compaction.context_accounting._LOADED", True)
     writes: list[dict] = []
     monkeypatch.setattr("utils.atomic_json_write", lambda _p, data, **kw: writes.append(data))
 
