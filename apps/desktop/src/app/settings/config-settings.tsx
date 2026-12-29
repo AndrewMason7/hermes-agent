@@ -7,11 +7,12 @@ import { type SetURLSearchParams, useSearchParams } from 'react-router'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SegmentedControl } from '@/components/ui/segmented-control'
-import { getElevenLabsVoices, getHermesConfigSchema } from '@/hermes'
+import { getElevenLabsVoices, getHermesConfigSchema, type ProfileScope } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { isSubmitEnter } from '@/lib/ime'
 import { asText } from '@/lib/text'
+import type { LiveAuthMode } from '@/lib/voice-live'
 import { confirm } from '@/store/confirm'
 import { $activeConnectionId } from '@/store/connections'
 import {
@@ -82,9 +83,12 @@ import {
 import { OnboardingSettings } from './onboarding-settings'
 import { PersonalityField } from './personality-field'
 import { PortalSafetySettings } from './portal-safety-fields'
+import { PortalVoiceCards, splitLiveVoiceFields } from './portal-voice-engines'
 import { EmptyState, ListRow, SettingsContent, SettingsSkeleton, ToggleRow } from './primitives'
 import { SettingsProfileScope, useSettingsOwner, useSettingsRequestScope } from './profile-scope'
 import { QuickEntrySettings } from './quick-entry-settings'
+import { backendImageField, useRareFields } from './rare-fields'
+import { RareFieldsNote } from './rare-fields-note'
 import { SettingsCard, SettingsOverview } from './settings-card'
 import { NATIVE_CONTROL_OFFERED, SETTING_IDS, settingElementId } from './settings-manifest'
 import { useSettingsEditsActiveAgent } from './settings-owner-request'
@@ -152,7 +156,7 @@ interface ConfigSettingsProps {
   /** Undefined preserves the full section for existing embedded consumers. */
   agentModel?: boolean
   agentLayout?: boolean
-  /** Render only the section cards without page chrome, tabs, or profile scope bar. */
+  /** Render the section cards without full page chrome or tabs (keeps profile scope when multiple profiles exist). */
   embedded?: boolean
   subpage?: string
   onConfigSaved?: () => void
@@ -185,6 +189,7 @@ interface ConfigLoadingProps {
   schemaLoaded: boolean
   configFailed: boolean
   schemaFailed: boolean
+  embedded?: boolean
   model: boolean
   subpage?: string
   onRetry: () => void
@@ -195,6 +200,7 @@ function ConfigLoading({
   schemaLoaded,
   configFailed,
   schemaFailed,
+  embedded,
   model,
   subpage,
   onRetry
@@ -217,6 +223,10 @@ function ConfigLoading({
         />
       </div>
     )
+  }
+
+  if (embedded) {
+    return <SettingsSkeleton inline sections={[{ rows: 4 }]} />
   }
 
   if (model) {
@@ -242,14 +252,65 @@ function agentPageShowsField(sectionId: string, key: string): boolean {
   return sectionId !== 'advanced' || AGENT_LIMIT_PAGES.has(configSubpageForField('advanced', key) ?? '')
 }
 
+/** The fields this page draws, less the rare ones nobody changed or asked for. */
+function useConfigPageFields({
+  activeSectionId,
+  agentLayout,
+  agentModel,
+  compactAgent,
+  config,
+  embedded,
+  scope,
+  sectionFields = [],
+  subpage,
+  target,
+  targetPage
+}: {
+  activeSectionId: string
+  agentLayout?: boolean
+  agentModel?: boolean
+  compactAgent?: boolean
+  config: HermesConfigRecord | null
+  embedded?: boolean
+  scope: ProfileScope | undefined
+  sectionFields?: [string, ConfigFieldSchema][]
+  subpage?: string
+  target: null | string
+  targetPage: null | string
+}) {
+  const owner = useSettingsOwner()
+  const activeConnection = useStore($activeConnectionId)
+
+  return useRareFields({
+    config,
+    connectionId: owner ? owner.connectionId : activeConnection,
+    enabled: usePortalShell(),
+    fields: sectionFields.filter(([key]) =>
+      compactAgent
+        ? agentPageShowsField(activeSectionId, key)
+        : agentModel || subpage === undefined || configSubpageForField(activeSectionId, key) === subpage
+    ),
+    scope,
+    // Only the global pages with tabs have siblings to drop.
+    sectionFields: agentLayout || owner || embedded ? undefined : sectionFields,
+    sectionId: activeSectionId,
+    subpage,
+    target,
+    targetPage
+  })
+}
+
 /** The hidden rail's sibling subpages, one click apart on redesigned global config pages. */
 function ConfigSubpageTabs({
   activeSectionId,
+  emptyPages,
   enabled,
   onChange,
   subpage
 }: {
   activeSectionId: string
+  /** Subpages with nothing to show right now: no tab. */
+  emptyPages: ReadonlySet<string>
   enabled: boolean
   onChange: (page: string) => void
   subpage?: string
@@ -267,7 +328,9 @@ function ConfigSubpageTabs({
     return null
   }
 
-  const pages = settingsSubpages(`config:${activeSectionId}` as Parameters<typeof settingsSubpages>[0])
+  const pages = settingsSubpages(`config:${activeSectionId}` as Parameters<typeof settingsSubpages>[0]).filter(
+    page => !emptyPages.has(page.id)
+  )
 
   if (pages.length < 2) {
     return null
@@ -459,13 +522,10 @@ function modelPageFields(
   visibleFields: [string, ConfigFieldSchema][],
   agentModel: boolean | undefined
 ) {
-  const modelFields =
-    activeSectionId === 'model' ? visibleFields.filter(([key]) => !key.startsWith('delegation.')) : []
+  const modelFields = activeSectionId === 'model' ? visibleFields.filter(([key]) => !key.startsWith('delegation.')) : []
   const contextFields = agentModel ? modelFields.filter(([key]) => key === 'model_context_length') : []
   const mainFields = agentModel ? modelFields.filter(([key]) => key !== 'model_context_length') : modelFields
-  const trailingFields = visibleFields.filter(
-    field => !mainFields.includes(field) && !contextFields.includes(field)
-  )
+  const trailingFields = visibleFields.filter(field => !mainFields.includes(field) && !contextFields.includes(field))
 
   return { contextFields, mainFields, trailingFields }
 }
@@ -483,6 +543,27 @@ function modelDefaultsExtra(
   }
 
   return renderUnifiedContextLength(unifiedGlobalModel, fields, renderField)
+}
+
+function ConfigPageFrame({
+  embedded,
+  children,
+  fullPage,
+  scopeBar
+}: {
+  embedded?: boolean
+  children: ReactNode
+  fullPage: ReactNode
+  scopeBar?: ReactNode
+}) {
+  return embedded ? (
+    <>
+      {scopeBar}
+      {children}
+    </>
+  ) : (
+    <>{fullPage}</>
+  )
 }
 
 function ConfigSettingsInner({
@@ -775,22 +856,32 @@ function ConfigSettingsInner({
     return sectionFieldEntries(schema, config)
   }, [schema, config])
 
-  const fields = (sectionFields.get(activeSectionId) ?? []).filter(([key]) =>
-    compactAgent
-      ? agentPageShowsField(activeSectionId, key)
-      : agentModel || subpage === undefined || configSubpageForField(activeSectionId, key) === subpage
-  )
-
   const { showModelSettings, showDesktopSettings, showAttachments, portalSafety, showSharedMetrics } =
     useConfigSectionVisibility({ activeSectionId, agentModel, subpage, hasOwner: Boolean(owner) })
+
+  const [searchParams, setSearchParams] = useSearchParams()
+
+  const rare = useConfigPageFields({
+    activeSectionId,
+    agentLayout,
+    agentModel,
+    compactAgent,
+    config,
+    embedded,
+    sectionFields: sectionFields.get(activeSectionId),
+    subpage,
+    target: searchParams.get('field'),
+    targetPage: searchParams.get('page'),
+    scope: requestScope
+  })
+
+  const fields = rare.visible
 
   // Deep-link target from the command palette (?field=<key>): the row can be
   // inside a folded disclosure, on another sub-page the route is switching to,
   // or not mounted until the config record lands. The shared highlight hook
   // polls, opens every enclosing disclosure, scrolls, flashes, then drops the
   // param — so it no longer depends on the row existing in the first render.
-  const [searchParams, setSearchParams] = useSearchParams()
-
   useSettingDeepLink(
     `config:${activeSectionId}`,
     page => (compactAgent && activeSectionId !== 'advanced') || subpage === undefined || page === subpage
@@ -802,7 +893,7 @@ function ConfigSettingsInner({
   )
   const fieldReady = useCallback(
     (field: string) => {
-      if (!config || !schema) {
+      if (!config || !schema || !rare.settled) {
         return false
       }
 
@@ -810,7 +901,7 @@ function ConfigSettingsInner({
 
       return targetSubpage === undefined || subpage === undefined || targetSubpage === subpage
     },
-    [activeSectionId, config, schema, subpage]
+    [activeSectionId, config, rare.settled, schema, subpage]
   )
   useDeepLinkHighlight({ elementId: fieldElementId, param: 'field', ready: fieldReady })
 
@@ -851,58 +942,61 @@ function ConfigSettingsInner({
   })
   // Keep the model controller and pending MoA saves at a stable position when
   // selecting siblings or returning to the first page through the parent.
-  const renderPage = (children: ReactNode, defaultsExtra?: ReactNode) =>
-    embedded ? (
-      <>{children}</>
-    ) : (
-    <SettingsContent>
-      <SettingsProfileScope badgeForProfile={modelBadgeForProfile} className="mb-5" />
-      <ModelSectionSlot
-        activeSectionId={activeSectionId}
-        agentModel={agentModel}
-        defaultsExtra={defaultsExtra}
-        fallbackSection={fallbackSection}
-        onMainModelChanged={onMainModelChanged}
-        onOpenSubpage={openModelSubpage}
-        scopeProfile={scopeProfile}
-        showModelSettings={showModelSettings}
-        subpage={subpage}
-        unifiedGlobalModel={unifiedGlobalModel}
-      >
-        {children}
-      </ModelSectionSlot>
-      <ConfigSubpageTabs
-        activeSectionId={activeSectionId}
-        enabled={!agentLayout && !owner}
-        onChange={page => {
-          const next = new URLSearchParams(searchParams)
-          next.set('page', page)
-          setSearchParams(next, { replace: true })
-        }}
-        subpage={subpage}
-      />
-      {/* Untitled blocks (device prefs, memory layers, the fields card) keep the page rhythm; an
-          agent page lays its blocks out itself (settings-editor.css). */}
-      {wrapGenericFields(agentModel, unifiedGlobalModel, compactAgent, children)}
-      <input
-        accept=".json,application/json"
-        className="hidden"
-        onChange={handleImport}
-        ref={importInputRef}
-        type="file"
-      />
-    </SettingsContent>
+  const renderPage = (children: ReactNode, defaultsExtra?: ReactNode) => (
+    <ConfigPageFrame
+      embedded={embedded}
+      fullPage={
+        <SettingsContent>
+          <SettingsProfileScope badgeForProfile={modelBadgeForProfile} className="mb-5" />
+          <ModelSectionSlot
+            activeSectionId={activeSectionId}
+            agentModel={agentModel}
+            defaultsExtra={defaultsExtra}
+            fallbackSection={fallbackSection}
+            onMainModelChanged={onMainModelChanged}
+            onOpenSubpage={openModelSubpage}
+            scopeProfile={scopeProfile}
+            showModelSettings={showModelSettings}
+            subpage={subpage}
+            unifiedGlobalModel={unifiedGlobalModel}
+          >
+            {children}
+          </ModelSectionSlot>
+          <ConfigSubpageTabs
+            activeSectionId={activeSectionId}
+            emptyPages={rare.emptyPages}
+            enabled={!agentLayout && !owner}
+            onChange={page => {
+              const next = new URLSearchParams(searchParams)
+              next.set('page', page)
+              setSearchParams(next, { replace: true })
+            }}
+            subpage={subpage}
+          />
+          {/* Untitled blocks (device prefs, memory layers, the fields card) keep the page rhythm; an
+              agent page lays its blocks out itself (settings-editor.css). */}
+          {wrapGenericFields(agentModel, unifiedGlobalModel, compactAgent, children)}
+          <input
+            accept=".json,application/json"
+            className="hidden"
+            onChange={handleImport}
+            ref={importInputRef}
+            type="file"
+          />
+        </SettingsContent>
+      }
+      scopeBar={<SettingsProfileScope badgeForProfile={modelBadgeForProfile} className="mb-3" />}
+    >
+      {children}
+    </ConfigPageFrame>
   )
 
-  if (!config || !schema) {
-    if (embedded) {
-      return <SettingsSkeleton inline sections={[{ rows: 4 }]} />
-    }
-
+  if (!config || !schema || !rare.settled) {
     return (
       <ConfigLoading
         configFailed={configLoadFailed}
         configLoaded={Boolean(config)}
+        embedded={embedded}
         model={showModelSettings}
         onRetry={() => {
           void refetchConfig()
@@ -940,8 +1034,10 @@ function ConfigSettingsInner({
   const agentRowCopy = (key: string) =>
     compactAgent ? { descriptionOverride: agentRows[key]?.[1], labelOverride: agentRows[key]?.[0] } : {}
 
-  const renderField = ([key, field]: [string, ConfigFieldSchema]) => (
-    <div className="scroll-mt-6 rounded-lg" id={`setting-field-${key}`} key={key}>
+  const { engineFields, pageFields } = splitLiveVoiceFields(visibleFields, redesign, activeSectionId)
+
+  const renderControl = ([key, field]: [string, ConfigFieldSchema], summary?: string) => (
+    <>
       {key === 'delegation.model' ? (
         <SubagentModelGate scope={writeScope ?? scopeProfile}>
           <DelegationRouteRow config={config} onConfigChange={updateConfig} scope={writeScope ?? scopeProfile} />
@@ -977,11 +1073,10 @@ function ConfigSettingsInner({
             ) : undefined
           }
           descriptionOverride={
-            compactAgent && key === 'voice.voice_chat_mode'
+            summary ??
+            (compactAgent && key === 'voice.voice_chat_mode'
               ? agentCopy.voiceModeDescription
-              : compactAgent
-                ? agentRows[key]?.[1]
-                : undefined
+              : agentRowCopy(key).descriptionOverride)
           }
           enumOptions={
             key === 'tts.elevenlabs.voice_id'
@@ -1004,13 +1099,6 @@ function ConfigSettingsInner({
           value={configFieldValue(config, key)}
         />
       )}
-      {key === 'voice.voice_chat_mode' ? (
-        <LiveVoiceAccess
-          authFor={authKey => getNested(config, authKey)}
-          onAuthChange={(authKey, value) => updateConfig(setConfigField(config, authKey, value))}
-          profile={scopeProfile}
-        />
-      ) : null}
       {key === 'memory.provider' && isExternalMemoryProvider(getNested(config, key)) ? (
         <ProviderConfigPanel
           key={String(getNested(config, key))}
@@ -1018,8 +1106,42 @@ function ConfigSettingsInner({
           provider={String(getNested(config, key))}
         />
       ) : null}
+    </>
+  )
+
+  const authFor = (authKey: string) => getNested(config, authKey)
+
+  const onAuthChange = (authKey: string, value: LiveAuthMode) => updateConfig(setConfigField(config, authKey, value))
+
+  const renderField = (entry: [string, ConfigFieldSchema]): ReactNode => (
+    <div className="scroll-mt-6 rounded-lg" id={`setting-field-${entry[0]}`} key={entry[0]}>
+      {renderControl(entry)}
+      {entry[0] === 'voice.voice_chat_mode' && (
+        <LiveVoiceAccess authFor={authFor} onAuthChange={onAuthChange} profile={scopeProfile} />
+      )}
     </div>
   )
+
+  // The redesign files a page's rows on one card (856:3439); classic keeps the plain list. Live
+  // voice engines are disclosures of their own beside the Call Type card, never cards inside it.
+  const renderCard = (list: [string, ConfigFieldSchema][], className?: string) =>
+    redesign && list.some(([key]) => key === 'voice.voice_chat_mode') ? (
+      <PortalVoiceCards
+        authFor={authFor}
+        className={className}
+        engineFields={engineFields}
+        fields={list}
+        onAuthChange={onAuthChange}
+        profile={scopeProfile}
+        renderField={renderField}
+        renderPicker={renderControl}
+        saved={loadedConfig?.voice}
+      />
+    ) : (
+      <SettingsCard classicClassName="grid gap-1" className={className}>
+        {list.map(renderField)}
+      </SettingsCard>
+    )
 
   const memoryLayers = (
     <MemoryLayersSlot
@@ -1036,24 +1158,25 @@ function ConfigSettingsInner({
 
   // The routing section ends on the "Subagent defaults" heading, so only delegation.* rows may follow
   // it; the model section's other rows (the main model's context window) go above it.
-  const { contextFields: agentContextFields, mainFields: mainModelFields, trailingFields } = modelPageFields(
-    activeSectionId,
-    visibleFields,
-    agentModel
-  )
+  const {
+    contextFields: agentContextFields,
+    mainFields: mainModelFields,
+    trailingFields
+  } = modelPageFields(activeSectionId, pageFields, agentModel)
 
   const renderFields = (list: [string, ConfigFieldSchema][]) =>
     list.length === 0 ? null : compactAgent ? (
       <AgentConfigFields
         // The provider status card is reference, not a primary control: it files under Advanced.
         advancedExtra={activeSectionId === 'memory' ? memoryLayers : undefined}
+        backendImage={backendImageField(config)}
         fields={list}
+        renderCard={renderCard}
         renderField={renderField}
         sectionId={activeSectionId}
       />
     ) : (
-      // The redesign files a page's rows on one card (856:3439); classic keeps the plain list.
-      <SettingsCard classicClassName="grid gap-1">{list.map(renderField)}</SettingsCard>
+      renderCard(list)
     )
 
   const pageContent = (
@@ -1091,6 +1214,7 @@ function ConfigSettingsInner({
       />
       {activeSectionId === 'voice' && !compactAgent ? <VoiceDesktopRows subpage={subpage} /> : null}
       {showEmptyState ? <EmptyState description={c.emptyDesc} title={c.emptyTitle} /> : renderFields(trailingFields)}
+      <RareFieldsNote count={rare.hiddenCount} onShow={rare.show} />
     </>
   )
 

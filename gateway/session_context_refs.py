@@ -113,7 +113,8 @@ async def authored_reference_context(runner, event, source, session_key, message
                     return None
                 expanded = merge_masked_context_expansion(target, masked, masked_expanded)
             else:
-                expanded = target.lstrip()
+                from agent.context_references import parse_context_references, render_reference_chips
+                expanded = render_reference_chips(target, parse_context_references(target)).lstrip()
             persistent = runner._session_state(session_key).persistent
             existing = list(persistent.native_media_attachments or [])
             remaining_slots = max(0, MAX_NATIVE_ATTACHMENTS_PER_TURN - len(existing))
@@ -123,9 +124,10 @@ async def authored_reference_context(runner, event, source, session_key, message
                 from agent.native_media_refs import split_local_av_records
                 decide_modes = getattr(runner, "_decide_media_input_modes", None)
                 if callable(decide_modes):
-                    audio_mode, video_mode = await asyncio.to_thread(
+                    modes = await asyncio.to_thread(
                         decide_modes, source=source, session_key=session_key,
                     )
+                    audio_mode, video_mode = modes if isinstance(modes, tuple) and len(modes) == 2 else ("text", "text")
                 else:
                     audio_mode, video_mode = "text", "text"
                 _, _, non_av_accepted = split_local_av_records(
@@ -153,7 +155,14 @@ async def authored_reference_context(runner, event, source, session_key, message
     if authored and message_text.endswith(authored):
         sender = rendered if api_text is None else render_reference_chips(authored, parse_context_references(authored))
         message_text = message_text.removesuffix(authored) + sender
-    return message_text, expanded.removeprefix(rendered.lstrip())
+    rendered_prefix = rendered.lstrip()
+    expanded_clean = expanded.lstrip()
+    attached = (
+        expanded_clean.removeprefix(rendered_prefix)
+        if expanded_clean.startswith(rendered_prefix)
+        else expanded.removeprefix(rendered_prefix)
+    )
+    return message_text, attached
 
 
 async def managed_turn_text(authority, row, policy):

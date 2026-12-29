@@ -39,8 +39,8 @@ from terminal_backends.docker_ownership import (
     hand_back_sandbox_files, reclaim_sandbox_files, strip_sandbox_privileges)
 from terminal_backends.path_utils import sanitize_task_id_for_path
 from terminal_backends.remote_common import (
-    bash_argv, client_env_with, exec_group_kill_script, launch_remote_kill, load_hermes_env_vars, prepend_unset,
-    record_exec_group, resolve_passthrough_env, run_capture)
+    COMMAND_ENV_VAR, bash_argv, bash_env_argv, client_env_with, exec_group_kill_script, launch_remote_kill,
+    load_hermes_env_vars, prepend_unset, record_exec_group, resolve_passthrough_env, run_capture)
 
 logger = logging.getLogger(__name__)
 
@@ -624,7 +624,19 @@ def _readonly_skill_mount_args(*, include_caches: bool, cache_mounts: dict[str, 
     return args
 
 
-def _host_user_args(run_as_host_user: bool) -> list[str]:
+def _needs_podman_keep_id(executable: str, extra_args: list) -> bool:
+    """Rootless local Podman maps container uid N>0 into the caller's subuid range, so ``--user
+    uid:gid`` alone writes bind-mount files as e.g. host uid 100999 (or gets EACCES); ``--userns
+    keep-id`` maps the caller 1:1. Rootful Podman rejects keep-id and maps like Docker. Matches a
+    ``docker -> podman`` shim too; a user-supplied ``--userns`` wins."""
+    names = {os.path.basename(executable).lower(), os.path.basename(os.path.realpath(executable)).lower()}
+    if not names & {"podman", "podman.exe"} or any(str(a).startswith("--userns") for a in extra_args or []):
+        return False
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid is not None and geteuid() != 0  # windows-footgun: ok — getattr-guarded
+
+
+def _host_user_args(run_as_host_user: bool, executable: str = "docker", extra_args: list | None = None) -> list[str]:
     """``--user uid:gid`` so bind-mount writes are owned by the host user, not root. Without
     POSIX ids fall back to the full cap set — the image's init may still need to drop privileges."""
     if not run_as_host_user:
@@ -632,6 +644,8 @@ def _host_user_args(run_as_host_user: bool) -> list[str]:
     user_spec = _resolve_host_user_spec()
     if user_spec is not None:
         logger.info("Docker: running container as host user %s", user_spec)
+        if _needs_podman_keep_id(executable, extra_args or []):
+            return ["--userns", "keep-id", "--user", user_spec]
         return ["--user", user_spec]
     logger.warning(
         "docker_run_as_host_user is enabled but this platform does "
@@ -782,10 +796,9 @@ class DockerEnvironment(BaseEnvironment):
         egress_label, egress_volume_args, egress_host_args, env_args, validated_extra = (
             self._egress_and_env_args(extra_args))
         volume_args.extend(egress_volume_args)
-        user_args = _host_user_args(run_as_host_user)
-
         # Resolved once so it works when /usr/local/bin is not in PATH (macOS services).
         self._docker_exe = find_docker() or "docker"
+        user_args = _host_user_args(run_as_host_user, self._docker_exe, validated_extra)
 
         # s6-overlay images (e.g. hermes-agent:latest) already use /init as PID 1 and exec
         # /run/s6/basedir/bin/init during startup. For those images we must (a) skip Docker's --init (two
@@ -1214,8 +1227,10 @@ class DockerEnvironment(BaseEnvironment):
             runtime_args, unset_names, env_values = self._build_runtime_env_args_with_unsets()
             cmd.extend(runtime_args)
         pidfile = f"{self.get_temp_dir().rstrip('/')}/.hermes-exec-{uuid.uuid4().hex}.pid"
-        cmd += [self._container_id,
-                *bash_argv(record_exec_group(prepend_unset(cmd_string, unset_names), pidfile), login)]
+        # Off the in-container shell's argv: a `pkill -f` in the command would kill that shell. The value is
+        # given on -e, not through the client's env, which a `docker` wrapper (sudo) may clear.
+        script = record_exec_group(prepend_unset(cmd_string, unset_names), pidfile)
+        cmd += ["-e", f"{COMMAND_ENV_VAR}={script}", self._container_id, *bash_env_argv(login)]
 
         client_env = self._docker_client_env(env_values)
         proc = _popen_bash(cmd, stdin_data, env=client_env) if client_env is not None else _popen_bash(cmd, stdin_data)
@@ -1253,11 +1268,12 @@ class DockerEnvironment(BaseEnvironment):
             getattr(self, "_network", True),
         ):
             docker_exe = getattr(self, "_docker_exe", None)
-            if docker_exe:
+            container_id = self._container_id
+            if docker_exe and container_id:
                 strip_sandbox_privileges(
-                    docker_exe, self._container_id, info=getattr(self, "_reused_inspect_info", None))
+                    docker_exe, container_id, info=getattr(self, "_reused_inspect_info", None))
                 reclaim_sandbox_files(
-                    docker_exe, self._container_id, getattr(self, "_sandbox_mounts", []))
+                    docker_exe, container_id, getattr(self, "_sandbox_mounts", []))
 
         if not self._container_id:
             if not self._image:
@@ -1355,7 +1371,7 @@ class DockerEnvironment(BaseEnvironment):
         to ``docker run``, so it compares directly with ``docker_image``), or ``None`` when
         inspection fails (callers then keep the container: a failed probe must not churn)."""
         record = self._inspect_container(container_id) if info is _UNSET else info
-        if record is None:
+        if not isinstance(record, dict):
             return None
         return ((record.get("Config") or {}).get("Image") or None)
 
@@ -1364,7 +1380,7 @@ class DockerEnvironment(BaseEnvironment):
         Fails closed. The environment fingerprint label is not proof: it leaves out
         ``docker_extra_args`` mounts and folds temp-dir sources together."""
         record = self._inspect_container(container_id) if info is _UNSET else info
-        mounts_json = json.dumps(record["Mounts"]) if record is not None and "Mounts" in record else None
+        mounts_json = json.dumps(record["Mounts"]) if isinstance(record, dict) and "Mounts" in record else None
         requested: dict[tuple[str, str], bool] = {}
         # The automatic cwd bind is no user request: judge it like any bind, so a path swapped for a
         # link into a home since the env was built is refused on recovery too.

@@ -7,6 +7,7 @@ the model.
 
 import difflib
 import os
+import posixpath
 import re
 import stat
 import time
@@ -42,6 +43,8 @@ class ReadResult:
     _too_large: bool = False
     # Shell probe detected a directory so read_file_tool can list it without changing ReadResult.to_dict().
     _is_directory: bool = False
+    # The path exists but is no regular file: it may be a folder read_file_tool can list instead.
+    _not_regular: bool = False
 
     def to_dict(self) -> dict:
         return {k: v for k, v in self.__dict__.items() if not k.startswith("_") and v is not None and v != []}
@@ -446,6 +449,31 @@ def _has_bom(text: Optional[str]) -> bool:
     return bool(text) and text.startswith(_UTF8_BOM)
 
 
+# UTF-16 files Windows tools write (PowerShell 5 ``>``, Notepad "Unicode", .reg). The mark
+# names the encoding for certain, so an edit writes the file back in it.
+_UTF16_BOMS = ((b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"))
+
+
+def _utf16_bom_encoding(head: bytes) -> Optional[str]:
+    """``utf-16-le``/``utf-16-be`` when ``head`` starts with that BOM, else None.
+    ``FF FE 00 00`` is a UTF-32-LE mark and is not UTF-16."""
+    if head[:4] == b"\xff\xfe\x00\x00":
+        return None
+    return next((enc for bom, enc in _UTF16_BOMS if head.startswith(bom)), None)
+
+
+def _decode_utf16_bom(data: bytes) -> Optional[tuple[str, str]]:
+    """``(text without the BOM, encoding)`` for a BOM-marked UTF-16 file that decodes
+    cleanly, else None (callers keep their UTF-8 behaviour)."""
+    enc = _utf16_bom_encoding(data)
+    if enc is None:
+        return None
+    try:
+        return data[2:].decode(enc), enc
+    except UnicodeDecodeError:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Pagination clamps
 # ---------------------------------------------------------------------------
@@ -462,6 +490,12 @@ def _coerce_int(value: Any, default: int) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def past_eof_note(offset: int, total_lines: int) -> str:
+    """Recovery hint for an ``offset`` past the last line, shared by every read path."""
+    return (f"Note: offset {offset} is beyond the end of the file "
+            f"({total_lines} lines total). Retry with offset <= {total_lines}.")
 
 
 def normalize_read_pagination(offset: Any = DEFAULT_READ_OFFSET,
@@ -515,12 +549,16 @@ def cell_read_fields(content: str, programmatic: bool, *, offset: int, limit: in
     return fields
 
 
+def entry_kind(mode: int) -> str:
+    return next((name for test, name in _KINDS if test(mode)), "other")
+
+
 def _dir_entry(entry: os.DirEntry) -> dict | None:
     try:
         st = entry.stat(follow_symlinks=False)
     except OSError:  # removed between scandir and stat, or unreadable/ELOOP
         return None
-    kind = next((name for test, name in _KINDS if test(st.st_mode)), "other")
+    kind = entry_kind(st.st_mode)
     # Every kind carries its lstat size, as ``ls -la`` shows it: a "-" for a directory sent the
     # model back to ``stat`` in the live eval when it was asked for every entry's size.
     item = {"name": entry.name, "type": kind, "size": st.st_size,
@@ -703,3 +741,39 @@ def settle_tail(file_ops, path: str, lines: int | None, offset: int, limit: int,
     if not retry.error and not retry.is_binary and tail_start(retry.total_lines, lines, settled) != settled:
         raise ValueError("File changed during tail read; retry with the same negative offset.")
     return settled, retry
+
+
+def similar_names(names: list, filename: str, dir_path: str) -> list:
+    """Up to 5 entries of ``names`` (one directory's listing) that look like ``filename``, best first."""
+    basename_no_ext = os.path.splitext(filename)[0].lower()
+    ext = os.path.splitext(filename)[1].lower()
+    lower_name = filename.lower()
+    # The listing came from a shell: a POSIX folder (SSH/Docker from a Windows host) keeps its "/".
+    join = posixpath.join if dir_path.startswith("/") else os.path.join
+    scored: list = []  # (score, filepath) — higher is better
+    for f in names:
+        if not f:
+            continue
+        lf = f.lower()
+        score = 0
+        if lf == lower_name:
+            score = 100
+        elif os.path.splitext(f)[0].lower() == basename_no_ext:  # config.yml vs config.yaml
+            score = 90
+        elif lf.startswith(lower_name) or lower_name.startswith(lf):
+            score = 70
+        elif lower_name in lf:
+            score = 60
+        elif lf in lower_name and len(lf) > 2:
+            score = 40
+        elif ext and os.path.splitext(f)[1].lower() == ext:
+            common = set(lower_name) & set(lf)
+            if len(common) >= max(len(lower_name), len(lf)) * 0.4:
+                score = 30
+        # Near-miss spelling (AGENT.md -> AGENTS.md) the substring checks miss.
+        if score == 0 and difflib.SequenceMatcher(None, lower_name, lf).ratio() >= 0.8:
+            score = 50
+        if score > 0:
+            scored.append((score, join(dir_path, f)))
+    scored.sort(key=lambda x: -x[0])
+    return [fp for _, fp in scored[:5]]

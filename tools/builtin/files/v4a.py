@@ -599,6 +599,8 @@ def _apply_delete(op: PatchOperation, file_ops: Any) -> ApplyResult:
 def _apply_move(op: PatchOperation, file_ops: Any) -> ApplyResult:
     """Move, re-checking the destination first: validation's answer is stale once earlier ops of
     this patch have applied, and ``mv`` replaces whatever is there."""
+    if not op.new_path:
+        return _fail(f"{op.file_path}: missing destination path for move")
     dst_taken = _probe_path_occupancy(op.new_path, file_ops, label="destination")
     if dst_taken == "exists":
         return _fail(f"{op.new_path}: destination already exists — move would overwrite")

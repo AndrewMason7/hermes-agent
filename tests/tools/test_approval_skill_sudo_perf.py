@@ -120,14 +120,14 @@ def test_skill_lock_cache_hit_and_invalidation(tmp_path: Path, monkeypatch):
     assert skill_usage.set_locked("locked-one", True)
 
     walk_calls = 0
-    orig_walk = os.walk
+    orig_iter = skill_lock.iter_installed_skill_mds
 
-    def counting_walk(*args, **kwargs):
+    def counting_iter(*args, **kwargs):
         nonlocal walk_calls
         walk_calls += 1
-        return orig_walk(*args, **kwargs)
+        return orig_iter(*args, **kwargs)
 
-    monkeypatch.setattr(os, "walk", counting_walk)
+    monkeypatch.setattr(skill_lock, "iter_installed_skill_mds", counting_iter)
 
     # First call populates caches.
     reason1 = skill_lock.command_refusal(f"echo x > {locked_dir}/SKILL.md", str(home))
@@ -135,7 +135,7 @@ def test_skill_lock_cache_hit_and_invalidation(tmp_path: Path, monkeypatch):
     assert walk_calls >= 1
     first_walks = walk_calls
 
-    # Second call with no filesystem changes hits both caches (no os.walk).
+    # Second call with no filesystem changes hits both caches (no skill walk).
     reason2 = skill_lock.command_refusal(f"echo x > {locked_dir}/SKILL.md", str(home))
     assert reason2 == reason1
     assert walk_calls == first_walks

@@ -93,6 +93,9 @@ _INBOUND_MEDIA_NOTE_RE = re.compile(
     r"\[The user sent (an audio file|a video) attachment: '[^\n]*?'\. It is saved at: ([^\n]+?)\. "
     r"Its content is not inlined here\.[^\n]*\]")
 _IMAGE_NOTE_RE = re.compile(r"\[The user attached an image: ([^\n\]]+)\]")
+_NATIVE_MEDIA_GUIDANCE_RE = re.compile(
+    r"\[Attached (?:PDF|video|audio|media) natively: [^\n\]]+ — already included directly in this message;[^\n\]]*\]"
+)
 _MEDIA_CAPTIONS = frozenset({"What's in this attachment?", "What do you see in this image?"})
 
 
@@ -102,9 +105,16 @@ def _user_media_display_text(content: Any) -> str | None:
     path, so Desktop renders a player after a reload and the TUI labels it ``[audio: name]`` with its
     own note parser; text-mode path notes become the same hint, and video group labels and media
     payloads never reach the transcript. None when no clip is attached."""
+    from agent.media_input import VIDEO_GROUP_LABEL_PREFIX
     if isinstance(content, list):
-        first = content[0] if content and isinstance(content[0], dict) else {}
-        text = first.get("text") if first.get("type") == "text" else None
+        text_chunks: list[str] = []
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") not in _HISTORY_TEXT_KINDS:
+                continue
+            part_text = part.get("text")
+            if isinstance(part_text, str) and not part_text.startswith(VIDEO_GROUP_LABEL_PREFIX):
+                text_chunks.append(part_text)
+        text = "\n\n".join(text_chunks) if text_chunks else None
     else:
         text = content
     if not isinstance(text, str) or not (_MEDIA_HINT_RE.search(text) or _MEDIA_NOTE_RE.search(text)
@@ -121,14 +131,17 @@ def _user_media_display_text(content: Any) -> str | None:
             labels.append(f"[{'Audio' if 'audio' in m[1] else 'Video'} attached at: {m[2].strip()}]")
         elif m := _IMAGE_HINT_RE.fullmatch(stripped):
             labels.append(f"@image:{format_reference_value(m[1])}")
-        elif _IMAGE_NOTE_RE.fullmatch(stripped) or stripped.startswith("[Examine it with the vision_analyze tool"):
+        elif (
+            _IMAGE_NOTE_RE.fullmatch(stripped)
+            or _NATIVE_MEDIA_GUIDANCE_RE.fullmatch(stripped)
+            or stripped.startswith("[Examine it with the vision_analyze tool")
+        ):
             continue
         else:
             caption.append(line)
     if isinstance(content, list):
-        from agent.media_input import VIDEO_GROUP_LABEL_PREFIX
         in_video_group = False
-        for part in content[1:]:
+        for part in content:
             if not isinstance(part, dict):
                 continue
             ptype = part.get("type")
@@ -169,7 +182,9 @@ def _history_dict_text(content: dict, *, image_urls: bool) -> str:
     if kind in _HISTORY_AUDIO_KINDS:
         return "[audio]"
     if kind in _HISTORY_DOCUMENT_KINDS:
-        name = content.get("filename") or content.get("title") or ""
+        raw_file = content.get("file") if kind in ("file", "input_file") else None
+        nested_file = raw_file if isinstance(raw_file, dict) else {}
+        name = content.get("filename") or content.get("title") or nested_file.get("filename") or ""
         clean = str(name).strip() if isinstance(name, str) else ""
         return f"[document: {clean}]" if clean else "[document]"
     if kind:
@@ -429,6 +444,8 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
     """``image_urls=False`` is the ``inline_images=false`` projection (#116511): image parts render ``[image]``
     so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment."""
     from agent.history_commentary import project_history_commentary
+    from session_rules.bot_chat_cron import cron_notice_view
+    from session_rules.typed_ask import typed_ask_view
     from session_rules.turns import withheld_prompt_text
     from tui_gateway.display_bounds import bounded_display_metadata, bounded_display_text
 
@@ -440,6 +457,8 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
         m = project_compaction_message_for_display(m)
         if m is None:
             continue
+        # An image turn's injected context, and a cron report's wrapper, ride in the content for the model.
+        m = typed_ask_view(m) or cron_notice_view(m) or m
         role = m.get("role")
         if role not in _HISTORY_ROLES:
             continue

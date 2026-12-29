@@ -6,7 +6,7 @@ Inbound chat audio and video attachments are routed by upstream ``_route_inbound
 from __future__ import annotations
 
 import asyncio
-import inspect
+import hashlib
 import logging
 import mimetypes
 import os
@@ -25,6 +25,8 @@ from agent.native_media_refs import (
 )
 from hermes_cli import config as _hermes_config
 from hermes_cli.config_backend import ConfigBackendUnavailable
+from persistence.core.errors import PersistenceError
+from terminal_backends.credential_files import to_agent_visible_cache_path
 from tools.media_io import (
     MAX_NATIVE_MEDIA_RAW_BYTES,
     MAX_NATIVE_MEDIA_TURN_RAW_BYTES,
@@ -56,18 +58,7 @@ def has_native_pdf_candidates(event: Any) -> bool:
 
 def _resolve_runtime_readonly(runner: Any, *, source: Any, session_key: str) -> tuple[str, dict[str, Any]]:
     """Invoke ``runner._resolve_session_agent_runtime`` without mutating runner-wide fallback notice slots."""
-    fn = runner._resolve_session_agent_runtime
-    try:
-        params = inspect.signature(fn).parameters
-        accepts_record_notice = (
-            "record_notice" in params
-            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        )
-    except (TypeError, ValueError):
-        accepts_record_notice = False
-    if accepts_record_notice:
-        return fn(source=source, session_key=session_key, record_notice=False)
-    return fn(source=source, session_key=session_key)
+    return runner._resolve_session_agent_runtime(source=source, session_key=session_key, record_notice=False)
 
 
 class _TurnMediaBudget:
@@ -110,7 +101,13 @@ def _queue_inbound_pdfs(
         if raw_pdf is None or not is_safe_native_pdf_bytes(raw_pdf):
             continue
         display, _ = runner._inbound_attachment_display_name(path, names.get(path, ""))
-        queued.append({"kind": "document", "path": path, "mime_type": "application/pdf", "filename": display})
+        queued.append({
+            "kind": "document",
+            "path": path,
+            "mime_type": "application/pdf",
+            "filename": display,
+            "_verified_sha256": hashlib.sha256(raw_pdf).hexdigest(),
+        })
         native_pdf_paths.add(path)
         budget.consume(len(raw_pdf))
     return native_pdf_paths
@@ -163,7 +160,10 @@ def prepare_inbound_native_pdfs(
                 requested_provider=requested_provider, allow_network=False, base_url=base_url, api_mode=api_mode,
             ) == "native"
         )
-    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ConfigBackendUnavailable) as exc:
+    except (
+        AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError,
+        ConfigBackendUnavailable, PersistenceError,
+    ) as exc:
         logger.debug("gateway native PDF capability probe failed: %s", exc)
         return set(), []
 
@@ -201,7 +201,10 @@ def queue_local_file_ref_native_media(
         requested_provider = str(rt.get("requested_provider") or provider).strip()
         api_mode = str(rt.get("api_mode") or "").strip()
         cfg = _hermes_config.load_config()
-    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ConfigBackendUnavailable) as exc:
+    except (
+        AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError,
+        ConfigBackendUnavailable, PersistenceError,
+    ) as exc:
         logger.debug("gateway local @file: native media capability probe failed: %s", exc)
         return [], set()
 
@@ -223,12 +226,6 @@ def materialize_native_media_parts_with_skipped(
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Build outbound ``audio``/``video_url``/``document`` content parts from queued gateway records."""
     return materialize_native_media_records(items)
-
-
-def materialize_native_media_parts(items: list[dict[str, str]]) -> list[dict[str, Any]]:
-    """Build outbound ``audio``/``video_url``/``document`` content parts from queued gateway attachment records."""
-    parts, _ = materialize_native_media_parts_with_skipped(items)
-    return parts
 
 
 class GatewayInboundNativeMediaMixin:
@@ -273,7 +270,23 @@ class GatewayInboundNativeMediaMixin:
             max_total_bytes=remaining_bytes,
         )
         if queued:
-            self._session_state(session_key).persistent.native_media_attachments = [*existing, *queued]
+            persistent = self._session_state(session_key).persistent
+            current = list(persistent.native_media_attachments or [])
+            seen_keys = {
+                (it.get("kind"), it.get("path") or it.get("url"))
+                for it in current
+                if isinstance(it, dict) and (it.get("path") or it.get("url"))
+            }
+            for item in queued:
+                key = (item.get("kind"), item.get("path") or item.get("url"))
+                if key[1]:
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                elif item in current:
+                    continue
+                current.append(item)
+            persistent.native_media_attachments = current
         return pdfs
 
     def _decide_media_input_modes(self, *, source=None, session_key: Optional[str] = None) -> tuple[str, str]:
@@ -293,13 +306,12 @@ class GatewayInboundNativeMediaMixin:
 
     async def _route_inbound_native_media(
         self, source, session_key: str, audio_file_paths: list[str], video_paths: list[str],
-        *, settle_video: bool = True,
     ) -> tuple[list[str], list[str]]:
         """Buffer the clips the model takes natively; returns the ``(audio, video)`` paths that still
         need a path note. The decision does blocking catalog I/O, so it runs off the event loop."""
         if not audio_file_paths and not video_paths:
             return audio_file_paths, video_paths
-        if settle_video and video_paths:  # a client's video/* MIME comes from the extension; the streams decide (ffprobe: off-loop)
+        if video_paths:  # a client's video/* MIME comes from the extension; the streams decide (ffprobe: off-loop)
             audio_file_paths, video_paths = await asyncio.to_thread(_settle_video_kind, audio_file_paths, video_paths)
         audio_mode, video_mode = await asyncio.to_thread(
             self._decide_media_input_modes, source=source, session_key=session_key)
@@ -349,6 +361,33 @@ def consume_native_media(runner, session_key: str) -> dict[str, Any]:
     if media and persistent is not None:
         persistent.native_media = {}
     return media
+
+
+def consume_native_media_attachments(runner: Any, session_key: str | None) -> list[dict[str, str]]:
+    """Take (and clear) buffered native audio/video/document records, tolerating minimal test runners."""
+    consume = getattr(runner, "_consume_pending_native_media_attachments", None)
+    if callable(consume):
+        return list(consume(session_key) or [])
+    if not session_key:
+        return []
+    peek = getattr(runner, "_peek_session_state", None)
+    state = peek(session_key) if callable(peek) else None
+    persistent = getattr(state, "persistent", None)
+    items = list(getattr(persistent, "native_media_attachments", None) or [])
+    if items and persistent is not None:
+        persistent.native_media_attachments = []
+    return items
+
+
+def _agent_visible_media_location(path_or_url: str) -> str:
+    """Return an agent-visible path/URL for fallback notes, hiding host-only paths in sandboxes."""
+    raw = str(path_or_url or "").strip()
+    if not raw:
+        return "unavailable in this sandbox"
+    if raw.startswith(("http://", "https://")):
+        return raw
+    visible = to_agent_visible_cache_path(raw, host_spill=os.path.isabs(raw))
+    return visible or "unavailable in this sandbox"
 
 
 def native_media_run_content(turn, message: Any, image_paths: list[str], media: dict[str, Any]):
@@ -426,3 +465,133 @@ def prepend_inbound_document_notes(cls: Any, event: Any, message_text: str, *, s
         context_note = _build_document_context_note(display_name, agent_path, mtype, content_inlined=inline_flag is True)
         message_text = f"{context_note}\n\n{message_text}"
     return message_text
+
+
+def _merge_native_media_into_av(
+    runner: Any, ctx: Any, turn_message: str, native_media: list, media: dict,
+) -> tuple[str, list, dict]:
+    """Split local audio/video refs into upstream's media bundle when the active route accepts them."""
+    from agent.native_media_refs import split_local_av_records
+    decide_modes = getattr(runner, "_decide_media_input_modes", None)
+    audio_mode, video_mode = "text", "text"
+    if callable(decide_modes):
+        try:
+            modes = decide_modes(source=getattr(ctx, "source", None), session_key=ctx.session_key)
+            if isinstance(modes, tuple) and len(modes) == 2:
+                audio_mode, video_mode = modes
+        except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            logger.debug("Falling back to text audio/video mode during native media merge", exc_info=True)
+    ref_audio, ref_video, remaining_media = split_local_av_records(
+        native_media,
+        delegate_audio=(audio_mode == "native"),
+        delegate_video=(video_mode == "native"),
+    )
+    reclassified_audio: list[str] = []
+    if ref_video:
+        before_audio = len(ref_audio)
+        ref_audio, ref_video = _settle_video_kind(ref_audio, ref_video)
+        if audio_mode != "native" and len(ref_audio) > before_audio:
+            reclassified_audio = ref_audio[before_audio:]
+            ref_audio = ref_audio[:before_audio]
+    if reclassified_audio:
+        reclass_notes = "\n".join(
+            f"[Attached audio: {os.path.basename(p)} ({_agent_visible_media_location(p)})]"
+            for p in reclassified_audio
+        )
+        turn_message = f"{reclass_notes}\n\n{turn_message}" if str(turn_message or "").strip() else reclass_notes
+    if ref_audio or ref_video:
+        video_audio = bool(media["video_audio"]) if "video_audio" in media else (audio_mode == "native")
+        media = {
+            "audio": [*(media.get("audio") or ()), *ref_audio],
+            "video": [*(media.get("video") or ()), *ref_video],
+            "video_audio": video_audio,
+        }
+    return turn_message, remaining_media, media
+
+
+def _append_native_media_parts(
+    parts: list[dict], fallback_message: Any, native_media: list,
+) -> tuple[list[dict], Any]:
+    """Materialize non-delegated native media records into content parts and fallback notes."""
+    media_parts, skipped_media = materialize_native_media_parts_with_skipped(native_media)
+    if skipped_media:
+        skipped_paths = [str(item.get("path") or item.get("url") or "") for item in skipped_media]
+        logger.warning("Native media attachment: skipped %d unreadable/invalid path(s)", len(skipped_media))
+        logger.debug("Native media attachment skipped target(s): %s", skipped_paths)
+        fallback_notes = "\n".join(
+            f"[Attached {item.get('kind') or 'media'}: "
+            f"{item.get('filename') or os.path.basename(str(item.get('path') or ''))} "
+            f"({_agent_visible_media_location(str(item.get('path') or item.get('url') or ''))})]"
+            for item in skipped_media
+        )
+        fallback_message = f"{fallback_notes}\n\n{fallback_message}" if str(fallback_message or "").strip() else fallback_notes
+        if parts:
+            from agent.media_input import VIDEO_GROUP_LABEL_PREFIX
+            first = parts[0] if isinstance(parts[0], dict) else None
+            if (
+                first is not None
+                and first.get("type") == "text"
+                and isinstance(first.get("text"), str)
+                and not first["text"].startswith(VIDEO_GROUP_LABEL_PREFIX)
+            ):
+                parts = [{**first, "text": f"{fallback_notes}\n\n{first['text']}"}, *parts[1:]]
+            else:
+                parts = [{"type": "text", "text": fallback_notes}, *parts]
+    if media_parts:
+        if not parts:
+            parts = ([{"type": "text", "text": str(fallback_message)}] if str(fallback_message or "").strip() else [])
+        from agent.native_media_refs import insert_parts_before_video_groups
+        parts = insert_parts_before_video_groups(parts, media_parts)
+    return parts, fallback_message
+
+
+def build_native_turn_message(turn_runner: Any) -> Any:
+    """Wrap the user turn as an OpenAI-style multimodal content list when buffered media exists.
+
+    Consume-and-clear so later turns on the same runner never re-attach stale media.
+    Falls back to plain text when nothing is readable.
+    """
+    ctx = turn_runner._ctx
+    runner = turn_runner._runner
+    from gateway.session_api_turn import api_execution
+    api = api_execution.get()
+    if api is not None and isinstance(api.get('content'), list):
+        runner._consume_pending_native_image_paths(ctx.session_key)
+        consume_native_media_attachments(runner, ctx.session_key)
+        consume_native_media(runner, ctx.session_key or "")
+        return api['content']
+    native_imgs = runner._consume_pending_native_image_paths(ctx.session_key)
+    native_media = consume_native_media_attachments(runner, ctx.session_key)
+    media = consume_native_media(runner, ctx.session_key or "")  # audio files / videos
+    turn_message = ctx.message
+    if native_media:
+        turn_message, native_media, media = _merge_native_media_into_av(
+            runner, ctx, str(turn_message or ""), native_media, media,
+        )
+    if media and not native_media:
+        return native_media_run_content(turn_runner, turn_message, native_imgs, media)
+    if not native_imgs and not native_media and not media:
+        return turn_message
+    parts: list[dict] = []
+    fallback_message = turn_message
+    if media:
+        base = native_media_run_content(turn_runner, turn_message, native_imgs, media)
+        if isinstance(base, list):
+            parts = list(base)
+        else:
+            fallback_message = base
+    elif native_imgs:
+        try:
+            from agent.image_routing import build_native_content_parts
+            img_parts, skipped = build_native_content_parts(turn_message, native_imgs)
+            if skipped:
+                logger.warning("Native image attachment: skipped %d unreadable path(s)", len(skipped))
+                logger.debug("Native image attachment skipped path(s): %s", skipped)
+            if any(p.get("type") == "image_url" for p in img_parts):
+                parts = img_parts
+        except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            logger.warning("Native image attachment failed (%s), falling back to text", type(exc).__name__)
+            logger.debug("Native image attachment failure detail: %s", exc)
+    if native_media:
+        parts, fallback_message = _append_native_media_parts(parts, fallback_message, native_media)
+    return parts or fallback_message

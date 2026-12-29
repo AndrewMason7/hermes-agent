@@ -67,9 +67,11 @@ export function SessionsSettings({ attachments, subpage }: SessionsSettingsProps
     )
   }
 
+  const showAttachments = Boolean(attachments) && (redesign || subpage === undefined)
+
   return (
     <ArchivedSessionsSettings
-      attachments={attachments}
+      attachments={showAttachments ? attachments : undefined}
       includeDefaultDirectory={redesign || subpage === undefined}
     />
   )

@@ -20,6 +20,7 @@ conversations hold anyway, so the overshoot costs only fingerprint structure.
 
 from __future__ import annotations
 
+import hashlib
 import sys
 import threading
 import time
@@ -63,11 +64,26 @@ class MemoPins(list):
 # Floats use repr; containers preserve order because str(shadow) depends on it.
 
 
+# Huge strings (e.g. inline base64 media payloads) are fingerprinted by (len, blake2b)
+# instead of being pinned raw in MemoPins, so >12 MiB media turns still hit the memo.
+_HUGE_STRING_THRESHOLD = 1_048_576
+_HASH_CHUNK_CHARS = 1_048_576
+
+
+def _huge_string_fingerprint(value: str) -> tuple[str, int, bytes]:
+    hasher = hashlib.blake2b(digest_size=32)
+    for offset in range(0, len(value), _HASH_CHUNK_CHARS):
+        hasher.update(value[offset:offset + _HASH_CHUNK_CHARS].encode("utf-8", "surrogatepass"))
+    return ("sh", len(value), hasher.digest())
+
+
 def message_fingerprint(value: Any, pins: list) -> Any:
     if value is None or value is True or value is False:
         return value
     t = type(value)
     if t is str:
+        if len(value) > _HUGE_STRING_THRESHOLD:
+            return _huge_string_fingerprint(value)
         pins.append(value)
         return ("s", value)
     if t is int or t is float:  # floats by repr: 0.0 == -0.0 (same hash) yet they render apart
@@ -195,9 +211,9 @@ def _b64_payload_len(part: dict[str, Any]) -> int:
     for val in candidates:
         if isinstance(val, str) and val:
             if val.startswith("data:"):
-                _, sep, rest = val.partition(",")
-                if sep:
-                    return len(rest)
+                comma = val.find(",")
+                if comma >= 0:
+                    return len(val) - comma - 1
             if val.startswith(("http://", "https://")):
                 return 0
             return len(val)
@@ -214,9 +230,14 @@ def estimate_non_image_media_tokens(msg: Any, *, include_audio: bool = True) -> 
     if not isinstance(msg, dict):
         return 0
     # Mirror ``_wire_message_shadow``: a non-empty string ``api_content`` sidecar on a user/assistant
-    # row replaces ``content`` on the wire, so media in ``content`` never reaches the provider.
+    # row without list parts replaces ``content`` on the wire, so media in ``content`` never reaches the provider.
     sidecar = msg.get("api_content")
-    if isinstance(sidecar, str) and bool(sidecar) and msg.get("role") in ("user", "assistant"):
+    if (
+        isinstance(sidecar, str)
+        and bool(sidecar)
+        and msg.get("role") in ("user", "assistant")
+        and not isinstance(msg.get("content"), list)
+    ):
         return 0
     part_lists: list[list[Any]] = []
     content = msg.get("content")
@@ -235,7 +256,11 @@ def estimate_non_image_media_tokens(msg: Any, *, include_audio: bool = True) -> 
             if ptype in _VIDEO_PART_TYPES:
                 raw_bytes = (_b64_payload_len(p) * 3) // 4
                 total += min(32_000, max(1_500, raw_bytes // 512))
-            elif ptype in _AUDIO_PART_TYPES and (include_audio or ptype == "audio_url"):
+            elif ptype in _AUDIO_PART_TYPES and (
+                include_audio
+                or ptype == "audio_url"
+                or (ptype == "audio" and not p.get("input_audio") and not p.get("audio_url"))
+            ):
                 raw_bytes = (_b64_payload_len(p) * 3) // 4
                 total += min(32_000, max(1_000, raw_bytes // 1024))
             elif ptype in _DOCUMENT_PART_TYPES:

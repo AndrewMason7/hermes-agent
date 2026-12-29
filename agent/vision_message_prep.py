@@ -8,6 +8,7 @@ import asyncio
 import base64
 import copy
 import contextlib
+import contextvars
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, List, Optional
 
+from agent.anthropic_endpoints import keeps_model_dots
 from agent.lazy_forward import forward_static as _forward_static
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from session_rules.turns import (
@@ -45,6 +47,14 @@ _DOCUMENT_OMITTED_NOTE = (
 _DATA_URL_SUFFIXES = {
     "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp", "image/jpeg": ".jpg", "image/jpg": ".jpg"
 }
+_ROUTE_PROBE_ERRORS = (
+    ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, ConfigBackendUnavailable,
+)
+# Per-call cache bound by _prepare_messages_for_non_vision_model so helper probes reuse one
+# load_config_readonly() snapshot and one _route_identity() tuple without breaking zero-arg overrides.
+_ACTIVE_PREP_CTX: contextvars.ContextVar[Optional[tuple[dict[str, Any], tuple[str, str, str, str, str]]]] = (
+    contextvars.ContextVar("_vision_prep_active_ctx", default=None)
+)
 
 
 def _is_image_part(part: Any) -> bool:
@@ -53,6 +63,38 @@ def _is_image_part(part: Any) -> bool:
 
 def _is_video_part(part: Any) -> bool:
     return isinstance(part, dict) and part.get("type") in _VIDEO_PART_TYPES
+
+
+def _scan_message_media_flags(api_messages: list) -> tuple[bool, bool, bool, bool, bool, bool, bool]:
+    """Single-pass scan returning user/all and tool-only presence flags for images, video, audio, and docs."""
+    has_images = has_videos = has_audio = has_docs = False
+    has_tool_videos = has_tool_audio = has_tool_docs = False
+    for m in api_messages:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if not isinstance(content, list):
+            continue
+        is_tool = m.get("role") == "tool"
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype in _IMAGE_PART_TYPES:
+                has_images = True
+            elif ptype in _VIDEO_PART_TYPES:
+                has_videos = True
+                if is_tool:
+                    has_tool_videos = True
+            elif ptype in _AUDIO_PART_TYPES:
+                has_audio = True
+                if is_tool:
+                    has_tool_audio = True
+            elif ptype in _DOCUMENT_PART_TYPES:
+                has_docs = True
+                if is_tool:
+                    has_tool_docs = True
+    return has_images, has_videos, has_audio, has_docs, has_tool_videos, has_tool_audio, has_tool_docs
 
 
 def _is_audio_part(part: Any) -> bool:
@@ -105,10 +147,30 @@ def _reset_computer_use_dedup(agent: Any, tool_name: str = "computer_use") -> No
 class VisionMessagePrepMixin:
     """Vision probes + image-part fallbacks for outgoing messages (see module docstring)."""
 
+    provider: str = ""
+    model: str = ""
+    base_url: str = ""
+    _base_url: str = ""
+    requested_provider: Optional[str] = None
+    api_mode: str = ""
+    _media_digests: Optional[Any] = None
+    _native_video_sent: bool = False
+    _video_refused_by: Optional[set[tuple[str, str, str]]] = None
+
     _anthropic_image_fallback_cache: dict[str, str]
 
     # Per-agent route-scoped cache of shrunk inline image data URLs (populated on 413/400 recovery).
     _shrunk_image_cache: Optional[Any] = None
+
+    def _route_identity(self) -> tuple[str, str, str, str, str]:
+        """Normalized ``(provider, model, base_url, requested_provider, api_mode)`` from declared fields."""
+        return (
+            (self.provider or "").strip(),
+            (self.model or "").strip(),
+            (self.base_url or "").strip(),
+            (self.requested_provider or "").strip(),
+            (self.api_mode or "").strip(),
+        )
 
     @staticmethod
     def _content_has_image_parts(content: Any) -> bool:
@@ -205,17 +267,28 @@ class VisionMessagePrepMixin:
         self._anthropic_image_fallback_cache[cache_key] = note
         return note
 
+    def _prep_cfg(self) -> Any:
+        active = _ACTIVE_PREP_CTX.get()
+        if active is not None:
+            return active[0]
+        from hermes_cli.config import load_config
+        return load_config()
+
+    def _prep_route(self) -> tuple[str, str, str, str, str]:
+        active = _ACTIVE_PREP_CTX.get()
+        if active is not None:
+            return active[1]
+        return self._route_identity()
+
     def _model_supports_vision(self) -> bool:
         """True if the active provider+model reports native vision (config override
         > models.dev; see ``image_routing._supports_vision_override``)."""
         try:
-            from hermes_cli.config import load_config
             from agent.image_routing import _lookup_supports_vision
-            provider = (getattr(self, "provider", "") or "").strip()
-            model = (getattr(self, "model", "") or "").strip()
-            requested_provider = (getattr(self, "requested_provider", "") or "").strip()
-            return _lookup_supports_vision(provider, model, load_config(), requested_provider=requested_provider) is True
-        except (ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, ConfigBackendUnavailable):
+            provider, model, _, requested_provider, _ = self._prep_route()
+            return _lookup_supports_vision(provider, model, self._prep_cfg(), requested_provider=requested_provider) is True
+        except _ROUTE_PROBE_ERRORS as exc:
+            logger.debug("vision capability probe failed, assuming unsupported: %s", exc)
             return False
 
     def _model_supports_video(self) -> bool:
@@ -223,14 +296,9 @@ class VisionMessagePrepMixin:
         (model/route capability, independent of ``agent.video_input_mode: auxiliary`` so user/historical
         videos aren't stripped from video-capable models)."""
         try:
-            from hermes_cli.config import load_config
             from agent.native_media_routing import _coerce_video_mode, _lookup_supports_video, supports_video_in_user_turns
-            provider = (getattr(self, "provider", "") or "").strip()
-            model = (getattr(self, "model", "") or "").strip()
-            base_url = (getattr(self, "base_url", "") or "").strip()
-            requested_provider = (getattr(self, "requested_provider", "") or "").strip()
-            api_mode = (getattr(self, "api_mode", "") or "").strip()
-            cfg = load_config()
+            provider, model, base_url, requested_provider, api_mode = self._prep_route()
+            cfg = self._prep_cfg()
             if not supports_video_in_user_turns(provider, model, cfg, base_url=base_url, api_mode=api_mode):
                 return False
             verdict = _lookup_supports_video(
@@ -240,7 +308,8 @@ class VisionMessagePrepMixin:
                 return verdict is True
             mode_cfg = _coerce_video_mode(((cfg or {}).get("agent") or {}).get("video_input_mode"))
             return mode_cfg == "native"
-        except (ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, ConfigBackendUnavailable):
+        except _ROUTE_PROBE_ERRORS as exc:
+            logger.debug("video capability probe failed, assuming unsupported: %s", exc)
             return False
 
     def _model_supports_native_video_bytes(self) -> bool:
@@ -248,9 +317,9 @@ class VisionMessagePrepMixin:
         (e.g. OpenRouter, Nous Portal, Qwen, MiMo, Kimi, GLM on ``chat_completions``)."""
         try:
             from agent.native_video import route_takes_video
-            from hermes_cli.config import load_config
-            return route_takes_video(self, load_config())
-        except (ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, ConfigBackendUnavailable):
+            return route_takes_video(self, self._prep_cfg())
+        except _ROUTE_PROBE_ERRORS as exc:
+            logger.debug("native video bytes probe failed, assuming unsupported: %s", exc)
             return False
 
     def _model_supports_video_in_tool_results(self) -> bool:
@@ -258,29 +327,21 @@ class VisionMessagePrepMixin:
         if not self._model_supports_video():
             return False
         try:
-            from hermes_cli.config import load_config
             from agent.native_media_routing import supports_video_in_tool_results
+            provider, model, base_url, _, api_mode = self._prep_route()
             return supports_video_in_tool_results(
-                (getattr(self, "provider", "") or "").strip(),
-                (getattr(self, "model", "") or "").strip(),
-                load_config(),
-                base_url=(getattr(self, "base_url", "") or "").strip(),
-                api_mode=(getattr(self, "api_mode", "") or "").strip(),
+                provider, model, self._prep_cfg(), base_url=base_url, api_mode=api_mode,
             )
-        except (ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, ConfigBackendUnavailable):
+        except _ROUTE_PROBE_ERRORS as exc:
+            logger.debug("tool-result video probe failed, assuming unsupported: %s", exc)
             return False
 
     def _model_supports_audio(self) -> bool:
         """True if the active provider+model+transport accepts Hermes native audio parts in user turns."""
         try:
-            from hermes_cli.config import load_config
             from agent.native_media_routing import _coerce_audio_mode, _lookup_supports_audio, supports_audio_in_user_turns
-            provider = (getattr(self, "provider", "") or "").strip()
-            model = (getattr(self, "model", "") or "").strip()
-            base_url = (getattr(self, "base_url", "") or "").strip()
-            requested_provider = (getattr(self, "requested_provider", "") or "").strip()
-            api_mode = (getattr(self, "api_mode", "") or "").strip()
-            cfg = load_config()
+            provider, model, base_url, requested_provider, api_mode = self._prep_route()
+            cfg = self._prep_cfg()
             if supports_audio_in_user_turns(provider, model, cfg, base_url=base_url, api_mode=api_mode):
                 verdict = _lookup_supports_audio(
                     provider, model, cfg, requested_provider=requested_provider, allow_network=False, base_url=base_url,
@@ -292,40 +353,32 @@ class VisionMessagePrepMixin:
             return decide_media_input_mode(
                 "audio", provider, model, cfg, requested_provider=requested_provider, api_mode=api_mode,
             ) == "native"
-        except (ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, ConfigBackendUnavailable):
+        except _ROUTE_PROBE_ERRORS as exc:
+            logger.debug("audio capability probe failed, assuming unsupported: %s", exc)
             return False
 
     def _model_supports_raw_gemini_audio(self) -> bool:
         """True when the active route accepts raw Gemini-shaped ``{"type": "audio", "mime_type", "data"}`` parts."""
         try:
-            from hermes_cli.config import load_config
             from agent.native_media_routing import supports_audio_in_user_turns
+            provider, model, base_url, _, api_mode = self._prep_route()
             return supports_audio_in_user_turns(
-                (getattr(self, "provider", "") or "").strip(),
-                (getattr(self, "model", "") or "").strip(),
-                load_config(),
-                base_url=(getattr(self, "base_url", "") or "").strip(),
-                api_mode=(getattr(self, "api_mode", "") or "").strip(),
+                provider, model, self._prep_cfg(), base_url=base_url, api_mode=api_mode,
             )
-        except (ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, ConfigBackendUnavailable):
+        except _ROUTE_PROBE_ERRORS as exc:
+            logger.debug("raw Gemini audio probe failed, assuming unsupported: %s", exc)
             return False
 
     def _model_supports_document(self) -> bool:
         """True if the active provider+model+transport accepts Hermes native document (PDF) parts in user turns."""
         try:
-            from hermes_cli.config import load_config
             from agent.native_media_routing import (
                 _coerce_pdf_mode,
-                _is_native_anthropic_pdf_route,
                 _lookup_supports_pdf,
                 supports_pdf_in_user_turns,
             )
-            provider = (getattr(self, "provider", "") or "").strip()
-            model = (getattr(self, "model", "") or "").strip()
-            base_url = (getattr(self, "base_url", "") or "").strip()
-            requested_provider = (getattr(self, "requested_provider", "") or "").strip()
-            api_mode = (getattr(self, "api_mode", "") or "").strip()
-            cfg = load_config()
+            provider, model, base_url, requested_provider, api_mode = self._prep_route()
+            cfg = self._prep_cfg()
             if not supports_pdf_in_user_turns(provider, model, cfg, base_url=base_url, api_mode=api_mode):
                 return False
             verdict = _lookup_supports_pdf(
@@ -334,10 +387,9 @@ class VisionMessagePrepMixin:
             )
             if verdict is not None:
                 return verdict is True
-            if _is_native_anthropic_pdf_route(provider, model, base_url=base_url, api_mode=api_mode):
-                return True
             return _coerce_pdf_mode(((cfg or {}).get("agent") or {}).get("pdf_input_mode")) == "native"
-        except (ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, ConfigBackendUnavailable):
+        except _ROUTE_PROBE_ERRORS as exc:
+            logger.debug("document capability probe failed, assuming unsupported: %s", exc)
             return False
 
     def _model_supports_audio_in_tool_results(self) -> bool:
@@ -345,16 +397,13 @@ class VisionMessagePrepMixin:
         if not self._model_supports_audio():
             return False
         try:
-            from hermes_cli.config import load_config
             from agent.native_media_routing import supports_audio_in_tool_results
+            provider, model, base_url, _, api_mode = self._prep_route()
             return supports_audio_in_tool_results(
-                (getattr(self, "provider", "") or "").strip(),
-                (getattr(self, "model", "") or "").strip(),
-                load_config(),
-                base_url=(getattr(self, "base_url", "") or "").strip(),
-                api_mode=(getattr(self, "api_mode", "") or "").strip(),
+                provider, model, self._prep_cfg(), base_url=base_url, api_mode=api_mode,
             )
-        except (ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, ConfigBackendUnavailable):
+        except _ROUTE_PROBE_ERRORS as exc:
+            logger.debug("tool-result audio probe failed, assuming unsupported: %s", exc)
             return False
 
     def _model_supports_document_in_tool_results(self) -> bool:
@@ -362,16 +411,13 @@ class VisionMessagePrepMixin:
         if not self._model_supports_document():
             return False
         try:
-            from hermes_cli.config import load_config
             from agent.native_media_routing import supports_pdf_in_tool_results
+            provider, model, base_url, _, api_mode = self._prep_route()
             return supports_pdf_in_tool_results(
-                (getattr(self, "provider", "") or "").strip(),
-                (getattr(self, "model", "") or "").strip(),
-                load_config(),
-                base_url=(getattr(self, "base_url", "") or "").strip(),
-                api_mode=(getattr(self, "api_mode", "") or "").strip(),
+                provider, model, self._prep_cfg(), base_url=base_url, api_mode=api_mode,
             )
-        except (ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, ConfigBackendUnavailable):
+        except _ROUTE_PROBE_ERRORS as exc:
+            logger.debug("tool-result document probe failed, assuming unsupported: %s", exc)
             return False
 
     def _provider_supports_vision_tool_messages(self) -> bool:
@@ -379,12 +425,10 @@ class VisionMessagePrepMixin:
         multimodal user messages but 400 on list-type tool content; profile ``supports_vision_tool_messages``)."""
         try:
             from providers import routed_model_rejects_vision_tool_messages
-            return not routed_model_rejects_vision_tool_messages(
-                (getattr(self, "provider", "") or "").strip(),
-                (getattr(self, "model", "") or "").strip(),
-            )
-        except Exception:
-            pass
+            provider, model, _, _, _ = self._prep_route()
+            return not routed_model_rejects_vision_tool_messages(provider, model)
+        except _ROUTE_PROBE_ERRORS as exc:
+            logger.debug("vision tool-message support probe failed, assuming compatible: %s", exc)
         return True  # default: assume compatible
 
     def _preprocess_anthropic_content(self, content: Any, role: str) -> Any:
@@ -425,6 +469,40 @@ class VisionMessagePrepMixin:
     def _content_has_document_parts(content: Any) -> bool:
         return isinstance(content, list) and any(_is_document_part(part) for part in content)
 
+    def _repair_audio_route_output(
+        self,
+        api_messages: list,
+        pre_part_cache_controls: dict[int, dict],
+        pre_tool_audio_idxs: set[int],
+    ) -> list:
+        """Preserve cache_control breakpoints and flatten stripped tool audio lists."""
+        mutated = False
+        for idx, cc in pre_part_cache_controls.items():
+            if idx < len(api_messages) and isinstance(api_messages[idx], dict):
+                c = api_messages[idx].get("content")
+                if isinstance(c, list) and c and isinstance(c[-1], dict) and "cache_control" not in c[-1]:
+                    if not mutated:
+                        api_messages, mutated = list(api_messages), True
+                    new_c = list(c)
+                    new_c[-1] = {**new_c[-1], "cache_control": dict(cc)}
+                    api_messages[idx] = {**api_messages[idx], "content": new_c}
+        for idx in pre_tool_audio_idxs:
+            if idx < len(api_messages) and isinstance(api_messages[idx], dict):
+                msg = api_messages[idx]
+                c = msg.get("content")
+                if (
+                    isinstance(c, list)
+                    and not self._content_has_media_parts(c)
+                    and not any(isinstance(p, dict) and "cache_control" in p for p in c)
+                ):
+                    if not mutated:
+                        api_messages, mutated = list(api_messages), True
+                    api_messages[idx] = {
+                        **msg,
+                        "content": "\n\n".join(_salvage_text_parts(c, any_dict_text=False)) or _AUDIO_OMITTED_NOTE,
+                    }
+        return api_messages
+
     def _prepare_messages_for_non_vision_model(self, api_messages: list) -> list:
         """Replace unsupported native media parts on the outbound copy when the active model lacks support;
         capable models pass through unchanged (canonical history is never mutated).
@@ -442,77 +520,49 @@ class VisionMessagePrepMixin:
             and isinstance(m["content"][-1], dict)
             and isinstance(cc := m["content"][-1].get("cache_control"), dict)
         }
-        api_messages = self._prepare_audio_for_route(api_messages)
-        if pre_part_cache_controls:
-            repaired_cc = False
-            for idx, cc in pre_part_cache_controls.items():
-                if idx < len(api_messages) and isinstance(api_messages[idx], dict):
-                    c = api_messages[idx].get("content")
-                    if isinstance(c, list) and c and isinstance(c[-1], dict) and "cache_control" not in c[-1]:
-                        if not repaired_cc:
-                            api_messages = list(api_messages)
-                            repaired_cc = True
-                        new_c = list(c)
-                        new_c[-1] = {**new_c[-1], "cache_control": dict(cc)}
-                        api_messages[idx] = {**api_messages[idx], "content": new_c}
-        if pre_tool_audio_idxs:
-            flattened_tool = False
-            for idx in pre_tool_audio_idxs:
-                if idx < len(api_messages) and isinstance(api_messages[idx], dict):
-                    msg = api_messages[idx]
-                    c = msg.get("content")
-                    if (
-                        isinstance(c, list)
-                        and not self._content_has_media_parts(c)
-                        and not any(isinstance(p, dict) and "cache_control" in p for p in c)
-                    ):
-                        if not flattened_tool:
-                            api_messages = list(api_messages)
-                            flattened_tool = True
-                        api_messages[idx] = {
-                            **msg,
-                            "content": "\n\n".join(_salvage_text_parts(c, any_dict_text=False)) or _AUDIO_OMITTED_NOTE,
-                        }
-        has_images = any(isinstance(m, dict) and self._content_has_image_parts(m.get("content")) for m in api_messages)
-        has_videos = any(isinstance(m, dict) and self._content_has_video_parts(m.get("content")) for m in api_messages)
-        has_audio = any(isinstance(m, dict) and self._content_has_audio_parts(m.get("content")) for m in api_messages)
-        has_docs = any(isinstance(m, dict) and self._content_has_document_parts(m.get("content")) for m in api_messages)
-        has_tool_videos = has_videos and any(
-            isinstance(m, dict) and m.get("role") == "tool" and self._content_has_video_parts(m.get("content"))
-            for m in api_messages
-        )
-        has_tool_audio = has_audio and any(
-            isinstance(m, dict) and m.get("role") == "tool" and self._content_has_audio_parts(m.get("content"))
-            for m in api_messages
-        )
-        has_tool_docs = has_docs and any(
-            isinstance(m, dict) and m.get("role") == "tool" and self._content_has_document_parts(m.get("content"))
-            for m in api_messages
-        )
+        try:
+            from hermes_cli.config import load_config_readonly
+            cfg = load_config_readonly()
+        except _ROUTE_PROBE_ERRORS as exc:
+            logger.debug("vision_message_prep: load_config_readonly failed, using empty config: %s", exc)
+            cfg = {}
+        route = self._route_identity()
+        token = _ACTIVE_PREP_CTX.set((cfg, route))
+        try:
+            api_messages = self._prepare_audio_for_route(api_messages)
+            if pre_part_cache_controls or pre_tool_audio_idxs:
+                api_messages = self._repair_audio_route_output(
+                    api_messages, pre_part_cache_controls, pre_tool_audio_idxs
+                )
+            has_images, has_videos, has_audio, has_docs, has_tool_videos, has_tool_audio, has_tool_docs = (
+                _scan_message_media_flags(api_messages)
+            )
 
-        strip_images = has_images and not self._model_supports_vision()
-        supports_full_video = has_videos and self._model_supports_video()
-        supports_inline_video_only = has_videos and not supports_full_video and self._model_supports_native_video_bytes()
-        strip_videos_user = has_videos and not supports_full_video and not supports_inline_video_only
-        strip_remote_videos_user = supports_inline_video_only
-        strip_audio_user = has_audio and not self._model_supports_audio()
-        strip_raw_gemini_audio_user = has_audio and not strip_audio_user and not self._model_supports_raw_gemini_audio()
-        strip_docs_user = has_docs and not self._model_supports_document()
-        strip_videos_tool = has_tool_videos and (strip_videos_user or not self._model_supports_video_in_tool_results())
-        strip_audio_tool = has_tool_audio and (strip_audio_user or not self._model_supports_audio_in_tool_results())
-        strip_docs_tool = has_tool_docs and (strip_docs_user or not self._model_supports_document_in_tool_results())
-        if not (
-            strip_images
-            or strip_videos_user
-            or strip_remote_videos_user
-            or strip_audio_user
-            or strip_raw_gemini_audio_user
-            or strip_docs_user
-            or strip_videos_tool
-            or strip_audio_tool
-            or strip_docs_tool
-        ):
-            return api_messages
+            strip_images = has_images and not self._model_supports_vision()
+            supports_full_video = has_videos and self._model_supports_video()
+            supports_inline_video_only = has_videos and not supports_full_video and self._model_supports_native_video_bytes()
+            strip_videos_user = has_videos and not supports_full_video and not supports_inline_video_only
+            strip_remote_videos_user = supports_inline_video_only
+            strip_audio_user = has_audio and not self._model_supports_audio()
+            strip_raw_gemini_audio_user = has_audio and not strip_audio_user and not self._model_supports_raw_gemini_audio()
+            strip_docs_user = has_docs and not self._model_supports_document()
+            strip_videos_tool = has_tool_videos and (strip_videos_user or not self._model_supports_video_in_tool_results())
+            strip_audio_tool = has_tool_audio and (strip_audio_user or not self._model_supports_audio_in_tool_results())
+            strip_docs_tool = has_tool_docs and (strip_docs_user or not self._model_supports_document_in_tool_results())
+            if not (
+                strip_images
+                or strip_videos_user
+                or strip_remote_videos_user
+                or strip_audio_user
+                or strip_raw_gemini_audio_user
+                or strip_docs_user
+                or strip_videos_tool
+                or strip_audio_tool
+                or strip_docs_tool
+            ):
+                return api_messages
+        finally:
+            _ACTIVE_PREP_CTX.reset(token)
 
         def _is_non_data_video_part(part: Any) -> bool:
             if not _is_video_part(part):
@@ -572,9 +622,23 @@ class VisionMessagePrepMixin:
                         new_content = replaced
                     changed = True
             if strip_images and self._content_has_image_parts(new_content):
+                saved_cc = (
+                    next(
+                        (
+                            dict(p["cache_control"])
+                            for p in reversed(new_content)
+                            if isinstance(p, dict) and isinstance(p.get("cache_control"), dict)
+                        ),
+                        None,
+                    )
+                    if isinstance(new_content, list)
+                    else None
+                )
                 new_content = self._preprocess_anthropic_content(
                     new_content, str(msg.get("role", "user") or "user")
                 )
+                if saved_cc is not None and isinstance(new_content, str):
+                    new_content = [{"type": "text", "text": new_content, "cache_control": saved_cc}]
                 changed = True
             if changed:
                 transformed[idx] = {**msg, "content": new_content}
@@ -593,34 +657,42 @@ class VisionMessagePrepMixin:
         )
         if not has_audio_or_video(api_messages):
             self._native_video_sent = False
+            self._media_digests = None
             return api_messages
         if self._model_supports_audio():
-            from agent.media_input import decide_media_input_mode
+            from agent.media_input import MediaDigests, decide_media_input_mode
+            from agent.native_media_routing import decide_video_input_mode
             from agent.native_video import attach_native_videos
-            from hermes_cli.config import load_config
 
             try:
-                cfg = load_config()
-                provider = (getattr(self, "provider", "") or "").strip()
-                model = (getattr(self, "model", "") or "").strip()
-                req_provider = (getattr(self, "requested_provider", "") or "").strip()
-                api_mode = (getattr(self, "api_mode", "") or "").strip()
-                if decide_media_input_mode(
+                cfg = self._prep_cfg()
+                provider, model, base_url, req_provider, api_mode = self._prep_route()
+                audio_mode = decide_media_input_mode(
                     "audio", provider, model, cfg, requested_provider=req_provider, api_mode=api_mode,
-                ) != "native":
+                )
+                video_mode = decide_media_input_mode(
+                    "video", provider, model, cfg, requested_provider=req_provider,
+                )
+                if audio_mode != "native" or video_mode != "native":
                     self._native_video_sent = False
-                    if decide_media_input_mode(
-                        "video", provider, model, cfg, requested_provider=req_provider,
+                    digests = self._media_digests
+                    if not isinstance(digests, MediaDigests):
+                        digests = self._media_digests = MediaDigests()
+                    digests.next_request()
+                    if video_mode != "native" and decide_video_input_mode(
+                        provider, model, cfg, requested_provider=req_provider,
+                        allow_network=False, base_url=base_url, api_mode=api_mode,
                     ) != "native":
                         api_messages, _ = collapse_video_groups(api_messages, "this model does not take video input")
                     else:
-                        api_messages = attach_native_videos(self, api_messages, cfg)
+                        api_messages = attach_native_videos(self, api_messages, cfg, digests)
                     return retire_outbound_audio(
                         api_messages,
                         outbound_retired_audio_keys(self),
                         budget_seconds=outbound_audio_budget_seconds(self),
+                        digests=digests,
                     )[0]
-            except Exception:
+            except _ROUTE_PROBE_ERRORS:
                 self._native_video_sent = False
                 logger.warning("audio route preparation failed; sending messages unchanged", exc_info=True)
                 return api_messages
@@ -734,35 +806,8 @@ class VisionMessagePrepMixin:
         return changed
 
     def _anthropic_preserve_dots(self) -> bool:
-        """True for anthropic-compatible endpoints that keep dots in model names (DashScope, MiniMax, Xiaomi
-        MiMo, OpenCode Go/Zen, ZAI/Zhipu; Bedrock's dotted inference-profile IDs 400 on the hyphenated form).
-
-        Alibaba/DashScope keeps dots (e.g. qwen3.5-plus). OpenCode Go/Zen keeps dots for non-Claude models
-        (e.g. minimax-m2.5-free). ``global.anthropic.claude-opus-4-7``,
-        ``us.anthropic.claude-sonnet-4-5-20250929-v1:0``) and rejects the hyphenated form with ``HTTP 400
-        The provided model identifier is invalid``. Regression for #11976; mirrors the opencode-go fix for
-        #5211
-        """
-        if (getattr(self, "provider", "") or "").lower() in {
-            "alibaba", "minimax", "minimax-cn", "opencode-go", "opencode-zen", "zai", "bedrock", "xiaomi", "vertex",
-        }:
-            return True
-        base = (getattr(self, "base_url", "") or "").lower()
-        host = base_url_hostname(base)
-        return (
-            "dashscope" in host
-            or base_url_host_matches(base, "aliyuncs.com")
-            or "minimax" in host
-            or (base_url_host_matches(base, "opencode.ai") and "/zen/" in base)
-            or base_url_host_matches(base, "bigmodel.cn")
-            or base_url_host_matches(base, "xiaomimimo.com")
-            # Vertex AI OpenAI-compat endpoint — Gemini model ids keep dots
-            # (e.g. google/gemini-3.5-flash); the hyphenated form is wrong.
-            or base_url_host_matches(base, "aiplatform.googleapis.com")
-            # AWS Bedrock runtime endpoints — defense-in-depth when
-            # ``provider`` is unset but ``base_url`` still names Bedrock.
-            or host.startswith("bedrock-runtime.")
-        )
+        """Whether this route's Messages endpoint keeps dots in model names (:func:`keeps_model_dots`)."""
+        return keeps_model_dots(getattr(self, "provider", ""), getattr(self, "base_url", ""))
 
     def _is_qwen_portal(self) -> bool:
         """Return True when the base URL targets Qwen Portal."""

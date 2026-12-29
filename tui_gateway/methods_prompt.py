@@ -10,10 +10,11 @@ import contextlib
 if TYPE_CHECKING:
     _metadata_mirror: Any
     _stage_session_file_attachment: Any
+    _sanitize_attachment_name: Any
+    logger: Any
     _err: Any
     _ok: Any
 
-from agent.native_media_refs import stage_native_media_candidate
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from tui_gateway import user_device_sidecar
 
@@ -1155,42 +1156,70 @@ def _session_supports_native_pdf(session: dict) -> bool:
         from hermes_cli.config import load_config as _tui_load_config
         cfg = _tui_load_config()
         agent = session.get("agent")
-        if agent is not None:
+        raw_pending = session.get("pending_model_switch")
+        pending: dict[str, Any] = raw_pending if isinstance(raw_pending, dict) else {}
+        pending_model = str(pending.get("display_model") or pending.get("model") or "").strip()
+        pending_provider = str(pending.get("display_provider") or pending.get("provider") or "").strip()
+        if agent is not None and not pending_model and not pending_provider:
             provider = str(getattr(agent, "provider", "") or "").strip()
             model = str(getattr(agent, "model", "") or "").strip()
             base_url = str(getattr(agent, "base_url", "") or "").strip()
             requested_provider = str(getattr(agent, "requested_provider", "") or "").strip()
             api_mode = str(getattr(agent, "api_mode", "") or "").strip()
         else:
-            raw_pending = session.get("pending_model_switch")
-            pending: dict[str, Any] = raw_pending if isinstance(raw_pending, dict) else {}
             mirror = _metadata_mirror(session)
             raw_override = session.get("model_override")
             override: dict[str, Any] = raw_override if isinstance(raw_override, dict) else {}
             raw_model_cfg = cfg.get("model") if isinstance(cfg, dict) else None
             model_cfg: dict[str, Any] = raw_model_cfg if isinstance(raw_model_cfg, dict) else {}
+            agent_provider = str(getattr(agent, "provider", "") or "").strip() if agent is not None else ""
+            agent_model = str(getattr(agent, "model", "") or "").strip() if agent is not None else ""
+            provider_changed = bool(pending_provider and agent_provider and pending_provider != agent_provider)
             model = str(
-                pending.get("display_model") or pending.get("model")
+                pending_model
+                or agent_model
                 or mirror.get("model")
                 or override.get("model")
                 or model_cfg.get("default") or model_cfg.get("model")
                 or ""
             ).strip()
             provider = str(
-                pending.get("display_provider") or pending.get("provider")
+                pending_provider
+                or agent_provider
                 or mirror.get("provider")
                 or override.get("provider")
                 or model_cfg.get("provider")
                 or ""
             ).strip()
-            base_url = str(
-                pending.get("base_url") or mirror.get("base_url")
-                or override.get("base_url") or model_cfg.get("base_url") or ""
-            ).strip()
-            requested_provider = str(override.get("provider") or provider).strip()
-            api_mode = str(
-                pending.get("api_mode") or mirror.get("api_mode") or override.get("api_mode") or ""
-            ).strip()
+            if pending_model or pending_provider:
+                base_url = str(
+                    pending.get("base_url")
+                    or ("" if provider_changed else (getattr(agent, "base_url", "") if agent is not None else ""))
+                    or ""
+                ).strip()
+                requested_provider = str(
+                    pending.get("requested_provider")
+                    or pending_provider
+                    or ("" if provider_changed else (getattr(agent, "requested_provider", "") if agent is not None else ""))
+                    or provider
+                ).strip()
+                api_mode = str(
+                    pending.get("api_mode")
+                    or ("" if provider_changed else (getattr(agent, "api_mode", "") if agent is not None else ""))
+                    or ""
+                ).strip()
+            else:
+                base_url = str(
+                    pending.get("base_url") or mirror.get("base_url")
+                    or override.get("base_url") or model_cfg.get("base_url") or ""
+                ).strip()
+                requested_provider = str(
+                    pending.get("requested_provider")
+                    or override.get("provider") or provider
+                ).strip()
+                api_mode = str(
+                    pending.get("api_mode") or mirror.get("api_mode") or override.get("api_mode") or ""
+                ).strip()
         if not provider and not model:
             return False
         return (
@@ -1199,7 +1228,8 @@ def _session_supports_native_pdf(session: dict) -> bool:
                 provider, model, cfg, requested_provider=requested_provider, allow_network=False, base_url=base_url, api_mode=api_mode,
             ) == "native"
         )
-    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ConfigBackendUnavailable):
+    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ConfigBackendUnavailable) as exc:
+        logger.debug("pdf.attach: native PDF capability check failed; falling back to images: %s", exc)
         return False
 
 
@@ -1281,11 +1311,12 @@ def _(rid, params: dict) -> dict:
 def _(rid, params: dict) -> dict:
     """Attach a PDF natively as a document part when supported by the active model/route,
     or fall back to rendering each page to PNG (``pdftoppm``; 5028 if missing)."""
-    import base64 as _b64
+    import hashlib as _hashlib
     import shutil
     import subprocess
     import tempfile
-    from tools.media_io import MAX_NATIVE_MEDIA_RAW_BYTES, is_valid_pdf_bytes, read_file_bounded_nofollow
+    from agent.native_media_refs import MAX_NATIVE_ATTACHMENTS_PER_TURN, is_safe_native_pdf_bytes
+    from tools.media_io import MAX_NATIVE_MEDIA_RAW_BYTES, is_valid_pdf_bytes
     session, err = _sess_building(params, rid)
     if err:
         return err
@@ -1296,59 +1327,62 @@ def _(rid, params: dict) -> dict:
     explicit_page_range = params.get("first_page") is not None or params.get("last_page") is not None
     with tempfile.TemporaryDirectory(prefix="pdf_attach_") as td:
         td_path = Path(td)
-        pdf_path, display_name, err = _pdf_attach_source(rid, params, td_path, raw_path, raw_b64)
+        pdf_path, display_name, pdf_bytes, err = _pdf_attach_source(rid, params, td_path, raw_path, raw_b64)
         if err is not None:
             return err
-        if not explicit_page_range and _session_supports_native_pdf(session):
-            from agent.native_media_refs import MAX_NATIVE_ATTACHMENTS_PER_TURN, is_safe_native_pdf_bytes
+        if pdf_bytes is None or not is_valid_pdf_bytes(pdf_bytes):
+            return _err(rid, 4017, "payload is not a PDF (missing %PDF- magic bytes)")
+        if not is_safe_native_pdf_bytes(pdf_bytes):
+            return _err(
+                rid,
+                4017,
+                "PDF contains sensitive/redacted content or undecodable streams and cannot be attached natively or rendered as images; use file.attach / read_file instead",
+            )
+        if not explicit_page_range and len(pdf_bytes) <= MAX_NATIVE_MEDIA_RAW_BYTES and _session_supports_native_pdf(session):
             with session["history_lock"]:
                 if len(session.get("attached_documents", [])) >= MAX_NATIVE_ATTACHMENTS_PER_TURN:
-                    return _err(rid, 5028, f"Maximum {MAX_NATIVE_ATTACHMENTS_PER_TURN} PDF attachments per turn")
-            pdf_bytes = read_file_bounded_nofollow(str(pdf_path), max_bytes=MAX_NATIVE_MEDIA_RAW_BYTES)
-            if pdf_bytes is not None and is_valid_pdf_bytes(pdf_bytes):
-                if not is_safe_native_pdf_bytes(pdf_bytes):
-                    return _err(
-                        rid,
-                        4017,
-                        "PDF contains sensitive/redacted content or undecodable streams and cannot be attached natively or rendered as images; use file.attach / read_file instead",
-                    )
-                data_url = f"data:application/pdf;base64,{_b64.b64encode(pdf_bytes).decode('ascii')}"
-                try:
-                    stored_path, _ = _stage_session_file_attachment(
-                        session, raw_path="", data_url=data_url, name=display_name,
-                    )
-                except (OSError, ValueError, OverflowError, RuntimeError) as exc:
-                    return _err(rid, 5028, str(exc))
-                with session["history_lock"]:
-                    docs = session.setdefault("attached_documents", [])
-                    if len(docs) >= MAX_NATIVE_ATTACHMENTS_PER_TURN:
-                        try:
-                            import os as _os
-                            _os.unlink(stored_path)
-                        except OSError:
-                            pass
-                        return _err(rid, 5028, f"Maximum {MAX_NATIVE_ATTACHMENTS_PER_TURN} PDF attachments per turn")
-                    docs.append({
-                        "path": str(stored_path),
-                        "filename": display_name,
-                        "mime_type": "application/pdf",
-                    })
-                    total_count = len(session.get("attached_images", [])) + len(docs)
-                return _ok(rid, {
-                    "attached": True,
-                    "native_document": True,
+                    return _err(rid, 4018, f"Maximum {MAX_NATIVE_ATTACHMENTS_PER_TURN} PDF attachments per turn")
+            pdf_sha256 = _hashlib.sha256(pdf_bytes).hexdigest()
+            try:
+                stored_path, _ = _stage_session_file_attachment(
+                    session, raw_path="", data_url="", raw_bytes=pdf_bytes, name=display_name,
+                )
+            except (OSError, ValueError, OverflowError, RuntimeError) as exc:
+                return _err(rid, 5028, str(exc))
+            with session["history_lock"]:
+                docs = session.setdefault("attached_documents", [])
+                if len(docs) >= MAX_NATIVE_ATTACHMENTS_PER_TURN:
+                    try:
+                        import os as _os
+                        _os.unlink(stored_path)
+                    except OSError:
+                        pass
+                    return _err(rid, 4018, f"Maximum {MAX_NATIVE_ATTACHMENTS_PER_TURN} PDF attachments per turn")
+                docs.append({
                     "path": str(stored_path),
                     "filename": display_name,
-                    "pages_attached": 0,
-                    "pages": [],
-                    "count": total_count,
-                    "text": f"[User attached PDF natively: {display_name}]",
+                    "mime_type": "application/pdf",
+                    "sha256": pdf_sha256,
                 })
+                total_count = len(session.get("attached_images", [])) + len(docs)
+            return _ok(rid, {
+                "attached": True,
+                "native_document": True,
+                "path": str(stored_path),
+                "filename": display_name,
+                "pages_attached": 0,
+                "pages": [],
+                "count": total_count,
+                "text": f"[User attached PDF natively: {display_name}]",
+            })
         if shutil.which("pdftoppm") is None:
             return _err(rid, 5028, "pdftoppm not installed (poppler-utils package required)")
         first_page, last_page, err = _pdf_page_range(rid, params)
         if err is not None:
             return err
+        if pdf_path is None:
+            pdf_path = td_path / "input.pdf"
+            pdf_path.write_bytes(pdf_bytes)
         argv = [
             "pdftoppm", "-png", "-r", "150", "-f", str(first_page), "-l", str(last_page),
             str(pdf_path), str(td_path / "page")]
@@ -1400,6 +1434,7 @@ def _(rid, params: dict) -> dict:
         stored_path, uploaded = _stage_session_file_attachment(
             session, raw_path=raw, data_url=data_url, name=name)
         ref_path = _attachment_ref_path(session, stored_path)
+        from agent.native_media_refs import stage_native_media_candidate
         stage_native_media_candidate(session, ref_path, stored_path)
         return _ok(rid, {
             "attached": True, "name": stored_path.name, "path": str(stored_path),
@@ -1681,31 +1716,33 @@ def _queue_attached_media(session, media_path, kind: str, **extra) -> dict:
 
 
 def _pdf_attach_source(rid, params, td_path, raw_path, raw_b64):
-    """Materialize the PDF to render: ``(pdf_path, display_name, err)``."""
+    """Load the PDF bytes to validate/attach: ``(pdf_path, display_name, pdf_bytes, err)``."""
+    del td_path
     if raw_b64:
         pdf_bytes, err = _decode_attach_payload(
             rid, raw_b64, mime_prefix="application/pdf", max_bytes=_PDF_ATTACH_MAX_BYTES,
             label="PDF", empty_msg="decoded PDF is empty")
         if err is not None:
-            return None, None, err
-        if pdf_bytes[:5] != b"%PDF-":
-            return None, None, _err(rid, 4017, "payload is not a PDF (missing %PDF- magic bytes)")
-        pdf_path = td_path / "input.pdf"
-        pdf_path.write_bytes(pdf_bytes)
-        return pdf_path, str(params.get("filename", "") or "uploaded.pdf"), None
+            return None, None, None, err
+        display_name = _sanitize_attachment_name(str(params.get("filename", "") or "uploaded.pdf"))
+        return None, display_name, pdf_bytes, None
     try:
         from cli import _resolve_attachment_path
         resolved = _resolve_attachment_path(raw_path)
     except Exception:
         resolved = None
     if resolved is None or not (pdf := Path(resolved)).is_file():
-        return None, None, _err(rid, 4016, f"PDF not found: {raw_path}")
+        return None, None, None, _err(rid, 4016, f"PDF not found: {raw_path}")
     if pdf.suffix.lower() != ".pdf":
-        return None, None, _err(rid, 4016, f"not a PDF: {pdf.name}")
-    if pdf.stat().st_size > _PDF_ATTACH_MAX_BYTES:
+        return None, None, None, _err(rid, 4016, f"not a PDF: {pdf.name}")
+    from tools.media_io import read_file_bounded_nofollow_checked
+    pdf_bytes, status = read_file_bounded_nofollow_checked(str(pdf), max_bytes=_PDF_ATTACH_MAX_BYTES)
+    if status == "oversize":
         mb = _PDF_ATTACH_MAX_BYTES // (1024 * 1024)
-        return None, None, _err(rid, 4018, f"PDF too large; cap is {mb} MB")
-    return pdf, pdf.name, None
+        return None, None, None, _err(rid, 4018, f"PDF too large; cap is {mb} MB")
+    if status != "ok" or pdf_bytes is None:
+        return None, None, None, _err(rid, 4017, "PDF could not be read safely")
+    return pdf, _sanitize_attachment_name(pdf.name), pdf_bytes, None
 
 
 def _pdf_pages_note(session, pdf_path, display_name, attached_pages) -> str:

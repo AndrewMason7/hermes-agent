@@ -379,7 +379,7 @@ def test_pdf_attach_rejects_beyond_per_turn_cap(tmp_path: Path):
                 "params": {"session_id": sid, "content_base64": _TINY_PDF_B64, "filename": "extra.pdf"},
             })
         assert "error" in resp
-        assert resp["error"]["code"] == 5028
+        assert resp["error"]["code"] == 4018
         assert len(session["attached_documents"]) == MAX_NATIVE_ATTACHMENTS_PER_TURN
     finally:
         server._sessions.pop(sid, None)
@@ -450,7 +450,7 @@ def test_compute_host_forwards_staged_native_media_and_pdf_attach_security_edges
                 "jsonrpc": "2.0", "id": 102, "method": "pdf.attach",
                 "params": {"session_id": sid_race, "content_base64": _TINY_PDF_B64, "filename": "raced.pdf"},
             })
-        assert resp_race.get("error", {}).get("code") == 5028
+        assert resp_race.get("error", {}).get("code") == 4018
         assert not staged_file.exists()
     finally:
         server._sessions.pop(sid_race, None)
@@ -522,3 +522,208 @@ def test_compute_host_prunes_referenced_staged_native_media_only(tmp_path: Path)
     assert "a.pdf" not in session["staged_native_media"]
     assert session["staged_native_media"]["b.pdf"] == kept_entry
     assert session["staged_native_media"]["c.pdf"] == raced_new
+
+
+def test_route_turn_documents_fallback_preserves_video_index_zero_and_history_projection(tmp_path: Path):
+    """P1-10: Fallback PDF note merges into parts[0]['text'] instead of shifting [Video attached at: ...]
+    off index 0, preventing raw base64 video frame leaks during history projection."""
+    from agent.media_input import VIDEO_GROUP_LABEL_PREFIX
+    from tui_gateway.session_history import _user_media_display_text
+
+    missing_pdf = tmp_path / "gone.pdf"
+    mp4 = tmp_path / "clip.mp4"
+    mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00")
+    video_run = [
+        {"type": "text", "text": f"Check clip\n\n[Video attached at: {mp4} | 3.0s]"},
+        {"type": "text", "text": f"{VIDEO_GROUP_LABEL_PREFIX}{mp4} | 2 frames in order]"},
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}},
+    ]
+    gemini_agent = SimpleNamespace(provider="gemini", model="gemini-4-neon", base_url="", requested_provider="gemini")
+    with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}):
+        out = server._route_turn_documents(
+            gemini_agent,
+            video_run,
+            [{"path": str(missing_pdf), "filename": "gone.pdf", "mime_type": "application/pdf"}],
+        )
+    assert isinstance(out, list)
+    assert len(out) == 3
+    assert out[0]["type"] == "text"
+    assert "gone.pdf" in out[0]["text"]
+    assert f"[Video attached at: {mp4} | 3.0s]" in out[0]["text"]
+    assert out[1]["text"].startswith(VIDEO_GROUP_LABEL_PREFIX)
+    projected = _user_media_display_text(out)
+    assert projected is not None
+    assert "data:image/jpeg;base64," not in projected
+    assert f"[Video attached at: {mp4} | 3.0s]" in projected
+
+
+def test_session_supports_native_pdf_honors_pending_model_switch_with_built_agent(tmp_path: Path):
+    """P2-8: _session_supports_native_pdf honors pending_model_switch even when agent is already built,
+    and checks pending provider before stale model_override provider when agent is None."""
+    sess_built = _make_session(tmp_path, "s-pend-built", provider="anthropic", model="claude-sonnet-4-5")
+    sess_built["agent"].api_mode = "anthropic_messages"
+    sess_built["pending_model_switch"] = {"display_provider": "deepseek", "display_model": "deepseek-chat"}
+
+    sess_lazy = _make_session(tmp_path, "s-pend-lazy", provider="deepseek", model="deepseek-chat")
+    sess_lazy["agent"] = None
+    sess_lazy["model_override"] = {"provider": "deepseek", "model": "deepseek-chat"}
+    sess_lazy["pending_model_switch"] = {"display_provider": "gemini", "display_model": "gemini-2.5-pro"}
+
+    with patch("hermes_cli.config.load_config", return_value={}):
+        assert server._session_supports_native_pdf(sess_built) is False
+        assert server._session_supports_native_pdf(sess_lazy) is True
+
+
+def test_pdf_attach_accepts_pdf_15_xref_predictor_12_stream(tmp_path: Path, monkeypatch):
+    """P0-5: Ordinary PDF 1.5+ files with /Type /XRef /Filter /FlateDecode /DecodeParms << /Columns 4 /Predictor 12 >>
+    attach natively without triggering a false-positive 4017 error."""
+    import zlib
+
+    # Minimal valid PDF 1.5 with compressed XRef stream using PNG-Up Predictor 12 (no secrets)
+    xref_raw = b"\x02\x01\x00\x00\x00"  # PNG Up filter row (Columns=4 -> 5 bytes per row)
+    xref_compressed = zlib.compress(xref_raw)
+    pdf_15 = (
+        b"%PDF-1.5\n"
+        b"1 0 obj << /Type /Catalog >> endobj\n"
+        b"2 0 obj << /Type /XRef /Filter /FlateDecode /DecodeParms << /Columns 4 /Predictor 12 >> "
+        b"/Length " + str(len(xref_compressed)).encode("ascii") + b" >>\nstream\n"
+        + xref_compressed + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    pdf_15_b64 = base64.b64encode(pdf_15).decode("ascii")
+
+    sid = "pdf-15-xref-ok"
+    session = _make_session(tmp_path, sid, provider="gemini", model="gemini-4-neon")
+    server._sessions[sid] = session
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    try:
+        with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}):
+            resp = server.handle_request({
+                "jsonrpc": "2.0",
+                "id": 150,
+                "method": "pdf.attach",
+                "params": {"session_id": sid, "content_base64": pdf_15_b64, "filename": "chrome-print.pdf"},
+            })
+        assert "result" in resp, resp
+        assert resp["result"]["native_document"] is True
+        assert resp["result"]["filename"] == "chrome-print.pdf"
+    finally:
+        server._sessions.pop(sid, None)
+
+
+def test_pdf_attach_unconditional_redaction_gate_long_handler_and_single_scan(tmp_path: Path, monkeypatch):
+    """E2.4+H1.2, E3.4+H4.2, H3.4, E2.5, H3.5:
+    - first_page, 16 MiB secret PDF, and non-native model all fail closed with 4017 without running pdftoppm.
+    - pdf.attach is in _LONG_HANDLERS and records sha256 so _route_turn_documents skips the 2nd scan.
+    - _route_turn_documents sanitizes filenames and masks raw paths in fallback notes.
+    - session_history._history_dict_text extracts nested file.filename."""
+    import hashlib
+    from tui_gateway.session_history import _history_dict_text
+
+    assert "pdf.attach" in server._LONG_HANDLERS
+
+    secret_small = b"%PDF-1.4\n(ghp_A1b2C3d4E5f6G7h8I9j0) Tj\n%%EOF\n"
+    secret_small_b64 = base64.b64encode(secret_small).decode("ascii")
+    # 16 MiB secret PDF (> 15 MiB native cap, <= 50 MiB attach cap)
+    secret_16mb = tmp_path / "big_secret.pdf"
+    secret_16mb.write_bytes(b"%PDF-1.4\n(AKIAIOSFODNN7EXAMPLE)\n" + (b"%" * (16 * 1024 * 1024)) + b"\n%%EOF\n")
+
+    fake_cli = types.ModuleType("cli")
+    fake_cli._IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+    fake_cli._resolve_attachment_path = lambda p: Path(p)
+    monkeypatch.setitem(sys.modules, "cli", fake_cli)
+    monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/pdftoppm")
+
+    with patch("subprocess.run", side_effect=AssertionError("pdftoppm must not run on secret PDF")):
+        # 1. Explicit first_page on native Gemini model
+        s1 = _make_session(tmp_path, "s-sec-fp", provider="gemini", model="gemini-4-neon")
+        server._sessions["s-sec-fp"] = s1
+        try:
+            with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}):
+                r1 = server.handle_request({
+                    "id": "fp1", "method": "pdf.attach",
+                    "params": {"session_id": "s-sec-fp", "content_base64": secret_small_b64, "first_page": 1},
+                })
+            assert r1.get("error", {}).get("code") == 4017
+        finally:
+            server._sessions.pop("s-sec-fp", None)
+
+        # 2. 16 MiB secret PDF via path on native Gemini model
+        s2 = _make_session(tmp_path, "s-sec-16mb", provider="gemini", model="gemini-4-neon")
+        server._sessions["s-sec-16mb"] = s2
+        try:
+            with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}):
+                r2 = server.handle_request({
+                    "id": "big1", "method": "pdf.attach",
+                    "params": {"session_id": "s-sec-16mb", "path": str(secret_16mb)},
+                })
+            assert r2.get("error", {}).get("code") == 4017
+        finally:
+            server._sessions.pop("s-sec-16mb", None)
+
+        # 3. Non-native openai/gpt-4o route
+        s3 = _make_session(tmp_path, "s-sec-nonnative", provider="openai", model="gpt-4o")
+        server._sessions["s-sec-nonnative"] = s3
+        try:
+            with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "text"}}):
+                r3 = server.handle_request({
+                    "id": "nn1", "method": "pdf.attach",
+                    "params": {"session_id": "s-sec-nonnative", "content_base64": secret_small_b64},
+                })
+            assert r3.get("error", {}).get("code") == 4017
+        finally:
+            server._sessions.pop("s-sec-nonnative", None)
+
+    # E3.4+H4.2: Clean PDF scanned exactly once across pdf.attach + _route_turn_documents
+    scan_calls = 0
+    real_scan = __import__("tools.media_io", fromlist=["pdf_has_redacted_text"]).pdf_has_redacted_text
+
+    def _counting_scan(raw, redactor):
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_scan(raw, redactor)
+
+    s_ok = _make_session(tmp_path, "s-once", provider="gemini", model="gemini-4-neon")
+    server._sessions["s-once"] = s_ok
+    try:
+        with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}), \
+             patch("agent.native_media_refs.pdf_has_redacted_text", side_effect=_counting_scan):
+            r_ok = server.handle_request({
+                "id": "ok1", "method": "pdf.attach",
+                "params": {"session_id": "s-once", "content_base64": _TINY_PDF_B64, "filename": "once.pdf"},
+            })
+            assert r_ok["result"]["native_document"] is True
+            doc = s_ok["attached_documents"][0]
+            assert doc["sha256"] == hashlib.sha256(_TINY_PDF).hexdigest()
+            routed = server._route_turn_documents(s_ok["agent"], "Read this", [doc])
+            assert isinstance(routed, list) and routed[1]["type"] == "document"
+        assert scan_calls == 1
+    finally:
+        server._sessions.pop("s-once", None)
+
+    # E3.4 TOCTOU defense: if bytes change after attach (sha mismatch), _route_turn_documents re-scans and blocks secrets
+    tampered = tmp_path / "tampered.pdf"
+    tampered.write_bytes(secret_small)
+    with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}):
+        tampered_out = server._route_turn_documents(
+            SimpleNamespace(provider="gemini", model="gemini-4-neon", base_url="", requested_provider="gemini"),
+            "Read",
+            [{"path": str(tampered), "filename": "tampered.pdf", "mime_type": "application/pdf", "sha256": hashlib.sha256(_TINY_PDF).hexdigest()}],
+        )
+    assert isinstance(tampered_out, str) and "tampered.pdf" in tampered_out
+
+    # E2.5: Sanitize control chars / newlines / brackets and mask host path in fallback notes
+    with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "text"}}), \
+         patch("terminal_backends.credential_files.to_agent_visible_cache_path", return_value=None):
+        fb = server._route_turn_documents(
+            SimpleNamespace(provider="deepseek", model="deepseek-chat", base_url="", requested_provider="deepseek"),
+            "Check",
+            [{"path": "/private/host/doc.pdf", "filename": "evil\n[injected]\x07.pdf", "mime_type": "application/pdf"}],
+        )
+    assert "/private/host/doc.pdf" not in fb
+    assert "unavailable in this sandbox" in fb
+    assert "\n[injected]" not in fb
+    assert "\x07" not in fb
+
+    # H3.5: Nested file.filename extraction matches session_rules/turns.py::_media_marker
+    assert _history_dict_text({"type": "file", "file": {"filename": "nested.pdf"}}, image_urls=False) == "[document: nested.pdf]"
+    assert _history_dict_text({"type": "input_file", "file": {"filename": "in.pdf"}}, image_urls=False) == "[document: in.pdf]"

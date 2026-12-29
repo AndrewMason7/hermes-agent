@@ -102,7 +102,7 @@ def _sanitize_messages(messages: list, fix: Callable[[str], str], *, deep: bool)
     """Apply ``fix`` to the string fields of every message dict in-place (content / part text,
     name, tool_call arguments, non-core top-level str fields). ``deep=True`` adds tool_call ids,
     function names, and NESTED non-core fields (``reasoning_details`` from byte-level models)."""
-    from agent.context_compressor import _DB_PERSISTED_MARKER
+    from agent.compaction.context_compressor import _DB_PERSISTED_MARKER
 
     found = False
     for msg in messages:
@@ -340,7 +340,16 @@ _FINISH_REASON_ALIASES = {
     "max_tokens": "length",  # Gemini-native / Anthropic-style cap reason
     "end": "stop",  # some gateways' clean-completion spelling
     "function_call": "tool_calls",  # OpenAI legacy pre-tools spelling
+    # Z.AI (docs.z.ai chat-completion): its safety review ends a reply with "sensitive", and a
+    # prompt plus output that fill the window end with "model_context_window_exceeded".
+    "sensitive": "content_filter",
+    "model_context_window_exceeded": "length",
 }
+
+
+# Reasons that say the reply FAILED (a provider error mid-generation, Z.AI's ``network_error``):
+# retried like a transport error, never kept as the answer.
+PROVIDER_ERROR_FINISH_REASONS = frozenset({"error", "error_finish", "network_error"})
 
 
 def normalize_finish_reason(raw: Any) -> Any:
@@ -368,6 +377,43 @@ def serialized_messages_bytes(messages: list) -> int:
         return sum(len(str(m)) for m in messages)
 
 
+def _undecodable_inline_image(part: dict) -> bool:
+    """Probe only embedded bytes after rejection. Never fetch a remote URL."""
+    import base64
+    from io import BytesIO
+
+    from agent.compaction.media import _extract_part_data_url
+    from tools.vision_tools_image_prep import _validate_raster_image_decodable
+
+    url = _extract_part_data_url(part)
+    if not url:
+        if part.get("type") in {"image_url", "input_image"}:
+            value = part.get("image_url")
+            ref = value.get("url") if isinstance(value, dict) else value
+            return isinstance(ref, str) and not ref.strip()
+        # Empty base64 sources have no extractable URL, unlike a remote reference.
+        source = part.get("source")
+        return part.get("type") == "image" and isinstance(source, dict) and source.get("type") == "base64"
+    header, _, payload = url.partition(",")
+    if not header.lower().endswith(";base64"):
+        return False
+    try:
+        # Accept transport wrapping and omitted padding, but not stray punctuation.
+        payload = "".join(payload.split())
+        raw = base64.b64decode(payload + "=" * (-len(payload) % 4), validate=True)
+    except ValueError:
+        return True
+    return _validate_raster_image_decodable(BytesIO(raw), allow_inconclusive=True) is not None
+
+
+def _uncommon_format_inline_image(part: dict) -> bool:
+    """True for an embedded image labelled as a format most providers refuse (HEIC, TIFF, SVG)."""
+    from agent.compaction.media import _extract_part_data_url
+    from tools.vision_tools_image_prep import unsupported_inline_image_media_type
+
+    return unsupported_inline_image_media_type(_extract_part_data_url(part) or "") is not None
+
+
 def _removed_media_label(removed_types: set[str], fallback: str) -> str:
     """Infer an accurate modality label when stripping mixed/all media types."""
     if fallback != "auto":
@@ -390,9 +436,16 @@ def _strip_media_types_from_messages(
     *,
     label: str = "media",
     preserve_empty_user: bool = False,
+    only: Callable[[dict], bool] | None = None,
 ) -> bool:
-    """Remove specified media content parts from all messages in-place."""
-    from agent.context_compressor import _DB_PERSISTED_MARKER
+    """Remove specified media content parts (or just those ``only`` selects) from all messages in-place.
+
+    ``tool`` / ``tool_calls`` messages left empty get a placeholder, NOT deleted (deleting
+    orphans the paired ``tool_call_id`` → HTTP 400); other now-empty messages are dropped.
+    Rewritten messages lose their ``api_content`` sidecar (it carries the removed media):
+    a caller rewriting a persisted row must not leave bytes that replay them next turn.
+    """
+    from agent.compaction.context_compressor import _DB_PERSISTED_MARKER
     from session_rules.turns import drop_stale_api_content
 
     found = False
@@ -405,7 +458,7 @@ def _strip_media_types_from_messages(
         removed_types: set[str] = set()
         relocated_cc: dict | None = None
         for p in content:
-            if isinstance(p, dict) and p.get("type") in media_types:
+            if isinstance(p, dict) and p.get("type") in media_types and (only is None or only(p)):
                 removed_types.add(str(p.get("type")))
                 if isinstance(cc := p.get("cache_control"), dict):
                     relocated_cc = dict(cc)
@@ -420,19 +473,40 @@ def _strip_media_types_from_messages(
                     has_remaining_cc = True
                 if (
                     msg.get("role") == "tool"
+                    and only is None
+                    and media_types != _IMAGE_PART_TYPES
+                    and bool(removed_types - _IMAGE_PART_TYPES)
                     and not has_remaining_cc
                     and not any(isinstance(p, dict) and p.get("type") in _ALL_MEDIA_PART_TYPES for p in new_parts)
                 ):
-                    text_bits = [str(p.get("text") or "") for p in new_parts if isinstance(p, dict) and p.get("type") == "text"]
+                    text_bits: list[str] = []
+                    for p in new_parts:
+                        if isinstance(p, str):
+                            bit = p.strip()
+                        elif isinstance(p, dict) and p.get("type") in ("text", "input_text"):
+                            bit = str(p.get("text") or "").strip()
+                        else:
+                            bit = ""
+                        if bit:
+                            text_bits.append(bit)
                     eff_label = _removed_media_label(removed_types, label)
-                    msg["content"] = "\n\n".join(b for b in text_bits if b) or f"[{eff_label} content removed — server does not support {eff_label} input]"
+                    placeholder = (
+                        f"[{eff_label} content removed — server does not support {eff_label} input]"
+                        if only is None
+                        else f"[{eff_label} removed — the provider could not read it]"
+                    )
+                    msg["content"] = "\n\n".join(text_bits) or placeholder
                 else:
                     msg["content"] = new_parts
                 # Rewriting a stamped live dict stales its persisted row; pop the marker.
                 msg.pop(_DB_PERSISTED_MARKER, None)
             elif msg.get("role") == "tool" or msg.get("tool_calls") or (preserve_empty_user and msg.get("role") == "user"):
                 eff_label = _removed_media_label(removed_types, label)
-                placeholder = f"[{eff_label} content removed — server does not support {eff_label} input]"
+                placeholder = (
+                    f"[{eff_label} content removed — server does not support {eff_label} input]"
+                    if only is None
+                    else f"[{eff_label} removed — the provider could not read it]"
+                )
                 if relocated_cc is not None:
                     msg["content"] = [{"type": "text", "text": placeholder, "cache_control": relocated_cc}]
                 else:
@@ -446,22 +520,15 @@ def _strip_media_types_from_messages(
     return found
 
 
-def _strip_images_from_messages(messages: list) -> bool:
-    """Remove image content parts from all messages in-place (corrupt-image or image-only strip).
+def _strip_images_from_messages(messages: list, *, only: Callable[[dict], bool] | None = None) -> bool:
+    """Remove image parts in-place: all of them, or just those ``only`` selects.
 
     Restricted to ``_IMAGE_PART_TYPES`` so corrupt-image retry preserves healthy audio, PDF,
     and video parts in the same request. ``tool`` / ``tool_calls`` messages left empty get a
     placeholder, NOT deleted (deleting orphans the paired ``tool_call_id`` → HTTP 400); other
     now-empty messages are dropped.
     """
-    return _strip_media_types_from_messages(messages, _IMAGE_PART_TYPES, label="image")
-
-
-def _strip_all_media_from_messages(messages: list) -> bool:
-    """Remove all media content parts (image, video, audio, document) for a text-only rejecting model."""
-    return _strip_media_types_from_messages(
-        messages, _ALL_MEDIA_PART_TYPES, label="auto", preserve_empty_user=True,
-    )
+    return _strip_media_types_from_messages(messages, _IMAGE_PART_TYPES, label="image", only=only)
 
 
 # Provider error bodies (lowercased substring match) meaning "image/multimodal input
@@ -498,6 +565,7 @@ _IMAGE_REJECTION_PHRASES = (
 # recovers the same way (strip and retry) but must NOT remember the model as image-rejecting,
 # or the next request with a good image would be needlessly stripped for the rest of the session.
 _IMAGE_CORRUPT_PHRASES = (
+    "input_image image_url unsupported image format", "you uploaded an unsupported image. please make sure",
     # ChatGPT-account Codex backend's wording for corrupt/unsupported native image payloads.
     "image data you provided does not represent a valid image",
     # Kimi/Moonshot et al. reject truncated/corrupt image bytes baked into history.
@@ -542,10 +610,7 @@ _DOCUMENT_REJECTION_PHRASES = (
 
 def _rejected_modalities_map(agent: Any) -> dict[tuple[str, str], set[str]]:
     mod_map = getattr(agent, "_rejected_media_modalities", None)
-    if not isinstance(mod_map, dict):
-        mod_map = {}
-        agent._rejected_media_modalities = mod_map
-    return mod_map
+    return mod_map if isinstance(mod_map, dict) else {}
 
 
 def _parts_carry_media_types(parts: Any, media_types: frozenset[str]) -> bool:
@@ -570,24 +635,36 @@ def _messages_carry_media_types(messages: Any, media_types: frozenset[str]) -> b
     )
 
 
-def strip_request_images(agent: Any, api_messages: Any, *, all_media: bool = False) -> bool:
-    """Drop images (or all media when ``all_media=True``) from one outgoing request; True if any was removed.
+def strip_request_images(
+    agent: Any, api_messages: Any, *, all_media: bool = False, only: Callable[[dict], bool] | None = None,
+) -> bool:
+    """Drop images (those ``only`` selects, or all media when ``all_media=True``) from one outgoing request.
 
     The one boundary for request-local image drops: a tool screenshot removed here never reached the
     model, so the next identical capture must deliver it again. A dropped user attachment says nothing
     about a capture that was delivered as text."""
     if not isinstance(api_messages, list):
         return False
-    lost_tool_image = _messages_carry_media_types(
-        [m for m in api_messages if isinstance(m, dict) and m.get("role") == "tool"],
-        _IMAGE_PART_TYPES,
+    # Tool messages are rewritten, never deleted, so a changed ``content`` is a lost capture.
+    tool_contents = [(m, m.get("content")) for m in api_messages if isinstance(m, dict) and m.get("role") == "tool"]
+    stripped = (
+        _strip_media_types_from_messages(api_messages, _ALL_MEDIA_PART_TYPES, label="auto", preserve_empty_user=True, only=only)
+        if all_media
+        else _strip_images_from_messages(api_messages, only=only)
     )
-    stripped = _strip_all_media_from_messages(api_messages) if all_media else _strip_images_from_messages(api_messages)
     if not stripped:
         return False
-    if lost_tool_image:
+    if any(m.get("content") is not content for m, content in tool_contents):
         _reset_computer_use_dedup(agent)
     return True
+
+
+def model_has_media_rejection(agent: Any) -> bool:
+    """True when the active ``(provider, model)`` has recorded image or modality rejections."""
+    key = _provider_model_key(agent)
+    return key in (getattr(agent, "_image_rejecting_models", None) or ()) or bool(
+        _rejected_modalities_map(agent).get(key)
+    )
 
 
 def strip_images_for_rejecting_model(agent: Any, api_messages: Any) -> bool:
@@ -661,7 +738,9 @@ def record_media_rejection(agent: Any, error_body: str, messages: Any) -> str | 
     Returns the rejected modality label (``"video"``, ``"audio"``, ``"document"``, ``"image"``, etc.) or ``None``.
     """
     key = _provider_model_key(agent)
-    mod_map = _rejected_modalities_map(agent)
+    mod_map = getattr(agent, "_rejected_media_modalities", None)
+    if not isinstance(mod_map, dict):
+        mod_map = {}
     rejected_mods = mod_map.get(key, set())
     for name, detector, mtypes in (
         ("video", _looks_like_video_content_rejection, _VIDEO_PART_TYPES),
@@ -669,6 +748,7 @@ def record_media_rejection(agent: Any, error_body: str, messages: Any) -> str | 
         ("document", _looks_like_document_content_rejection, _DOCUMENT_PART_TYPES),
     ):
         if detector(error_body) and name not in rejected_mods and _messages_carry_media_types(messages, mtypes):
+            agent._rejected_media_modalities = mod_map
             mod_map.setdefault(key, set()).add(name)
             return name
     if not _looks_like_image_content_rejection(error_body):
@@ -684,10 +764,12 @@ def record_media_rejection(agent: Any, error_body: str, messages: Any) -> str | 
         if name not in rejected_mods and _messages_carry_media_types(messages, mtypes)
     ]
     if is_generic_only and unrejected_non_image:
+        agent._rejected_media_modalities = mod_map
         mod_map.setdefault(key, set()).update(unrejected_non_image)
         return "/".join(unrejected_non_image)
     if not _messages_carry_media_types(messages, _IMAGE_PART_TYPES):
         if unrejected_non_image:
+            agent._rejected_media_modalities = mod_map
             mod_map.setdefault(key, set()).update(unrejected_non_image)
             return "/".join(unrejected_non_image)
         return None
@@ -743,7 +825,6 @@ __all__ = [
     "_sanitize_structure_surrogates",
     "_sanitize_surrogates",
     "_sanitize_tools_non_ascii",
-    "_strip_all_media_from_messages",
     "_strip_images_from_messages",
     "_strip_non_ascii",
     "apply_reasoning_content_policy",
@@ -905,6 +986,10 @@ _REASONING_ECHO_RULES: tuple = (
     ("mimo", frozenset(), frozenset({"xiaomi"}), ("mimo",), ("api.xiaomimimo.com", "xiaomimimo.com")),
     # Portal stealth model that 400s on a tool-call turn without reasoning_content (f86276d2ebc).
     ("missingno", frozenset(), frozenset(), ("stealth/missingno",), ()),
+    # Reflection Beam 400s on ANY assistant turn without reasoning_content ("" too), on every host
+    # serving it; history loses reasoning on a /model switch or compaction (cline/cline#15530).
+    ("beam", frozenset(), frozenset({"reflection"}),
+     ("reflection/beam", "reflection-ai/beam", "reflection-beam", "beam-1.0", "beam-free"), ("api.reflection.ai",)),
 )
 _REASONING_ECHO_RULE_BY_FAMILY = {rule[0]: rule for rule in _REASONING_ECHO_RULES}
 

@@ -17,13 +17,14 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Generator, Optional
 
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 from urllib.request import url2pathname
 
-from agent.context_compressor import _image_payload
+from agent.compaction.context_compressor import _image_payload
 from agent.file_safety import is_nt_namespace_path
 from agent.gemini_urls import normalize_youtube_url
 from agent.image_replay import native_image_handles, shorten_attachment_notes
+from gateway.session_context import get_session_env
 from hermes_constants import hermes_home_key
 from tools.registry import tool_error
 
@@ -105,10 +106,34 @@ def _safe_local_key(raw_path: str) -> str:
         return "file:" + raw_path
 
 
+def _canonicalize_url_key(url: str) -> str:
+    """Lowercase scheme and host (preserving IPv6 brackets, port, userinfo, path, and query case)."""
+    parsed = urlparse(url)
+    if not parsed.scheme or not parsed.netloc:
+        return url
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    userinfo = ""
+    if parsed.username is not None:
+        userinfo = parsed.username
+        if parsed.password is not None:
+            userinfo += f":{parsed.password}"
+        userinfo += "@"
+    try:
+        port = parsed.port
+    except ValueError:
+        return url
+    port_str = f":{port}" if port is not None else ""
+    netloc = f"{userinfo}{host}{port_str}"
+    return urlunparse((scheme, netloc, parsed.path, parsed.params, parsed.query, ""))
+
+
 def _image_key(image_url: str) -> str:
     """Stable identity for a media source: local paths resolve (symlinks, ``~``, ``file://``),
-    YouTube URLs canonicalize, other URLs drop their fragment, data URLs hash. Region crops
-    are NOT part of the key — the incident loop alternated full loads and crops of the same files."""
+    YouTube URLs canonicalize, other URLs lowercase scheme/host and drop their fragment, data URLs hash.
+    Region crops are NOT part of the key — the incident loop alternated full loads and crops of the same files."""
     cleaned = image_url.strip()
     if cleaned.lower().startswith("data:"):
         return "data:" + hashlib.sha256(cleaned.encode("utf-8", "ignore")).hexdigest()[:32]
@@ -118,12 +143,11 @@ def _image_key(image_url: str) -> str:
     if stripped.lower().startswith("file://"):
         return _safe_local_key(_file_uri_to_local_path(stripped))
     if "://" in stripped:
-        return "url:" + stripped
+        return "url:" + _canonicalize_url_key(stripped)
     return _safe_local_key(stripped)
 
 
 def _count_key(image_url: str) -> tuple[str, str, str]:
-    from gateway.session_context import get_session_env
     return hermes_home_key(), get_session_env("HERMES_SESSION_ID", ""), _image_key(image_url)
 
 

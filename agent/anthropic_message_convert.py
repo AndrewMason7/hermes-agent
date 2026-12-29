@@ -11,13 +11,17 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.image_eviction_policy import images_all_within_many_image_limit, outbound_image_retire_count
+from agent.anthropic_endpoints import _is_nous_portal_endpoint
 from agent.anthropic_thinking_policy import anthropic_thinking_route, route_replays_prior_thinking
+from session_rules.replay_blocks import without_closed_summary_reasoning
 from session_rules.turns import _ALL_MEDIA_PART_TYPES
+
+_SIGNED_ROUTES = ("native", "minimax")  # routes that verify thinking signatures (anthropic_thinking_route)
 
 logger = logging.getLogger(__name__)
 
 _THINKING_TYPES = frozenset(("thinking", "redacted_thinking"))
-_CACHEABLE_TYPES = frozenset(("text", "tool_use"))
+_CACHEABLE_TYPES = frozenset(("text", "tool_use", "document"))
 _EMPTY_TEXT_PLACEHOLDER = "(empty)"
 _STRICT_BASE64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 _EMPTY_SCHEMA = {"type": "object", "properties": {}}
@@ -114,6 +118,13 @@ def normalize_model_name(model: str, preserve_dots: bool = False) -> str:
     return model
 
 
+def wire_model_name(model: str, base_url: Optional[str], *, preserve_dots: bool) -> str:
+    """The id a Messages request to ``base_url`` sends for ``model``."""
+    # Nous Portal routes on its own catalog ids (``anthropic/claude-opus-4.8``); normalizing would
+    # make the model unresolvable there (prefix AND dots kept).
+    return model if _is_nous_portal_endpoint(base_url) else normalize_model_name(model, preserve_dots=preserve_dots)
+
+
 def _sanitize_tool_id(tool_id: str) -> str:
     """Anthropic requires ids matching [a-zA-Z0-9_-]; replace the rest, never empty."""
     return (re.sub(r"[^a-zA-Z0-9_-]", "_", tool_id) if tool_id else "") or "tool_0"
@@ -167,14 +178,23 @@ def convert_tools_to_anthropic(tools: list[dict]) -> list[dict]:
 
 
 def _image_block_from_openai_url(url: str) -> dict[str, Any]:
-    """OpenAI image URL / data URL -> Anthropic ``image`` block. An inline subtype the API rejects
-    (svg+xml, bmp, tiff) 400s every replay once in history: an SVG is rasterized to PNG when a
-    rasterizer is installed, anything else unsupported becomes a text placeholder."""
-    from tools.vision_tools_image_prep import rasterize_svg_data_url, unsupported_inline_image_media_type
+    """OpenAI image URL / data URL -> Anthropic ``image`` block. The API checks ``media_type`` against
+    the payload's magic bytes, so the bytes win over the label: a JPEG screenshot embedded under a
+    caller's ``image/png`` hint 400s every replay once in history. So does an inline format the API
+    rejects (svg+xml, bmp, tiff), by label or by bytes: an SVG is rasterized to PNG when a rasterizer
+    is installed, anything else unsupported becomes a text placeholder."""
+    from agent.image_routing import _sniff_mime_from_base64
+    from tools.vision_tools_image_prep import (_ANTHROPIC_SUPPORTED_MEDIA_TYPES, rasterize_svg_data_url,
+                                               unsupported_inline_image_media_type)
     url = str(url or "").strip()
     if not url.startswith("data:"):
         return {"type": "image", "source": {"type": "url", "url": url}}
     unsupported = unsupported_inline_image_media_type(url)
+    if unsupported is None:  # the label alone is acceptable, so the request was refused only if the bytes disagree
+        data = url.partition(",")[2]
+        if (sniffed := _sniff_mime_from_base64(data)) in _ANTHROPIC_SUPPORTED_MEDIA_TYPES:
+            return {"type": "image", "source": {"type": "base64", "media_type": sniffed, "data": data}}
+        unsupported = sniffed
     if unsupported == "image/svg+xml" and (png_url := rasterize_svg_data_url(url)) is not None:
         url, unsupported = png_url, None
     if unsupported is not None:
@@ -184,6 +204,38 @@ def _image_block_from_openai_url(url: str) -> dict[str, Any]:
     media_type = mime_part if mime_part.startswith("image/") else "image/jpeg"
     media_type = "image/jpeg" if media_type.lower() == "image/jpg" else media_type
     return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}
+
+
+_UNSUPPORTED_ANTHROPIC_MEDIA_NOTES = {
+    "audio": "[audio omitted — unsupported by Anthropic]",
+    "audio_url": "[audio omitted — unsupported by Anthropic]",
+    "input_audio": "[audio omitted — unsupported by Anthropic]",
+    "video": "[video omitted — unsupported by Anthropic]",
+    "video_url": "[video omitted — unsupported by Anthropic]",
+    "input_video": "[video omitted — unsupported by Anthropic]",
+    "document_url": "[document omitted — unsupported by Anthropic]",
+    "file": "[document omitted — unsupported by Anthropic]",
+    "input_file": "[document omitted — unsupported by Anthropic]",
+}
+
+
+def _document_block_from_part(part: dict[str, Any]) -> dict[str, Any]:
+    """Validate raw or pre-shaped Anthropic ``document`` blocks strictly from whitelisted fields."""
+    src = part.get("source")
+    if isinstance(src, dict):
+        raw_mime = src.get("media_type") or src.get("mime_type") or ""
+        raw_data = src.get("data") if src.get("type") == "base64" else None
+    else:
+        raw_mime = part.get("mime_type") or part.get("media_type") or ""
+        raw_data = part.get("data")
+    mime = str(raw_mime).split(";", 1)[0].strip().lower()
+    if isinstance(raw_data, str):
+        cleaned = "".join(raw_data.split()) if any(c in raw_data for c in " \n\r\t") else raw_data
+    else:
+        cleaned = ""
+    if mime == "application/pdf" and cleaned and len(cleaned) % 4 == 0 and _STRICT_BASE64_RE.fullmatch(cleaned):
+        return {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": cleaned}}
+    return _text_block("[document omitted — unsupported by Anthropic]")
 
 
 def _convert_content_part_to_anthropic(part: Any) -> Optional[dict[str, Any]]:
@@ -202,22 +254,10 @@ def _convert_content_part_to_anthropic(part: Any) -> Optional[dict[str, Any]]:
         image_value = part.get("image_url", {})
         url = image_value.get("url", "") if isinstance(image_value, dict) else str(image_value or "")
         block = _image_block_from_openai_url(url)
-    elif ptype in {"audio", "audio_url", "input_audio"}:
-        block = _text_block("[audio omitted — unsupported by Anthropic]")
-    elif ptype in {"video", "video_url", "input_video"}:
-        block = _text_block("[video omitted — unsupported by Anthropic]")
-    elif ptype in {"document_url", "file", "input_file"}:
-        block = _text_block("[document omitted — unsupported by Anthropic]")
-    elif ptype == "document" and not isinstance(part.get("source"), dict):
-        # Raw Interactions/Gemini document shape ({type: "document", mime_type, data}); convert PDF to Anthropic's
-        # native document source or downgrade non-PDF to a safe text marker so Anthropic never 400s.
-        mime = str(part.get("mime_type") or part.get("media_type") or "").strip().lower()
-        raw_data = part.get("data")
-        cleaned = "".join(raw_data.split()) if isinstance(raw_data, str) else ""
-        if mime == "application/pdf" and cleaned and len(cleaned) % 4 == 0 and _STRICT_BASE64_RE.fullmatch(cleaned):
-            block = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": cleaned}}
-        else:
-            block = _text_block("[document omitted — unsupported by Anthropic]")
+    elif ptype in _UNSUPPORTED_ANTHROPIC_MEDIA_NOTES:
+        block = _text_block(_UNSUPPORTED_ANTHROPIC_MEDIA_NOTES[ptype])
+    elif ptype == "document":
+        block = _document_block_from_part(part)
     else:
         block = dict(part)
     if (cache_control := _cache_control_of(part)) is not None and "cache_control" not in block:
@@ -471,7 +511,8 @@ def _tool_result_content(m: dict[str, Any]) -> Any:
             multimodal_blocks = [_text_block(str(content["text_summary"]))]
     elif isinstance(content, list):
         converted = _content_parts_to_anthropic_blocks(content)
-        if _has_block_type(converted, {"image"}):
+        # A rejected image leaves a placeholder; dumping the source parts instead resends its payload as text.
+        if _has_block_type(converted, {"image"}) or _has_block_type(content, {"image_url", "input_image"}):
             multimodal_blocks = converted
         elif any(isinstance(p, dict) and p.get("type") in _ALL_MEDIA_PART_TYPES for p in content):
             # Never fall through to json.dumps(content) on media-bearing lists (leaks raw base64).
@@ -790,7 +831,10 @@ def convert_messages_to_anthropic(
     extracted into its own param (a string, or a block list when cache_control is present).
     ``base_url``/``model`` drive thinking-signature policy — unknown third-party relays strip
     signatures (they cannot verify them); Kimi-family endpoints/models keep unsigned
-    reasoning_content-derived blocks, which Kimi requires even when empty."""
+    reasoning_content-derived blocks, which Kimi requires even when empty. On signed routes a summary
+    carrier whose tool loop has closed sends no thinking (``without_closed_summary_reasoning``)."""
+    if anthropic_thinking_route(base_url, model) in _SIGNED_ROUTES:
+        messages = without_closed_summary_reasoning(messages)
     system = None
     result: list[dict[str, Any]] = []
     for m in messages:

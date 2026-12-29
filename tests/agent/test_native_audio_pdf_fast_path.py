@@ -10,7 +10,7 @@ from agent.anthropic_message_convert import (
 )
 from agent.bedrock_adapter import convert_messages_to_converse
 from agent.codex_responses_adapter import _chat_content_to_responses_parts
-from agent.context_compressor import (
+from agent.compaction.context_compressor import (
     _strip_images_from_tool_msg,
     evict_stale_outbound_tool_images,
 )
@@ -568,13 +568,24 @@ def test_anthropic_pdf_gating_native_google_v1_and_token_accounting_fixes():
     assert supports_audio_in_user_turns("gemini", "gemini-2.5-pro", {}, base_url=v1_url) is True
     assert supports_pdf_in_user_turns("gemini", "gemini-2.5-pro", {}, base_url=v1_url) is True
 
-    # api_content sidecar wins -> estimate_non_image_media_tokens returns 0
-    sidecar_msg = {
+    # Mirror _wire_message_shadow: list-typed user content keeps media on the wire even with string api_content;
+    # non-list _multimodal envelope is displaced by a string api_content sidecar -> 0.
+    sidecar_list_msg = {
         "role": "user",
         "api_content": "short text",
         "content": [{"type": "document", "mime_type": "application/pdf", "data": "A" * 400_000}],
     }
-    assert estimate_non_image_media_tokens(sidecar_msg) == 0
+    assert estimate_non_image_media_tokens(sidecar_list_msg) >= 1_500
+    sidecar_envelope_msg = {
+        "role": "user",
+        "api_content": "short text",
+        "content": {
+            "_multimodal": True,
+            "content": [{"type": "document", "mime_type": "application/pdf", "data": "A" * 400_000}],
+            "text_summary": "PDF",
+        },
+    }
+    assert estimate_non_image_media_tokens(sidecar_envelope_msg) == 0
 
     # Flat input_file file_data is measured by both token memo and eviction payload extractor
     flat_file = {"type": "input_file", "file_data": f"data:application/pdf;base64,{'A' * 1000}"}
@@ -642,10 +653,10 @@ def test_astra_codex_audio_preserved_without_mocking_eviction_policy():
     }
     supported_cfg = {"model": {"default": "gpt-6.3-astra", "provider": "openai-codex", "supports_audio": True}}
     unsupported_cfg = {"model": {"default": "gpt-6.3-astra", "provider": "openai-codex", "supports_audio": False}}
-    with patch("hermes_cli.config.load_config", return_value=supported_cfg):
+    with patch("hermes_cli.config.load_config_readonly", return_value=supported_cfg):
         out_ok = _AstraAgent()._prepare_messages_for_non_vision_model([audio_msg])
     assert any(isinstance(p, dict) and p.get("type") == "input_audio" for p in out_ok[0]["content"])
-    with patch("hermes_cli.config.load_config", return_value=unsupported_cfg):
+    with patch("hermes_cli.config.load_config_readonly", return_value=unsupported_cfg):
         out_stripped = _AstraAgent()._prepare_messages_for_non_vision_model([audio_msg])
     assert not any(isinstance(p, dict) and p.get("type") == "input_audio" for p in out_stripped[0]["content"])
 
@@ -653,7 +664,7 @@ def test_astra_codex_audio_preserved_without_mocking_eviction_policy():
 def test_context_compressor_budget_prices_audio_by_duration():
     """_content_length_for_budget must scale input_audio by duration (not flat ~6000-char image cost)."""
     import base64
-    from agent.context_compressor import _content_length_for_budget
+    from agent.compaction.context_compressor import _content_length_for_budget
 
     short_audio = [{"type": "input_audio", "input_audio": {"data": base64.b64encode(b"\x01" * 4_000).decode("ascii"), "format": "mp3"}}]
     long_audio = [{"type": "input_audio", "input_audio": {"data": base64.b64encode(b"\x01" * 480_000).decode("ascii"), "format": "mp3"}}]
@@ -782,7 +793,7 @@ def test_collect_turn_native_media_denies_cross_profile_staged_and_preserves_on_
     """Both staged and unstaged cross-profile @file: PDFs are refused under own_home, while own-profile succeeds."""
     import threading
     from types import SimpleNamespace
-    from agent.native_media_refs import collect_turn_native_media
+    from agent.native_media_refs import collect_turn_native_media_split
 
     home_a = tmp_path / "profiles" / "a"
     home_b = tmp_path / "profiles" / "b"
@@ -805,17 +816,20 @@ def test_collect_turn_native_media_denies_cross_profile_staged_and_preserves_on_
     with patch("hermes_cli.config.load_config", return_value={}), \
          patch("hermes_constants.get_default_hermes_root", return_value=tmp_path):
         # Non-native model must not consume/pop staged_native_media
-        parts_txt, _, _ = collect_turn_native_media(text_agent, sess, "Check @file:mine.pdf", tmp_path, own_home=home_a)
+        _, parts_txt, _, _ = collect_turn_native_media_split(text_agent, sess, "Check @file:mine.pdf", tmp_path, own_home=home_a)
         assert parts_txt == []
         assert "mine.pdf" in sess["staged_native_media"]
         # Cross-profile STAGED and UNSTAGED @file: are both denied under own_home=home_a
-        parts_staged_cross, _, _ = collect_turn_native_media(gemini_agent, sess, "Check @file:staged.pdf", tmp_path, own_home=home_a)
+        _, parts_staged_cross, _, _ = collect_turn_native_media_split(gemini_agent, sess, "Check @file:staged.pdf", tmp_path, own_home=home_a)
         assert parts_staged_cross == []
-        parts_unstaged_cross, _, _ = collect_turn_native_media(gemini_agent, sess, "Check @file:profiles/b/secret.pdf", tmp_path, own_home=home_a)
+        _, parts_unstaged_cross, _, _ = collect_turn_native_media_split(gemini_agent, sess, "Check @file:profiles/b/secret.pdf", tmp_path, own_home=home_a)
         assert parts_unstaged_cross == []
-        # Own-profile staged file succeeds and is popped after consumption
-        parts_own, _, _ = collect_turn_native_media(gemini_agent, sess, "Check @file:mine.pdf", tmp_path, own_home=home_a)
+        # Own-profile staged file succeeds and is popped only once consume_staged_native_media runs
+        from agent.native_media_refs import consume_staged_native_media
+        _, parts_own, _, handled_own = collect_turn_native_media_split(gemini_agent, sess, "Check @file:mine.pdf", tmp_path, own_home=home_a)
         assert len(parts_own) == 1
+        assert "mine.pdf" in sess["staged_native_media"]
+        consume_staged_native_media(sess, "Check @file:mine.pdf", handled_own)
         assert "mine.pdf" not in sess["staged_native_media"]
 
 
@@ -890,21 +904,21 @@ def test_prepare_audio_route_preserves_native_gemini_and_flattens_tool_audio():
     # 1. Uncataloged Gemini model keeps native {"type": "audio"} even on cold models.dev cache
     gem = _RealAgent("gemini", "gemini-4-helium")
     aud_msg = [{"role": "user", "content": [{"type": "text", "text": "Listen"}, {"type": "audio", "mime_type": "audio/mpeg", "data": _TINY_WAV_B64}]}]
-    with patch("hermes_cli.config.load_config", return_value={}), patch("agent.models_dev.get_model_info", return_value=None):
+    with patch("hermes_cli.config.load_config_readonly", return_value={}), patch("agent.models_dev.get_model_info", return_value=None):
         out_gem = gem._prepare_messages_for_non_vision_model(aud_msg)
     assert out_gem[0]["content"][1]["type"] == "audio"
 
     # 2. model_overrides.supports_audio=True on custom Gemini model is preserved through _prepare_audio_for_route
     cfg_ov = {"model_overrides": {"gemini": {"gemini-99-custom": {"supports_audio": True}}}}
     gem_ov = _RealAgent("gemini", "gemini-99-custom")
-    with patch("hermes_cli.config.load_config", return_value=cfg_ov), patch("agent.models_dev.get_model_info", return_value=None):
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg_ov), patch("agent.models_dev.get_model_info", return_value=None):
         out_ov = gem_ov._prepare_messages_for_non_vision_model(aud_msg)
     assert out_ov[0]["content"][1]["type"] == "audio"
 
     # 3. DeepSeek (strict OpenAI-compat) flattens tool-result audio lists to plain string
     ds = _RealAgent("deepseek", "deepseek-chat")
     tool_aud = [{"role": "tool", "tool_call_id": "t1", "content": [{"type": "text", "text": "Clip"}, {"type": "audio", "mime_type": "audio/mpeg", "data": _TINY_WAV_B64}]}]
-    with patch("hermes_cli.config.load_config", return_value={}):
+    with patch("hermes_cli.config.load_config_readonly", return_value={}):
         out_ds = ds._prepare_messages_for_non_vision_model(tool_aud)
     assert isinstance(out_ds[0]["content"], str)
     assert "Clip" in out_ds[0]["content"] and "audio omitted" in out_ds[0]["content"].lower()
@@ -912,13 +926,14 @@ def test_prepare_audio_route_preserves_native_gemini_and_flattens_tool_audio():
     # 4. Non-Gemini audio-capable route strips {"type": "audio_url", ...} on user turns
     astra = _RealAgent("openrouter", "openai/gpt-6.3-astra", base_url="https://openrouter.ai/api/v1")
     au_msg = [{"role": "user", "content": [{"type": "text", "text": "Hear"}, {"type": "audio_url", "audio_url": {"url": f"data:audio/mpeg;base64,{_TINY_WAV_B64}"}}]}]
-    with patch("hermes_cli.config.load_config", return_value={"agent": {"audio_input_mode": "native"}}):
+    with patch("hermes_cli.config.load_config_readonly", return_value={"agent": {"audio_input_mode": "native"}}):
         out_au = astra._prepare_messages_for_non_vision_model(au_msg)
     assert out_au[0]["content"][1]["type"] == "text" and "omitted" in out_au[0]["content"][1]["text"].lower()
 
-    # 5. media_part_budget_chars prices Gemini {"type": "audio", "data": ...} non-zero
+    # 5. media_part_budget_chars prices Gemini {"type": "audio", "data": ...} by duration (not 0 or fallback)
+    from agent.media_input import audio_part_context_tokens
     gem_audio_part = {"type": "audio", "mime_type": "audio/mpeg", "data": "A" * 64_000}
-    assert media_part_budget_chars(gem_audio_part, 6000, 4) >= 4_000
+    assert media_part_budget_chars(gem_audio_part, 6000, 4) == audio_part_context_tokens(gem_audio_part) * 4 == 240
 
     # 6. _model_supports_document passes api_mode to _lookup_supports_pdf
     bed = _RealAgent("bedrock", "us.anthropic.claude-sonnet-4-6", api_mode="anthropic_messages")
@@ -950,7 +965,7 @@ def test_media_stripping_preserves_cache_control_breakpoints():
     ant = _AntAgent()
     user_vid = [{"role": "user", "content": [{"type": "text", "text": "Watch"}, {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}, "cache_control": dict(cc)}]}]
     user_aud = [{"role": "user", "content": [{"type": "text", "text": "Hear"}, {"type": "audio", "mime_type": "audio/mpeg", "data": _TINY_WAV_B64, "cache_control": dict(cc)}]}]
-    with patch("hermes_cli.config.load_config", return_value={}):
+    with patch("hermes_cli.config.load_config_readonly", return_value={}):
         out_vid = ant._prepare_messages_for_non_vision_model(user_vid)
         out_aud = ant._prepare_messages_for_non_vision_model(user_aud)
     assert out_vid[0]["content"][-1].get("cache_control") == cc
@@ -984,3 +999,363 @@ def test_bedrock_converse_preserves_non_part_json_list_tool_results():
     media_text = conv_media[0]["content"][0]["toolResult"]["content"][0]["text"]
     assert _TINY_PDF_B64 not in media_text
     assert "a.pdf" in media_text
+
+
+def test_audit_regressions_routing_gemma_overrides_ultra_cache_control_and_sanitization():
+    """Regression coverage for P0-2, P1-3, P1-5, P1-6, P1-7, P1-17 Part A, and P2-4."""
+    from types import SimpleNamespace
+    from agent.media_input import MediaDigests
+    from agent.message_sanitization import _strip_media_types_from_messages
+    from agent.native_media_routing import (
+        _lookup_supports_audio,
+        _lookup_supports_pdf,
+        _lookup_supports_video,
+        decide_pdf_input_mode,
+        is_native_gemini_video_route,
+        supports_audio_in_user_turns,
+        supports_pdf_in_user_turns,
+        supports_video_in_user_turns,
+    )
+    from session_rules.turns import _DOCUMENT_PART_TYPES, _IMAGE_PART_TYPES
+
+    # P0-2: tool flattening keeps input_text/str, strips whitespace-only, preserves list for image-only/only=
+    doc_tool_msgs = [
+        {
+            "role": "tool",
+            "tool_call_id": "t1",
+            "content": [
+                {"type": "input_text", "text": "Header"},
+                "Bare note",
+                {"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64},
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "t2",
+            "content": [
+                {"type": "text", "text": "   "},
+                {"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64},
+            ],
+        },
+    ]
+    assert _strip_media_types_from_messages(doc_tool_msgs, _DOCUMENT_PART_TYPES, label="document") is True
+    assert doc_tool_msgs[0]["content"] == "Header\n\nBare note"
+    assert doc_tool_msgs[1]["content"].strip() and "document content removed" in doc_tool_msgs[1]["content"].lower()
+
+    img_tool_only = [{
+        "role": "tool",
+        "tool_call_id": "t3",
+        "content": [
+            {"type": "text", "text": "Captured"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ],
+    }]
+    assert _strip_media_types_from_messages(img_tool_only, _IMAGE_PART_TYPES, label="image", only=lambda _: True) is True
+    assert img_tool_only[0]["content"] == [{"type": "text", "text": "Captured"}]
+
+    # P1-3: unrelated model_overrides._default.context_window must not disable native PDF/video/audio on uncataloged models
+    cfg_ctx = {"model_overrides": {"_default": {"context_window": 200_000}}}
+    cfg_gem_def = {"model_overrides": {"gemini": {"_default": {"context_window": 500_000, "supports_pdf": True}}}}
+    with patch("agent.models_dev._registry_models", return_value={}):
+        assert _lookup_supports_pdf("anthropic", "claude-opus-5-9", cfg_ctx) is True
+        assert _lookup_supports_video("gemini", "gemini-4-argon", cfg_ctx) is True
+        assert _lookup_supports_audio("gemini", "gemini-4-argon", cfg_ctx) is True
+        assert _lookup_supports_pdf("gemini", "gemini-4-argon", cfg_gem_def) is True
+
+    # P1-5: _prepare_audio_for_route preserves video groups on uncataloged Gemini models and reuses MediaDigests
+    class _Gem4Agent(VisionMessagePrepMixin):
+        provider = "gemini"
+        model = "gemini-4-argon"
+        api_mode = "chat_completions"
+        base_url = "https://generativelanguage.googleapis.com/v1beta"
+        requested_provider = "gemini"
+
+    g4 = _Gem4Agent()
+    vid_group_msg = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "[Video frames from /tmp/clip.mp4 | 1 frame]"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+            {"type": "input_audio", "input_audio": {"data": _TINY_WAV_B64, "format": "wav"}},
+        ],
+    }]
+    with patch("hermes_cli.config.load_config", return_value={}), patch("agent.models_dev._registry_models", return_value={}):
+        out_g4 = g4._prepare_audio_for_route(vid_group_msg)
+    assert any(isinstance(p, dict) and p.get("type") == "image_url" for p in out_g4[0]["content"])
+    assert isinstance(g4._media_digests, MediaDigests)
+
+    # P1-6: Gemma on Google AI Studio is NOT treated as native Gemini multimodal PDF/video/audio
+    assert supports_pdf_in_user_turns("gemini", "gemma-3-1b-it", {}) is False
+    assert supports_video_in_user_turns("gemini", "gemma-3-27b-it", {}) is False
+    assert supports_audio_in_user_turns("gemini", "gemma-4-31b-it", {}) is False
+    assert supports_pdf_in_user_turns("gemini", "gemini-2.5-flash", {}) is True
+
+    # P1-7: non-vision stripping preserves relocated cache_control even when strip_images=True
+    class _TextOnlyCachedAgent(VisionMessagePrepMixin):
+        provider = "deepseek"
+        model = "deepseek-chat"
+        api_mode = "chat_completions"
+        _anthropic_image_fallback_cache: dict[str, str] = {}
+
+        def _model_supports_vision(self) -> bool:
+            return False
+
+        def _model_supports_document(self) -> bool:
+            return False
+
+        def _preprocess_anthropic_content(self, content, role="user"):
+            return " ".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+
+    cc = {"type": "ephemeral"}
+    mixed_cc = [{
+        "role": "user",
+        "content": [
+            {"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64, "cache_control": dict(cc)},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ],
+    }]
+    out_cc = _TextOnlyCachedAgent()._prepare_messages_for_non_vision_model(mixed_cc)
+    assert isinstance(out_cc[0]["content"], list)
+    assert out_cc[0]["content"][-1].get("cache_control") == cc
+
+    # P1-17 Part A: plugin provider profile base_url (e.g. google-ai-ultra) resolves without hardcoding plugin slugs
+    from providers.base import ProviderProfile
+
+    ultra_profile = ProviderProfile(
+        name="google-ai-ultra",
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        models_dev_id="google",
+        api_mode="gemini_native",
+    )
+    with patch("providers.get_provider_profile", return_value=ultra_profile):
+        assert is_native_gemini_video_route("google-ai-ultra", "gemini-3-pro", {}) is True
+        assert supports_pdf_in_user_turns("google-ai-ultra", "gemini-2.5-flash", {}) is True
+
+    # P2-4: decide_pdf_input_mode gates unsupported api_mode when provided
+    pdf_info = ModelInfo(
+        id="gpt-5", name="gpt-5", family="gpt", provider_id="openai",
+        input_modalities=("text", "image", "pdf"),
+    )
+    with patch("agent.models_dev.get_model_info", return_value=pdf_info):
+        assert decide_pdf_input_mode("openai-codex", "gpt-5", {}, api_mode="codex_responses") == "text"
+        assert decide_pdf_input_mode("bedrock", "anthropic.claude-sonnet-4-6", {}, api_mode="bedrock_converse") == "text"
+
+
+def test_surgical_v5_core_fixes():
+    """Cover Roast Tribunal v5.0 core fixes across audio, routing, URL fast-reject, memo, Anthropic, guardrails, and immutability."""
+    from types import SimpleNamespace
+
+    from agent.anthropic_message_convert import _convert_content_part_to_anthropic
+    from agent.codex_responses_adapter import _input_audio_part
+    from agent.gemini_urls import normalize_youtube_url
+    from agent.media_input import MediaDigests, _audio_payload, lookup_supports_audio
+    from agent.message_sanitization import _rejected_modalities_map
+    from agent.model_metadata_token_memo import (
+        MemoPins,
+        _MSG_TOKENS_CACHE,
+        _b64_payload_len,
+        message_fingerprint,
+        remember_message_tokens,
+    )
+    from agent.native_media_routing import (
+        _is_gemini_multimodal_model,
+        _is_native_anthropic_pdf_route,
+        decide_audio_input_mode,
+        decide_video_input_mode,
+    )
+    from agent.tool_guardrails import _replay_result_hash, _result_hash
+    from agent.turn_api_request import build_request_payload
+
+    # 1. Audio payload parity (input_audio, raw Gemini type=audio, audio_url str & dict)
+    assert _audio_payload({"type": "input_audio", "input_audio": {"data": "QUFB", "format": "wav"}}) == ("QUFB", "wav")
+    assert _audio_payload({"type": "audio", "mime_type": "audio/x-wav; codecs=pcm", "data": "QUFB"}) == ("QUFB", "wav")
+    assert _audio_payload({"type": "audio", "media_type": "audio/m4a", "data": "QUFB"}) == ("QUFB", "mp4")
+    assert _audio_payload({"type": "audio", "data": "QUFB"}) == ("QUFB", "mp3")
+    assert _audio_payload({"type": "audio_url", "audio_url": "data:audio/ogg;base64,QUFB"}) == ("QUFB", "ogg")
+    assert _audio_payload({"type": "audio_url", "audio_url": {"url": "data:audio/flac;base64,QUFB"}}) == ("QUFB", "flac")
+    codex_raw = _input_audio_part({"type": "audio", "mime_type": "audio/mpeg", "data": "QUFB"}, role="user")
+    assert codex_raw == {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,QUFB"}
+    codex_xwav = _input_audio_part({"type": "audio", "media_type": "audio/x-wav", "data": "QUFB"}, role="user")
+    assert codex_xwav == {"type": "input_audio", "audio_url": "data:audio/wav;base64,QUFB"}
+
+    # 2. Gemini 2.5+ floor, api_mode gating, cfg-aware Anthropic proxy rejection, media_input fallback
+    assert _is_gemini_multimodal_model("gemini-1.0-pro") is False
+    assert _is_gemini_multimodal_model("gemini-1.5-flash") is False
+    assert _is_gemini_multimodal_model("gemini-1.5-pro-latest") is False
+    assert _is_gemini_multimodal_model("gemini-2.0-flash") is False
+    assert _is_gemini_multimodal_model("gemini-2.5-flash") is True
+    assert _is_gemini_multimodal_model("gemini-3.5-pro") is True
+    assert _is_gemini_multimodal_model("gemini-helium") is True
+    assert _is_gemini_multimodal_model("gemini-flash-latest") is True
+    assert _is_gemini_multimodal_model("gemma-3-27b-it") is False
+    assert _is_gemini_multimodal_model("gemini-2.5-flash-tts") is False
+    assert _is_gemini_multimodal_model("gemini-embedding-001") is False
+
+    for bad_mode in ("anthropic_messages", "bedrock_converse", "codex_app_server"):
+        assert decide_audio_input_mode("gemini", "gemini-3-pro", {}, api_mode=bad_mode) == "text"
+        assert decide_video_input_mode("gemini", "gemini-3-pro", {}, api_mode=bad_mode) == "text"
+
+    assert _is_native_anthropic_pdf_route(
+        "anthropic", "claude-sonnet-4-6",
+        {"providers": {"anthropic": {"base_url": "https://proxy.example.com/v1"}}},
+    ) is False
+    assert _is_native_anthropic_pdf_route(
+        "anthropic", "claude-sonnet-4-6",
+        {"model": {"provider": "anthropic", "base_url": "https://proxy.example.com/v1"}},
+    ) is False
+    assert _is_native_anthropic_pdf_route(
+        "anthropic", "claude-sonnet-4-6",
+        {"model": {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1"}},
+    ) is True
+    assert _is_native_anthropic_pdf_route(
+        "anthropic", "claude-sonnet-4-6",
+        {"custom_providers": [{"name": "anthropic", "base_url": "https://proxy.example.com/v1"}]},
+    ) is False
+    with patch("agent.models_dev.get_model_info", return_value=None):
+        assert lookup_supports_audio("gemini", "gemini-4-helium", {}) is True
+        assert lookup_supports_audio("gemini", "gemini-2.0-flash", {}) is None
+
+    # 3. O(1) YouTube URL fast-reject
+    assert normalize_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&x=" + "a" * 5000) is None
+    assert normalize_youtube_url("ftp://www.youtube.com/watch?v=dQw4w9WgXcQ") is None
+    assert normalize_youtube_url("not-a-url " * 1000) is None
+    assert normalize_youtube_url("https://youtu.be/dQw4w9WgXcQ") == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+    # 4. Zero-copy _b64_payload_len and huge-string token memo fingerprinting (>1 MiB without pinning)
+    assert _b64_payload_len({"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,ABCDEFGH"}}) == 8
+    assert _b64_payload_len({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,ABCD"}}) == 4
+    big = "A" * (13 * 1024 * 1024)
+    pins = MemoPins()
+    fp1 = message_fingerprint({"role": "user", "content": big}, pins)
+    fp2 = message_fingerprint({"role": "user", "content": big}, MemoPins())
+    assert fp1 == fp2
+    assert big not in pins
+    assert fp1[1][1][1][0] == "sh"
+    prev_cache = dict(_MSG_TOKENS_CACHE)
+    try:
+        remember_message_tokens(fp1, (pins, 100, 1))
+        assert fp1 in _MSG_TOKENS_CACHE
+    finally:
+        _MSG_TOKENS_CACHE.clear()
+        _MSG_TOKENS_CACHE.update(prev_cache)
+
+    # 5. vision_message_prep resets _media_digests on empty media and loads config once
+    class _CacheAgent(VisionMessagePrepMixin):
+        provider = "gemini"
+        model = "gemini-3-pro"
+        base_url = ""
+        requested_provider = "gemini"
+        api_mode = "gemini_native"
+        _media_digests = MediaDigests()
+        _native_video_sent = True
+        _anthropic_image_fallback_cache: dict[str, str] = {}
+
+        def _model_supports_vision(self) -> bool:
+            return True
+
+    ag_vp = _CacheAgent()
+    assert ag_vp._prepare_audio_for_route([{"role": "user", "content": "plain"}]) == [{"role": "user", "content": "plain"}]
+    assert ag_vp._native_video_sent is False and ag_vp._media_digests is None
+    import traceback
+    vp_cfg_calls = 0
+
+    def _spy_cfg_readonly():
+        nonlocal vp_cfg_calls
+        caller = next(
+            f.filename
+            for f in reversed(traceback.extract_stack()[:-1])
+            if "unittest/mock.py" not in f.filename
+        )
+        if caller.endswith("vision_message_prep.py"):
+            vp_cfg_calls += 1
+        return {}
+
+    with patch("hermes_cli.config.load_config_readonly", side_effect=_spy_cfg_readonly):
+        ag_vp._prepare_messages_for_non_vision_model([{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "all"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}},
+                {"type": "audio", "mime_type": "audio/mpeg", "data": _TINY_WAV_B64},
+                {"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64},
+            ],
+        }])
+    assert vp_cfg_calls == 1
+
+    # 6. Anthropic document boundary validation for raw and pre-shaped source dicts
+    raw_pdf = _convert_content_part_to_anthropic({
+        "type": "document", "mime_type": "application/pdf; charset=binary", "data": _TINY_PDF_B64, "filename": "x.pdf",
+    })
+    assert raw_pdf == {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": _TINY_PDF_B64}}
+    preshaped_pdf = _convert_content_part_to_anthropic({
+        "type": "document",
+        "filename": "bad.pdf",
+        "source": {"type": "base64", "media_type": "application/pdf; name=a.pdf", "data": _TINY_PDF_B64, "extra": 1},
+    })
+    assert preshaped_pdf == {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": _TINY_PDF_B64}}
+    bad_csv = _convert_content_part_to_anthropic({
+        "type": "document", "source": {"type": "base64", "media_type": "text/csv", "data": _TINY_PDF_B64},
+    })
+    assert bad_csv == {"type": "text", "text": "[document omitted — unsupported by Anthropic]"}
+
+    # 7. Tool guardrails streaming hash for _multimodal dicts
+    mm_a = {"_multimodal": True, "id": "1", "content": [{"type": "text", "text": "ok"}, {"type": "document", "data": "QUFB"}]}
+    mm_b = {"_multimodal": True, "id": "2", "content": [{"type": "text", "text": "ok"}, {"type": "document", "data": "QUFB"}]}
+    with patch("agent.tool_guardrails.json.dumps", side_effect=AssertionError("must not json.dumps")):
+        assert _result_hash(mm_a) != _result_hash(mm_b)
+        assert _replay_result_hash(mm_a) == _replay_result_hash(mm_b)
+
+    # 8. _rejected_modalities_map is read-only and turn_api_request does not mutate caller api_messages
+    bare_agent = SimpleNamespace(provider="openai", model="gpt-5")
+    assert _rejected_modalities_map(bare_agent) == {}
+    assert not hasattr(bare_agent, "_rejected_media_modalities")
+
+    orig_msgs = [{"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64}]}]
+    rej_agent = SimpleNamespace(
+        provider="deepseek", model="deepseek-chat", base_url="", api_mode="chat_completions",
+        session_id="s1", platform="cli", tools=[], _ephemeral_max_output_tokens=None,
+        _empty_content_retries=0, _is_user_initiated_turn=False, _image_rejecting_models=set(),
+        _rejected_media_modalities={("deepseek", "deepseek-chat"): {"document"}},
+        _reset_stream_delivery_tracking=lambda: None,
+        _reapply_reasoning_echo_for_provider=lambda msgs: None,
+        _is_openrouter_url=lambda: False,
+        _requested_output_cap_from_api_kwargs=lambda p: None,
+    )
+    with (
+        patch("agent.conversation_loop._redecorate_prompt_cache_for_provider", side_effect=lambda a, m, **kw: (m, kw["moa_prepared"], kw["tools_for_api"])),
+        patch("agent.turn_api_request.build_planned_kwargs", side_effect=lambda a, m, t: {"messages": m}),
+        patch("agent.turn_api_request.cancel_prompt_cache_warming"),
+        patch("agent.turn_api_request.observe_request_tools"),
+        patch("agent.prompt_cache_clock.record_attempt_sent"),
+        patch("hermes_cli.middleware.apply_llm_request_middleware", side_effect=lambda p, **kw: SimpleNamespace(payload=p, original_payload=p, trace=[])),
+    ):
+        built = build_request_payload(
+            rej_agent, api_messages=orig_msgs, _moa_prepared_request=None, tools_for_api=[],
+            system_message=None, api_call_count=1, api_request_id="r1", effective_task_id="t1", turn_id="turn1",
+        )
+    assert len(orig_msgs[0]["content"]) == 2
+    assert len(built.api_messages[0]["content"]) == 1
+
+    # 9. _publish_runtime_main called on Bedrock Converse & Nous welcome recovery
+    from agent.turn_recovery import _recover_welcome_tier, recover_before_classification
+
+    bed_agent = SimpleNamespace(
+        provider="bedrock", model="claude", api_mode="anthropic_messages",
+        _bedrock_converse_fallback_attempted=False, log_prefix="", quiet_mode=True,
+        _vprint=lambda *a, **k: None, _native_video_sent=False,
+    )
+    with patch("agent.turn_context._publish_runtime_main") as mock_pub:
+        retried, _ = recover_before_classification(
+            bed_agent, RuntimeError("Unexpected event order"), messages=[], api_messages=[], api_kwargs={}, active_system_prompt="",
+        )
+    assert retried is True and bed_agent.api_mode == "bedrock_converse"
+    mock_pub.assert_called_once_with(bed_agent)
+
+    nous_agent = SimpleNamespace(model="nous-old", log_prefix="", quiet_mode=True, _vprint=lambda *a, **k: None)
+    retry_state = SimpleNamespace(welcome_model_switch_attempted=False, welcome_route_heal_attempted=False)
+    classified = SimpleNamespace(error_context={"welcome_refusal": {"reason": "model_not_free", "alternates": ["nous-free"]}})
+    with patch("agent.turn_context._publish_runtime_main") as mock_pub2:
+        assert _recover_welcome_tier(nous_agent, classified, retry_state) is True
+    assert nous_agent.model == "nous-free"
+    mock_pub2.assert_called_once_with(nous_agent)

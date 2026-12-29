@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from agent.file_safety import get_nt_namespace_error
+
 # Raw-bytes INGEST budget for sandbox and data: sources (50 MiB). The sandbox exec-read returns
 # the file as base64 on stdout, so captured text + decoded bytes + copies peak near 4x the file
 # in this process; it stays at the 50MB download cap. HTTP downloads keep their own stream cap
@@ -87,7 +89,6 @@ async def resolve_image_source(
     # Everything else is a filesystem path — including bare relative names like "pic.png"
     # (a path-shape gate here regressed them once).
     candidate = s[len("file://"):] if s_low.startswith("file://") else s
-    from agent.file_safety import get_nt_namespace_error
     for raw_candidate in (s, candidate, candidate[1:] if s_low.startswith("file://") and candidate.startswith("/") else ""):
         if raw_candidate and (nt_err := get_nt_namespace_error(raw_candidate, verb="Read")):
             raise SourceUnsafe(nt_err, src=s, origin="file")

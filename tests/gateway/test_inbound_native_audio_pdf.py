@@ -26,7 +26,8 @@ def test_gateway_inbound_native_pdf_auto_and_spoof_rejection(tmp_path: Path):
             self._model = model
             self._st = SimpleNamespace(persistent=PersistentState())
 
-        def _resolve_session_agent_runtime(self, *, source, session_key):
+        def _resolve_session_agent_runtime(self, *, source, session_key, record_notice: bool = True):
+            del record_notice
             return self._model, {"provider": self._provider, "base_url": "", "requested_provider": self._provider}
 
         def _session_state(self, session_key):
@@ -163,13 +164,14 @@ def test_gateway_native_media_preserves_fallback_notice_api_mode_mime_and_dedupe
 
 
 def test_gateway_inbound_video_materialization_helper(tmp_path: Path):
-    from gateway.run_inbound_native_media import materialize_native_media_parts
+    from gateway.run_inbound_native_media import materialize_native_media_parts_with_skipped
 
     mp4_path = tmp_path / "clip.mp4"
     mp4_path.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00")
-    parts = materialize_native_media_parts(
+    parts, skipped = materialize_native_media_parts_with_skipped(
         [{"kind": "video", "path": str(mp4_path), "mime_type": "video/mp4", "filename": "clip.mp4"}]
     )
+    assert skipped == []
     assert len(parts) == 1
     assert parts[0]["type"] == "video_url"
     assert parts[0]["video_url"]["url"].startswith("data:video/mp4;base64,")
@@ -777,3 +779,190 @@ def test_turn_runner_skipped_pdf_merges_fallback_into_first_text_part_for_image_
     assert "data:image/png;base64," not in projected
     assert f"@image:{img_path}" in projected
     assert "gone.pdf" in projected
+
+
+def test_build_native_turn_message_api_early_return_and_minimal_runner(tmp_path: Path):
+    """P0-3: Minimal runners without _consume_pending_native_media_attachments do not raise AttributeError,
+    and api_execution list-content early return consumes pending native image paths too."""
+    from gateway.session_api_turn import api_execution
+
+    consumed_imgs: list[str] = []
+    minimal_runner = SimpleNamespace(
+        _consume_pending_native_image_paths=lambda key: consumed_imgs.append(key) or [],
+    )
+    tr = object.__new__(TurnRunner)
+    tr._runner = minimal_runner
+    tr._ctx = SimpleNamespace(session_key="s-api-min", message="hello")
+    assert tr._native_image_run_message() == "hello"
+    assert consumed_imgs == ["s-api-min"]
+
+    api_parts = [{"type": "text", "text": "api prompt"}]
+    token = api_execution.set({"content": api_parts})
+    try:
+        assert tr._native_image_run_message() == api_parts
+    finally:
+        api_execution.reset(token)
+    assert consumed_imgs == ["s-api-min", "s-api-min"]
+
+
+def test_gateway_native_pdf_and_local_refs_catch_persistence_error(tmp_path: Path):
+    """P1-13: PersistenceError during capability probe degrades cleanly without crashing."""
+    from gateway.run_inbound_native_media import prepare_inbound_native_pdfs, queue_local_file_ref_native_media
+    from persistence.core.errors import StoreUnavailable
+
+    pdf_path = tmp_path / "doc.pdf"
+    pdf_path.write_bytes(_TINY_PDF)
+
+    class _FailingRunner(GatewayInboundMixin):
+        def _resolve_session_agent_runtime(self, *, source=None, session_key=None, record_notice: bool = True):
+            del source, session_key, record_notice
+            raise StoreUnavailable("db temporarily unavailable")
+
+    evt = SimpleNamespace(media_urls=[str(pdf_path)], media_types=["application/pdf"], media_filenames=["doc.pdf"])
+    assert prepare_inbound_native_pdfs(_FailingRunner(), evt, None, "s-err") == (set(), [])
+    assert queue_local_file_ref_native_media(_FailingRunner(), None, "s-err", "Read @file:doc.pdf", str(tmp_path)) == ([], set())
+
+
+def test_authored_reference_context_sandbox_hidden_host_path_no_duplication(tmp_path: Path):
+    """P1-9: When render_reference_chips rewrites an absolute @file: path to basename for sandbox safety,
+    authored_reference_context does not duplicate the prompt or leak the raw host path."""
+    import asyncio
+    from gateway.config import Platform
+    from gateway.session_context_refs import authored_reference_context
+
+    pdf_path = tmp_path / "report.pdf"
+    pdf_path.write_bytes(_TINY_PDF)
+
+    class _SandboxRunner(GatewayInboundMixin):
+        def __init__(self):
+            self._st = SimpleNamespace(persistent=PersistentState())
+
+        def _resolve_session_agent_runtime(self, *, source=None, session_key=None, record_notice: bool = True):
+            del source, session_key, record_notice
+            return "gemini-2.5-flash", {"provider": "gemini", "base_url": "", "requested_provider": "gemini"}
+
+        def _session_state(self, session_key):
+            del session_key
+            return self._st
+
+        def _peek_session_state(self, session_key):
+            del session_key
+            return self._st
+
+        def _adapter_for_source(self, source):
+            del source
+
+        async def _inbound_model_context_length(self, source, session_key):
+            del source, session_key
+            return 128_000
+
+    prompt = f"Summarize @file:{pdf_path}"
+    runner = _SandboxRunner()
+    event = SimpleNamespace(message_id="m-sandbox", text=prompt)
+    source = SimpleNamespace(platform=Platform.LOCAL, chat_id="local-sb")
+
+    with (
+        patch("hermes_cli.config.load_config", return_value={}),
+        patch("gateway.session_context_refs._inbound_cwd", return_value=str(tmp_path)),
+        patch("agent.context_references._agent_visible_path", return_value=None),
+    ):
+        res = asyncio.run(authored_reference_context(runner, event, source, "s-sb", prompt))
+    assert res is not None
+    rendered, attached = res
+    combined = f"{rendered}{attached}"
+    assert rendered == "Summarize report.pdf"
+    assert combined.count("Summarize") == 1
+    assert str(pdf_path) not in combined
+    assert "Attached PDF natively: report.pdf" in attached
+
+
+def test_reclassified_audio_and_skipped_media_notes_hide_sandbox_host_paths(tmp_path: Path):
+    """P2-9: Fallback notes for reclassified audio and skipped media route paths through to_agent_visible_cache_path."""
+    missing_pdf = tmp_path / "secret_host_dir" / "gone.pdf"
+    mp4_path = tmp_path / "secret_host_dir" / "clip.mp4"
+    mp4_path.parent.mkdir()
+    mp4_path.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00")
+
+    tr = object.__new__(TurnRunner)
+    tr._runner = SimpleNamespace(
+        _consume_pending_native_image_paths=lambda sid: [],
+        _decide_media_input_modes=lambda source=None, session_key=None: ("text", "native"),
+        _consume_pending_native_media_attachments=lambda sid: [
+            {"kind": "video", "path": str(mp4_path), "mime_type": "video/mp4", "filename": "clip.mp4"},
+            {"kind": "document", "path": str(missing_pdf), "mime_type": "application/pdf", "filename": "gone.pdf"},
+        ],
+    )
+    tr._ctx = SimpleNamespace(session_key="s-hide", message="Check files", source=None)
+    with (
+        patch("gateway.run_inbound_native_media._settle_video_kind", return_value=([str(mp4_path)], [])),
+        patch("gateway.run_inbound_native_media.to_agent_visible_cache_path", return_value=None),
+    ):
+        out = tr._native_image_run_message()
+    assert isinstance(out, str)
+    assert "secret_host_dir" not in out
+    assert "[Attached audio: clip.mp4 (unavailable in this sandbox)]" in out
+    assert "[Attached document: gone.pdf (unavailable in this sandbox)]" in out
+
+
+def test_gateway_inbound_pdf_single_scan_persistent_state_race_and_no_settle_video(tmp_path: Path):
+    """E3.4+H4.2, H5.6, E5.7."""
+    import asyncio
+    import hashlib
+    import inspect
+    from gateway.run_inbound_native_media import (
+        GatewayInboundNativeMediaMixin,
+        materialize_native_media_parts_with_skipped,
+        prepare_inbound_native_pdfs,
+    )
+
+    # E5.7: unused settle_video kwarg removed
+    assert "settle_video" not in inspect.signature(GatewayInboundNativeMediaMixin._route_inbound_native_media).parameters
+
+    pdf_path = tmp_path / "clean.pdf"
+    pdf_path.write_bytes(_TINY_PDF)
+    scan_calls = 0
+    real_scan = __import__("tools.media_io", fromlist=["pdf_has_redacted_text"]).pdf_has_redacted_text
+
+    def _counting_scan(raw, redactor):
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_scan(raw, redactor)
+
+    class _RaceRunner(GatewayInboundMixin):
+        def __init__(self):
+            self._st = SimpleNamespace(persistent=PersistentState())
+
+        def _resolve_session_agent_runtime(self, *, source=None, session_key=None, record_notice: bool = True):
+            del source, session_key, record_notice
+            return "gemini-4-neon", {"provider": "gemini", "base_url": "", "requested_provider": "gemini"}
+
+        def _session_state(self, session_key):
+            del session_key
+            return self._st
+
+        def _peek_session_state(self, session_key):
+            del session_key
+            return self._st
+
+    runner = _RaceRunner()
+    evt = SimpleNamespace(media_urls=[str(pdf_path)], media_types=["application/pdf"], media_filenames=["clean.pdf"])
+    with patch("hermes_cli.config.load_config", return_value={"agent": {"pdf_input_mode": "native"}}), \
+         patch("agent.native_media_refs.pdf_has_redacted_text", side_effect=_counting_scan):
+        matched, queued = prepare_inbound_native_pdfs(runner, evt, None, "s-once")
+        assert matched == {str(pdf_path)}
+        assert queued[0]["_verified_sha256"] == hashlib.sha256(_TINY_PDF).hexdigest()
+        parts, skipped = materialize_native_media_parts_with_skipped(queued)
+        assert len(parts) == 1 and skipped == []
+    assert scan_calls == 1
+
+    # H5.6: concurrent append during asyncio.to_thread is preserved (no lost update)
+    concurrent_item = {"kind": "video", "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mime_type": "video/mp4", "filename": "yt"}
+
+    def _prep_with_concurrent_append(*args, **kwargs):
+        runner._st.persistent.native_media_attachments.append(concurrent_item)
+        return {str(pdf_path)}, queued
+
+    with patch("gateway.run_inbound_native_media.prepare_inbound_native_pdfs", side_effect=_prep_with_concurrent_append):
+        asyncio.run(runner._prepare_inbound_native_pdfs(evt, None, "s-race"))
+    assert concurrent_item in runner._st.persistent.native_media_attachments
+    assert any(it.get("path") == str(pdf_path) for it in runner._st.persistent.native_media_attachments)

@@ -18,12 +18,13 @@ import stat
 import threading
 import time
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Optional
 
 from agent.file_safety import (
     get_nt_namespace_error, get_read_block_error, get_write_denied_error, is_blocked_device_path, write_approval_key)
-from tools.results import GUARDRAIL_REFUSAL_KEY, current_archive_path, expired_archive_fields
+from tools.results import GUARDRAIL_REFUSAL_KEY, current_archive_path, expired_archive_fields, policy_stop_fields
 from tools.user_device.routes import current_machine_shell
 from tools.builtin.files.fuzzy import fuzzy_find_and_replace
 from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape
@@ -31,15 +32,18 @@ from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
 from tools.builtin.files.result_paths import ResultPaths
 from tools.skill_provenance import is_background_review
 from tools.builtin.files.operations import ShellFileOperations
+from tools.builtin.files.search import PreviewMatch
 from tools.builtin.files.models import (
     DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing,
     normalize_read_pagination, normalize_search_pagination,
     tail_request, tail_start)
+from tools.builtin.files.remote_listing import remote_directory_listing
 from tools.builtin.files import guards as _write_guards, state as file_state
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_platform.host import facts
 from agent import image_routing as _image_routing
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
+from agent.redaction.cut import CUT_LINE_MARK, seal
 from terminal_backends.backends import task_env_type
 from terminal_backends import hosted_scope as _hosted_scope
 from terminal_backends.workspace_paths import (
@@ -48,10 +52,10 @@ from terminal_backends.workspace_paths import (
 from tools import media_io as _media_io
 from tools import vision_tools_history_budget as _vision_history_budget
 from tools.builtin.files.guards import (
-    _READ_DEDUP_STATUS_MESSAGE, _check_approval_required_write, _check_binary_document_write,
+    _READ_DEDUP_STATUS_MESSAGE, _approval_required_write_refusal, _check_binary_document_write,
     _check_cross_profile_path, _check_protected_instruction_write, _check_sensitive_path,
     _is_internal_file_tool_content, _resolve_guard_paths, _stale_overwrite_blocker, _stale_write_refusal,
-    _write_precheck_error, _writes_host_filesystem)
+    _write_precheck_refusal, _writes_host_filesystem)
 from tools.builtin.files.tracking import (
     _bump_consecutive, _cap_read_tracker_data,
     _check_not_found_cache, _dedup_lookup, _dedup_version,
@@ -139,6 +143,25 @@ def _apply_char_budget(result_dict: dict, content: str, offset: int, total_lines
             " Note: the first line alone exceeded the budget and was "
             "clamped mid-line; its remainder is not retrievable via offset.")
     return trimmed
+
+
+def _redact_page(content: str, uncut: str, cut_lines: dict[int, str], offset: int, secret_file: bool) -> str:
+    """*content* with its secrets hidden, without the part of one that a shortened line ends in. *uncut* is the
+    page before the char budget."""
+    def hide(text: str) -> str:
+        return redact_sensitive_text(text, file_read=True, secret_file=secret_file)
+
+    rows = content.split("\n")
+    first = uncut.split("\n", 1)[0]
+    if len(rows) == 1 and len(rows[0]) < len(first):
+        rest = first[len(rows[0]):].removesuffix(CUT_LINE_MARK) + cut_lines.get(offset, "")
+        rows[0] = hide(seal("", rows[0], rest, hide))
+    for number, after in cut_lines.items():
+        row = number - offset
+        if row < len(rows) and rows[row].endswith(CUT_LINE_MARK):
+            # Hidden before the mark goes on: "...", put right after a value, reads as already shortened.
+            rows[row] = hide(seal("", rows[row].removesuffix(CUT_LINE_MARK), after, hide)) + CUT_LINE_MARK
+    return hide("\n".join(rows))
 
 
 # Above this size, a wide read (limit > 200) gets a hint toward targeted reads.
@@ -508,26 +531,45 @@ def _special_file_kind(path) -> str | None:
                 "a special (non-regular) file")
 
 
-def _try_read_native_pdf(path: str, _resolved, offset: int, task_id: str, tail: int | None = None):
-    """Return a ``_multimodal`` PDF envelope when safe and supported by the active model/route; else None.
+def _native_pdf_symlink_action(is_symlink: bool, is_nonregular: bool, *, os_family: str) -> str:
+    """Decide native PDF action for a symlink/non-regular path: ``'allow'``, ``'fallback'``, or ``'refuse'``."""
+    if is_symlink:
+        return "fallback" if os_family == "win32" else "refuse"
+    if is_nonregular:
+        return "refuse"
+    return "allow"
 
-    Safety invariants:
-    - Never runs for programmatic ``execute_code`` callers (``_programmatic_read`` must stay JSON/str).
-    - Only runs for unpaginated reads (``offset == 1`` and ``tail is None``); explicit pagination stays on text extraction.
-    - Uses single-fd ``O_RDONLY | O_NOFOLLOW`` + ``fstat`` bounded read + ``%PDF-`` magic verification.
-    - Enforces ``vision_tools_history_budget.reserve_embed`` subagent repeat cap.
-    """
-    if offset != 1 or tail is not None or _resolved.suffix.lower() != ".pdf":
-        return None
-    if _is_secret_file_arg(str(_resolved)):
-        return None
-    if _programmatic_read.get():
-        return None
-    if _hosted_scope.hosted_scope() is not None:
-        return None
-    file_ops = _get_file_ops(task_id)
-    if not _file_ops_uses_host_paths(file_ops):
-        return None
+
+def _check_native_pdf_path_kind(entry_path, _resolved) -> str:
+    """Check pre-resolve *entry_path* (if provided) and post-resolve *_resolved* via ``os.lstat``."""
+    os_family = facts.os_family()
+    for candidate in (entry_path, _resolved):
+        if candidate is None:
+            continue
+        try:
+            lst = os.lstat(os.fspath(candidate))
+        except OSError:
+            continue
+        action = _native_pdf_symlink_action(
+            stat.S_ISLNK(lst.st_mode), not stat.S_ISREG(lst.st_mode), os_family=os_family,
+        )
+        if action != "allow":
+            return action
+    return "allow"
+
+
+def _native_pdf_route_enabled(path: str, _resolved, offset: int, task_id: str, tail: int | None) -> bool:
+    """Return True when the active model/route supports native PDF tool results for this read."""
+    if (
+        offset != 1
+        or tail is not None
+        or _resolved.suffix.lower() != ".pdf"
+        or _is_secret_file_arg(str(_resolved))
+        or is_programmatic_read()
+        or _hosted_scope.hosted_scope() is not None
+        or not _file_ops_uses_host_paths(_get_file_ops(task_id))
+    ):
+        return False
     try:
         from agent import native_media_routing as _native_routing  # health: allow PLC0415 -- lazy import during tool load
         from hermes_cli.config import load_config  # health: allow PLC0415 -- avoid circular import with hermes_cli.config during tool-stack load
@@ -535,23 +577,46 @@ def _try_read_native_pdf(path: str, _resolved, offset: int, task_id: str, tail: 
         model = _image_routing._runtime_main("model")
         base_url = _image_routing._runtime_main("base_url")
         requested_provider = _image_routing._runtime_main("requested_provider")
+        api_mode = _image_routing._runtime_main("api_mode")
         cfg = load_config()
-        if not _native_routing.supports_pdf_in_tool_results(provider, model, cfg, base_url=base_url):
-            return None
-        if _native_routing.decide_pdf_input_mode(
-            provider, model, cfg, requested_provider=requested_provider, allow_network=False, base_url=base_url,
-        ) != "native":
-            return None
-    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ConfigBackendUnavailable):
+        return (
+            _native_routing.supports_pdf_in_tool_results(
+                provider, model, cfg, base_url=base_url, api_mode=api_mode,
+            )
+            and _native_routing.decide_pdf_input_mode(
+                provider,
+                model,
+                cfg,
+                requested_provider=requested_provider,
+                allow_network=False,
+                base_url=base_url,
+                api_mode=api_mode,
+            ) == "native"
+        )
+    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ConfigBackendUnavailable) as exc:
+        logger.debug("Native PDF route check failed: %s", exc)
+        return False
+
+
+def _try_read_native_pdf(
+    path: str, _resolved, offset: int, task_id: str, tail: int | None = None, *, entry_path=None,
+):
+    """Return a ``_multimodal`` PDF envelope when safe and supported by the active model/route; else None.
+
+    Safety invariants:
+    - Never runs for programmatic ``execute_code`` callers (``is_programmatic_read()`` must stay JSON/str).
+    - Only runs for unpaginated reads (``offset == 1`` and ``tail is None``); explicit pagination stays on text extraction.
+    - Checks pre-resolve *entry_path* and post-resolve *_resolved* for symlinks/non-regular files, then reads
+      via single-fd ``O_RDONLY | O_NOFOLLOW`` + ``fstat`` bounded read + ``%PDF-`` magic verification.
+    - Enforces ``vision_tools_history_budget.reserve_embed`` subagent repeat cap.
+    """
+    if not _native_pdf_route_enabled(path, _resolved, offset, task_id, tail):
         return None
 
-    if _media_io.is_symlink_or_nonregular_nofollow(str(_resolved)):
-        if facts.os_family() == "win32":
-            try:
-                if stat.S_ISLNK(os.lstat(str(_resolved)).st_mode):
-                    return None
-            except OSError:
-                pass
+    kind_action = _check_native_pdf_path_kind(entry_path, _resolved)
+    if kind_action == "fallback":
+        return None
+    if kind_action == "refuse":
         return tool_error("Refused to read non-regular or symlink PDF file.", path=path)
     peeked = _media_io.peek_file_header_and_size_nofollow(
         str(_resolved), max_file_bytes=_media_io.MAX_NATIVE_MEDIA_RAW_BYTES, header_bytes=32,
@@ -569,13 +634,15 @@ def _try_read_native_pdf(path: str, _resolved, offset: int, task_id: str, tail: 
     try:
         raw = _media_io.read_file_bounded_nofollow(str(_resolved), max_bytes=_media_io.MAX_NATIVE_MEDIA_RAW_BYTES)
         if raw is None or not _media_io.is_valid_pdf_bytes(raw):
-            if _media_io.is_symlink_or_nonregular_nofollow(str(_resolved)):
+            post_action = _check_native_pdf_path_kind(entry_path, _resolved)
+            if post_action == "refuse":
                 return tool_error("Refused to read non-regular or symlink PDF file.", path=path)
             return None
         if _media_io.pdf_has_redacted_text(
             raw,
             lambda text: redact_sensitive_text(text, file_read=True, secret_file=False),
         ):
+            logger.debug("read_file: skipping native PDF attachment due to redaction hit or undecodable stream")
             return None
         if reserved_key is None:
             try:
@@ -599,12 +666,13 @@ def _try_read_native_pdf(path: str, _resolved, offset: int, task_id: str, tail: 
         encoded = base64.b64encode(raw).decode("ascii")
         note = (
             f"Attached PDF natively ({_resolved.name}, {len(raw)} bytes, native_document: true). "
-            "The full PDF is attached visually for direct inspection; no offset pagination is needed."
+            "The full PDF is attached directly for inspection in this turn (no offset pagination needed); "
+            f"raw PDF bytes are not retained in saved history on disk resume — re-read '{path}' if needed later."
         )
         embedded = True
         return {
             "_multimodal": True,
-            "meta": {"native_document": True, "filename": _resolved.name, "bytes": len(raw)},
+            "meta": {"native_document": True, "filename": _resolved.name, "size_bytes": len(raw)},
             "content": [
                 {"type": "text", "text": note},
                 {"type": "document", "mime_type": "application/pdf", "data": encoded, "filename": _resolved.name},
@@ -617,14 +685,14 @@ def _try_read_native_pdf(path: str, _resolved, offset: int, task_id: str, tail: 
 
 
 def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task_id: str,
-                             tail: int | None = None) -> str | dict | None:
+                             tail: int | None = None, *, entry_path=None) -> str | dict | None:
     """Render an extractable document (.docx/.xlsx/.pdf/...) as native PDF or paginated text.
 
     Returns the JSON result, a tool_error for an actionable extraction failure
     (size cap, encrypted, malformed), or ``None`` to fall through to the normal
     read path. Runs BEFORE the binary-extension guard.
     """
-    native_pdf = _try_read_native_pdf(path, _resolved, offset, task_id, tail=tail)
+    native_pdf = _try_read_native_pdf(path, _resolved, offset, task_id, tail=tail, entry_path=entry_path)
     if native_pdf is not None:
         return native_pdf
     from terminal_backends.hosted_scope import hosted_scope
@@ -655,6 +723,8 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
     byte_path = str(_resolved) if _file_ops_uses_host_paths(file_ops) else path
     try:
         binary = file_ops.read_file_bytes(byte_path, max_bytes=MAX_DOCUMENT_BYTES)
+        if binary._not_regular and (listing := _remote_directory_listing(path, task_id)):
+            return listing
         if binary.error or binary.base64_content is None:
             raise ExtractionError(binary.error or "Document bytes unavailable")
         document_bytes = base64.b64decode(binary.base64_content, validate=True)
@@ -686,7 +756,8 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
     offset = tail_start(total_lines, tail, offset)
     end_line = offset + limit - 1
     # A blank final row is part of the page, not a string terminator.
-    numbered, truncated_lines = ShellFileOperations._number_lines(lines[offset - 1:end_line], offset)
+    cut_lines: dict[int, str] = {}
+    numbered, truncated_lines = ShellFileOperations._number_lines(lines[offset - 1:end_line], offset, cut_lines)
     result_dict = {
         "content": numbered,
         "total_lines": total_lines,
@@ -706,9 +777,7 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
         _apply_char_budget(result_dict, result_dict["content"], offset, total_lines, max_chars)
     if result_dict["content"]:
         rendered = result_dict["content"]
-        result_dict["content"] = redact_sensitive_text(
-            rendered, file_read=True,
-            secret_file=_is_secret_file_arg(str(_resolved)))
+        result_dict["content"] = _redact_page(rendered, numbered, cut_lines, offset, _is_secret_file_arg(str(_resolved)))
         redacted = result_dict["content"] != rendered
     else:
         redacted = False
@@ -730,25 +799,45 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
     return json.dumps(result_dict, ensure_ascii=False)
 
 
+def _read_continuation(result_dict: dict, offset: int, end_line: int) -> dict | None:
+    """Where a truncated read stopped (``None`` when it reached the end), in the
+    fields a refusal of a repeat must carry so the model can page on."""
+    if not result_dict.get("truncated"):
+        return None
+    return {"truncated": True, "next_offset": end_line + 1,
+            "total_lines": result_dict.get("total_lines"), "shown_lines": f"{offset}-{end_line}"}
+
+
+def _continuation_note(cont: dict) -> str:
+    return (f" That read was truncated after lines {cont['shown_lines']} of "
+            f"{cont['total_lines']}: call read_file with offset={cont['next_offset']} "
+            "to read the rest.")
+
+
 def _dedup_stub_or_block(task_data: dict, dedup_key: tuple, path: str) -> str:
     """Return the "unchanged" stub for a repeated identical read, escalating to a
-    hard BLOCK after 2 stubs so weak tool-followers don't loop forever."""
+    hard BLOCK after 2 stubs so weak tool-followers don't loop forever. A repeat of
+    a TRUNCATED read names its ``next_offset`` in both, or "still current" strands
+    the model on the first page with no way to the rest."""
     with _read_tracker_lock:
         hits = task_data["dedup_hits"].get(dedup_key, 0) + 1
         task_data["dedup_hits"][dedup_key] = hits
+        cont = task_data.get("dedup_continuations", {}).get(dedup_key)
         _cap_read_tracker_data(task_data)
+    note = _continuation_note(cont) if cont else ""
 
     if hits >= 2:
         return tool_error(
             f"BLOCKED: You have called read_file on this "
             f"exact region {hits + 1} times and the file "
             "has NOT changed. STOP calling read_file for "
-            "this path — the content from your earlier "
+            "this range — the content from your earlier "
             "read_file result in this conversation is "
             "still current. Proceed with your task using "
-            "the information you already have.",
+            "the information you already have." + note,
             path=path,
             already_read=hits + 1,
+            **(cont or {}),
             # A REFUSAL the harness chose, not a failure the tool hit: without the
             # marker the failure classifiers count the block and a repeated read
             # escalates to `repeated_exact_failure_steer` over calls that never failed.
@@ -756,10 +845,11 @@ def _dedup_stub_or_block(task_data: dict, dedup_key: tuple, path: str) -> str:
 
     return json.dumps({
         "status": "unchanged",
-        "message": _READ_DEDUP_STATUS_MESSAGE,
+        "message": _READ_DEDUP_STATUS_MESSAGE + note,
         "path": path,
         "dedup": True,
         "content_returned": False,
+        **(cont or {}),
     }, ensure_ascii=False)
 
 
@@ -767,7 +857,8 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
                             offset: int, limit: int, dedup_key: tuple, *, partial: bool,
                             redacted: bool = False, end_line: int | None = None,
                             total_lines=None, version_before=None, snapshot=None,
-                            uses_host: bool = True, content: str | None = None) -> int:
+                            uses_host: bool = True, content: str | None = None,
+                            continuation: dict | None = None) -> int:
     """Bookkeeping after a real (non-stub) read; returns the consecutive-read count."""
     ledger = file_state.get_ledger()
     snap = (snapshot or _file_version(resolved_str)) if (uses_host and version_before is not None) else None
@@ -775,7 +866,7 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
     ledger_version = file_state.version_from_snapshot(snap) if snap is not None else file_state.UNKNOWN
     complete = False
     with _read_tracker_lock:
-        count, dedup = _note_read_served(task_data, dedup_key, path, offset, limit, content)
+        count, dedup = _note_read_served(task_data, dedup_key, path, offset, limit, content, continuation)
         task_data["read_history"].add((path, offset, limit))
         if stable and snap is not None and count < 4:
             dedup[dedup_key] = _dedup_version(snap)
@@ -830,6 +921,34 @@ def _denied_or_directory_listing(resolved, task_id: str, *, offset: int = 1, lim
     return None
 
 
+def _remote_directory_listing(path: str, task_id: str) -> str | None:
+    """``_denied_or_directory_listing``'s listing for a folder on a backend with its own files, else None.
+    Asked only after a read found no regular file, so an ordinary remote read costs nothing extra."""
+    file_ops = _get_file_ops(task_id)
+    if _file_ops_uses_host_paths(file_ops):
+        return None
+    cell = is_programmatic_read()
+    listing = remote_directory_listing(file_ops, path, structured=cell,
+                                       max_chars=None if cell else _get_max_read_chars())
+    return None if listing is None else json.dumps(listing, ensure_ascii=False)
+
+
+def _unread_reply(result, result_dict: dict, path: str, resolved_str: str, task_id: str) -> str | None:
+    """The whole answer when the read produced no text page: a remote folder's listing, a failure or a
+    binary file. None for an ordinary page. A failed read cannot establish whole-file knowledge."""
+    if result._not_regular and (listing := _remote_directory_listing(path, task_id)):
+        return listing
+    err = result_dict.get("error") or ""
+    if isinstance(err, str) and err.startswith("File not found:"):
+        result_dict.update(expired_archive_fields(path))
+        if "\n\n" in err:  # a missing-folder note: a cached miss rechecks only the file, so the note could go stale
+            return json.dumps(result_dict, ensure_ascii=False)
+        _record_not_found("read", resolved_str, task_id, json.dumps(result_dict, ensure_ascii=False))
+    if err or result_dict.get("is_binary"):
+        return json.dumps(result_dict, ensure_ascii=False)
+    return None
+
+
 def _read_page(file_ops, resolved, path, task_id, offset, limit, tail):
     """Resolve a tail before dedup; defer an ordinary page until we know it isn't cached."""
     host = _file_ops_uses_host_paths(file_ops)
@@ -856,16 +975,20 @@ def _remote_directory_or_error_json(file_ops, path: str, resolved_str: str, read
         listing = file_ops.list_directory(read_path, structured=cell, max_chars=None if cell else _get_max_read_chars(), offset=offset, limit=limit)
         if listing is not None:
             return json.dumps(listing, ensure_ascii=False)
+    if result._not_regular and (listing := _remote_directory_listing(path, task_id)):
+        return listing
     err = result_dict.get("error") or ""
     if isinstance(err, str) and err.startswith("File not found:"):
         result_dict.update(expired_archive_fields(path))
+        if "\n\n" in err:  # a missing-folder note: a cached miss rechecks only the file, so the note could go stale
+            return json.dumps(result_dict, ensure_ascii=False)
         _record_not_found("read", resolved_str, task_id, json.dumps(result_dict, ensure_ascii=False))
     if err or result_dict.get("is_binary"):
         return json.dumps(result_dict, ensure_ascii=False)
     return None
 
 
-def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default") -> str | dict:
+def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default") -> str | dict[str, Any]:
     """Read a file with pagination and line numbers.
 
     Guard order: NT/device-namespace prefix (raw string, no resolution) →
@@ -893,6 +1016,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                 f"Cannot read '{path}': this is a device file that would "
                 "block or produce infinite output.")
 
+        _entry = None if unanchored else _resolve_entry_for_task(path, task_id)
         _resolved = PurePosixPath(path) if unanchored else _resolve_path_for_task(path, task_id)
 
         # A read on a FIFO/socket blocks until the exec timeout: a self-shipped DoS.
@@ -916,14 +1040,14 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         if refused_or_listed is not None:
             return refused_or_listed
 
-        extracted = _read_extracted_document(path, _resolved, offset, limit, task_id, tail=tail)
+        extracted = _read_extracted_document(path, _resolved, offset, limit, task_id, tail=tail, entry_path=_entry)
         if extracted is not None:
             return extracted
 
         # The extension is a claim, so this message names only the extension;
         # the content-sniffing path names the actual magic-byte type.
         if has_binary_extension(str(_resolved)):
-            return tool_error(
+            return _remote_directory_listing(path, task_id) or tool_error(
                 f"Cannot read binary file '{path}' ({_resolved.suffix.lower()}). "
                 "Use vision_analyze for images, or terminal to inspect binary files.")
 
@@ -950,15 +1074,16 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         file_size = result_dict.get("file_size", 0)
         max_chars = _get_max_read_chars()
         # A cell's read is consumed by code (only what it prints enters context): no char budget.
-        if len(result.content or "") > max_chars and not is_programmatic_read():
+        uncut = result.content or ""
+        if len(uncut) > max_chars and not is_programmatic_read():
             result.content = _apply_char_budget(
                 result_dict, result.content or "", offset,
                 result_dict.get("total_lines", "unknown"), max_chars)
         redacted = False
         if result.content:
             unredacted = result.content
-            result.content = redact_sensitive_text(
-                unredacted, file_read=True, secret_file=_is_secret_file_arg(resolved_str))
+            result.content = _redact_page(
+                unredacted, uncut, getattr(result, "_cut_lines", {}), offset, _is_secret_file_arg(resolved_str))
             redacted = result.content != unredacted
             result_dict["content"] = result.content
         result_dict.update(cell_read_fields(result.content, is_programmatic_read(),
@@ -986,6 +1111,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
             end_line = offset + limit - 1
             if isinstance(total_lines, int) and total_lines > 0:
                 end_line = min(end_line, total_lines)
+        cont = _read_continuation(result_dict, offset, end_line)
         count = _record_successful_read(task_data, task_id, path, resolved_str, offset, limit,
                                         dedup_key, partial=(offset > 1) or bool(result_dict.get("truncated")),
                                         redacted=redacted or bool(result_dict.get("truncated_lines")),
@@ -993,14 +1119,15 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                                         version_before=version_before,
                                         snapshot=getattr(result, "_snapshot", None),
                                         uses_host=_file_ops_uses_host_paths(file_ops),
-                                        content=result.content)
+                                        content=result.content, continuation=cont)
         if count >= 4:
             return tool_error(
                 f"BLOCKED: You have read this exact file region {count} times in a row. "
                 "No content is returned for this repeated request. "
-                "STOP re-reading and proceed with your task.",
+                "STOP re-reading and proceed with your task." + (_continuation_note(cont) if cont else ""),
                 path=path,
                 already_read=count,
+                **(cont or {}),
                 **{GUARDRAIL_REFUSAL_KEY: True})
         if count >= 3:
             result_dict["_warning"] = (
@@ -1246,9 +1373,10 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     err = (_check_sensitive_path(path, task_id, resolved=_r_raw, expanded=_exp)
            or _check_binary_document_write(path, task_id, resolved=_r_raw)
            or _check_protected_instruction_write(
-               [path], task_id, preview, resolved_map=_resolved_raw_map, expanded_map=_expanded_map)
-           or _check_approval_required_write([path], task_id, preview, resolved_map=_resolved_raw_map)
-           or (None if cross_profile else _check_cross_profile_path(path, task_id, resolved=_r_raw)))
+               [path], task_id, preview, resolved_map=_resolved_raw_map, expanded_map=_expanded_map))
+    if not err and (refusal := _approval_required_write_refusal([path], task_id, preview, resolved_map=_resolved_raw_map)):
+        return tool_error(refusal["message"], **policy_stop_fields(refusal))
+    err = err or (None if cross_profile else _check_cross_profile_path(path, task_id, resolved=_r_raw))
     if not err and _is_internal_file_tool_content(content):
         err = ("Refusing to write internal read_file display text as file content. "
                "Strip read_file line-number prefixes or reconstruct the intended "
@@ -1460,14 +1588,13 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         _entry_paths = collected[2]
         _v4a_ops = _collect_v4a_header_ops(patch)
     _resolved_none_map, _resolved_raw_map, _expanded_map = _resolve_guard_paths(_paths_to_check, task_id)
-    precheck_err = _write_precheck_error(
+    if precheck := _write_precheck_refusal(
         _paths_to_check, _content_write_paths, task_id, cross_profile,
-        _patch_preview(path, old_string, new_string, patch if shape is PatchShape.V4A else None, _paths_to_check,
-                       task_id, replace_all),
+        _patch_preview(path, old_string, new_string, patch if shape is PatchShape.V4A else None,
+                       _paths_to_check, task_id, replace_all),
         resolved_map=_resolved_raw_map, expanded_map=_expanded_map,
-    )
-    if precheck_err:
-        return tool_error(precheck_err)
+    ):
+        return tool_error(precheck["message"], **policy_stop_fields(precheck))
     try:
         # Lock paths in sorted, deduplicated order so concurrent callers with
         # overlapping multi-file patches can't deadlock (every caller locks in
@@ -1622,7 +1749,10 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
                 is_secret = secret_cache.get(rp)
                 if is_secret is None:
                     is_secret = secret_cache[rp] = _is_secret_file_arg(rp)
-                m.content = redact_sensitive_text(m.content, file_read=True, secret_file=is_secret)
+                hide = partial(redact_sensitive_text, file_read=True, secret_file=is_secret)
+                if isinstance(m, PreviewMatch):
+                    m.seal(hide)
+                m.content = hide(m.content)
         # The path-grouped text block saves the model tokens; a cell also gets the match dicts, always
         # present for a content search (an empty list when nothing matched) so code can iterate them,
         # beside the grouped keys existing cells already read.
@@ -1734,7 +1864,7 @@ READ_FILE_SCHEMA = {
     # Firecrawl key is set, and the response-time NEEDS-OCR warning
     # (read_extract.py) names the missing pages when it is not, so the
     # schema has nothing to pre-teach.
-    "description": "Read a text file with line numbers and pagination, or list a directory. Use this instead of cat/head/tail/ls in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
+    "description": "Read a text file with line numbers and pagination, or list a directory. Use this instead of cat/head/tail/ls in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer; unpaginated PDFs attach natively on supported multimodal models), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
     "parameters": {
         "type": "object",
         "properties": {

@@ -37,6 +37,10 @@ _MAX_XLSX_COLS = 16_384  # Excel's own last column, XFD
 # workbook into gigabytes of tabs. A dense sheet cannot reach this many cells inside
 # MAX_DOCUMENT_BYTES; a sparse one over it keeps its first columns (at least 256) and says so.
 _MAX_XLSX_GRID_CELLS = 20_000_000
+# MAX_DOCUMENT_BYTES bounds the package on disk, not what its parts inflate to: repetitive XML packs
+# about 1000:1 and its parsed tree costs several times the inflated size again. A full 1,048,576-row
+# sheet of three short columns is about 145 MiB.
+MAX_PART_BYTES = 256 * 1024 * 1024
 
 _NS_W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _NS_S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -393,7 +397,7 @@ def _format_pdf_coverage_note(texts: Optional[list[str]], shown: str) -> str:
         "everything. For the gaps that matter, render just that range with "
         f"`pdftoppm -jpeg -r 150 -f <first> -l <last> {shlex.quote(shown)} $TMPDIR/page` "
         "and inspect each image with the vision_analyze tool, or use the "
-        "ocr-and-documents skill (marker-pdf) for bulk OCR of large "
+        "pdf skill (marker-pdf) for bulk OCR of large "
         "ranges.]\n")
 
 
@@ -564,8 +568,11 @@ def _read_zip_member_bounded(
 ) -> bytes:
     """Read a zip member with strict decompressed size bounds to prevent zip bombs."""
     info = zf.getinfo(name)
+    # OOXML parts are stored or deflated; other methods cannot all be inflated a bounded piece at a time.
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ExtractionError(f"{name} is packed with a method other than stored or deflate")
     remaining = budget[0] if budget is not None else _MAX_ZIP_TOTAL_BYTES
-    limit = min(max_member_bytes, remaining)
+    limit = min(max_member_bytes, MAX_PART_BYTES, remaining)
     if info.file_size > limit or limit <= 0:
         raise ExtractionError(
             f"Archive member '{name}' exceeds safe decompressed size limit ({info.file_size} > {max(limit, 0)} bytes)"

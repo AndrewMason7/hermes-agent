@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import stat
+import subprocess
 from typing import Callable, Iterable, Optional
 
 from tools.builtin.files.models import (
@@ -24,6 +25,8 @@ from tools.builtin.files.models import (
 )
 
 _UTF8_BOM = b"\xef\xbb\xbf"
+# What both write lanes say after a directory target's path.
+DIRECTORY_TARGET_ERROR = "is a directory, not a file. Pass the path of a file inside it."
 
 
 def _open_regular(path: str) -> Optional[int]:
@@ -62,12 +65,19 @@ def atomic_write_shell_script(
     q_path: str,
     tmpl: str,
     *,
+    expected_size: Optional[int] = None,
     hash_sentinel: Optional[str] = None,
 ) -> str:
     """POSIX shell script for atomic writes: resolves symlinks, refuses dirs/FIFOs/devices,
-    keeps existing modes (or ``=rw`` minus umask on new files), and cleans up ``$tmp`` on exit.
+    keeps existing modes (or ``=rw`` minus umask on new files), checks transferred byte count
+    when ``expected_size`` is given, and cleans up ``$tmp`` on exit.
     When ``hash_sentinel`` is given, emits a fenced post-``mv`` sha256 of ``"$t"`` without
     failing the committed write if hashing is unavailable."""
+    size_check = (
+        f'[ "$(wc -c < "$tmp")" -eq {expected_size} ] '
+        '|| { echo "only part of the content arrived; the file was not changed" >&2; exit 1; }; '
+        if expected_size is not None else ""
+    )
     script = (
         "set -e; "
         f"d={q_parent}; t={q_path}; "
@@ -78,7 +88,7 @@ def atomic_write_shell_script(
         "fi; "
         't="$rt"; d="$(dirname "$t")"; '
         "fi; "
-        'if [ -d "$t" ]; then echo "Cannot write \'$t\': path is a directory." >&2; exit 1; '
+        f'if [ -d "$t" ]; then printf "%s" "$t {DIRECTORY_TARGET_ERROR}"; exit 1; '
         'elif [ -e "$t" ] && [ ! -f "$t" ]; then echo "Cannot write \'$t\': not a regular file (FIFO, socket, or device)." >&2; exit 1; fi; '
         'mkdir -p "$d"; '
         'tmp="$(mktemp -p "$d" ' + tmpl + ' 2>/dev/null '
@@ -91,6 +101,7 @@ def atomic_write_shell_script(
         '[ -n "$m" ] && chmod "$m" "$tmp" 2>/dev/null || true; '
         "fi; "
         'cat > "$tmp"; '
+        f"{size_check}"
         'if [ ! -e "$t" ]; then chmod "=rw" "$tmp" 2>/dev/null || true; fi; '
         'mv -f -- "$tmp" "$t"; '
         "trap - EXIT"
@@ -99,6 +110,24 @@ def atomic_write_shell_script(
         hash_cmd = sha256_shell_script('"$t"')
         script += f"; echo {hash_sentinel}; {hash_cmd} || true"
     return script
+
+
+def read_capped(path: str, limit: int) -> Optional[bytes]:
+    """Read in a child: closing even a hard link here could release our SQLite locks."""
+    if not os.path.isabs(path):
+        return None
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= limit:
+            return None
+        # One extra byte detects growth. Fall back to the backend on any size change.
+        data = subprocess.check_output(
+            ["/usr/bin/head", "-c", str(st.st_size + 1), "--", path],
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, env={"LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return data if len(data) == st.st_size else None
 
 
 def atomic_write(path: str, data: bytes) -> Optional[str]:
@@ -113,6 +142,8 @@ def atomic_write(path: str, data: bytes) -> Optional[str]:
     0o600 and ``fchmod``-ed to the target's mode, so a private file's new contents are never readable
     through a wider temp (the shell script's ``mktemp`` 0600 temp gave the same guarantee)."""
     target = os.path.realpath(path) if os.path.islink(path) else path
+    if os.path.isdir(target):
+        return f"{target} {DIRECTORY_TARGET_ERROR}"
     parent = os.path.dirname(target) or "."
     try:
         os.makedirs(parent, exist_ok=True)
@@ -228,7 +259,7 @@ def write_probe_shell_script(
         body_cmd = ":"
     return (
         f"if [ -f {arg} ]; then "
-        f"head -c 3 -- {arg} 2>/dev/null | base64 2>/dev/null; echo {sentinel}; "
+        f"head -c 4 -- {arg} 2>/dev/null | base64 2>/dev/null; echo {sentinel}; "
         f"{body_cmd}; "
         f"else echo {missing_sentinel}; fi"
     )
@@ -461,6 +492,7 @@ def scan_page_stream(
 
 
 __all__ = [
+    "DIRECTORY_TARGET_ERROR",
     "atomic_write",
     "atomic_write_shell_script",
     "check_regular_target",
@@ -472,6 +504,7 @@ __all__ = [
     "probe",
     "probe_regular_file_native",
     "rank_similar_files",
+    "read_capped",
     "read_file_raw_native",
     "read_probe_shell_script",
     "scan_page_stream",

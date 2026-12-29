@@ -1,9 +1,8 @@
-"""Unified native multimodal routing mounted onto upstream ``agent.media_input`` and ``agent.models_dev``.
+"""Unified native multimodal routing for video, audio, and PDF capabilities.
 
-Audio and video capability decisions delegate directly to upstream's ``agent.media_input``
-(``lookup_supports_audio`` / ``lookup_supports_video`` / ``decide_media_input_mode``), while
-keeping ``andrew/live``'s exclusive Gemini/Anthropic route predicates and native PDF routing
-isolated in an upstream-untouched module.
+Applies explicit config / ``model_overrides`` precedence, queries ``models_dev`` (and delegates
+Nous Portal audio/video lookups to ``agent.media_input``), and falls back to native Gemini
+(2.5+) and Anthropic PDF route predicates on catalog misses.
 """
 from __future__ import annotations
 
@@ -70,6 +69,17 @@ def _entry_base_url(entry: dict[str, Any]) -> str:
     return ""
 
 
+def _profile_for_provider(provider: str) -> Any:
+    """Resolve a registered ``ProviderProfile`` lazily without hardcoding plugin slugs."""
+    if not provider:
+        return None
+    try:
+        from providers import get_provider_profile
+        return get_provider_profile(provider) or get_provider_profile(provider.lower())
+    except (ImportError, KeyError, TypeError, ValueError, RuntimeError, AttributeError):
+        return None
+
+
 def _provider_base_url_for_video_route(
     cfg: Optional[dict[str, Any]], provider: str, base_url: str = "",
 ) -> str:
@@ -79,22 +89,25 @@ def _provider_base_url_for_video_route(
     p_low = _ir._clean_str(provider).lower()
     if _ir._runtime_main("provider").lower() == p_low and (rt_url := _ir._runtime_main("base_url")):
         return rt_url
-    if not isinstance(cfg, dict):
-        return ""
-    model_cfg = _ir._dict_or_empty(cfg.get("model"))
-    cfg_provider = _ir._clean_str(model_cfg.get("provider")).lower()
-    if (not cfg_provider or cfg_provider == p_low) and (m_url := _entry_base_url(model_cfg)):
-        return m_url
-    providers_cfg = _ir._dict_or_empty(cfg.get("providers"))
-    names = [provider, p_low]
-    if p_low in _GEMINI_NATIVE_VIDEO_PROVIDERS:
-        names.extend(("gemini", "google"))
-    for name in dict.fromkeys(filter(None, names)):
-        if p_url := _entry_base_url(_ir._dict_or_empty(providers_cfg.get(name))):
-            return p_url
-    for entry in _ir._custom_provider_entries(cfg, (provider, p_low)):
-        if c_url := _entry_base_url(entry):
-            return c_url
+    if isinstance(cfg, dict):
+        model_cfg = _ir._dict_or_empty(cfg.get("model"))
+        cfg_provider = _ir._clean_str(model_cfg.get("provider")).lower()
+        if (not cfg_provider or cfg_provider == p_low) and (m_url := _entry_base_url(model_cfg)):
+            return m_url
+        providers_cfg = _ir._dict_or_empty(cfg.get("providers"))
+        names = [provider, p_low]
+        if p_low in _GEMINI_NATIVE_VIDEO_PROVIDERS:
+            names.extend(("gemini", "google"))
+        for name in dict.fromkeys(filter(None, names)):
+            if p_url := _entry_base_url(_ir._dict_or_empty(providers_cfg.get(name))):
+                return p_url
+        for entry in _ir._custom_provider_entries(cfg, (provider, p_low)):
+            if c_url := _entry_base_url(entry):
+                return c_url
+    profile = _profile_for_provider(provider)
+    if profile is not None:
+        if prof_url := _ir._clean_str(getattr(profile, "base_url", "")):
+            return prof_url
     return ""
 
 
@@ -207,13 +220,52 @@ def _config_modality_override(
     return None
 
 
+def _catalog_supports_modality(
+    canonical: str,
+    model_clean: str,
+    cfg: Optional[dict[str, Any]],
+    modality: str,
+    *,
+    allow_network: bool = False,
+) -> Optional[bool]:
+    """Check ``models_dev.get_model_info`` for *modality* without letting synthetic
+    ``_UNKNOWN_MODEL_BASE`` rows (e.g. from unrelated ``model_overrides._default.context_window``)
+    masquerade as an authoritative catalog ``False``."""
+    if not canonical or not model_clean:
+        return None
+    lookup_model = model_clean
+    if canonical == "openai-codex":
+        from agent.model_metadata import strip_codex_context_variant_suffix
+        lookup_model = strip_codex_context_variant_suffix(model_clean) or model_clean
+    from agent.models_dev import get_model_info
+    try:
+        info = get_model_info(canonical, lookup_model, allow_network=allow_network, config=cfg)
+    except (ImportError, OSError, ValueError, TypeError, RuntimeError, AttributeError) as exc:
+        logger.debug("native_media_routing: %s lookup failed for %s:%s — %s", modality, canonical, model_clean, exc)
+        return None
+    if info is None:
+        return None
+    if modality in info.input_modalities:
+        return True
+    # Distinguish a real catalog model that genuinely lacks *modality* from a synthetic
+    # _UNKNOWN_MODEL_BASE entry created only by unrelated model_overrides (e.g. context_window).
+    base_cfg: dict[str, Any] = {**cfg, "model_overrides": {}} if isinstance(cfg, dict) else {"model_overrides": {}}
+    try:
+        base_info = get_model_info(canonical, lookup_model, allow_network=False, config=base_cfg)
+    except (ImportError, OSError, ValueError, TypeError, RuntimeError, AttributeError):
+        base_info = None
+    if base_info is None:
+        return None
+    return False
+
+
 def _lookup_supports_pdf(
     provider: str,
     model: str,
     cfg: Optional[dict[str, Any]] = None,
     *,
     requested_provider: str = "",
-    allow_network: bool = True,
+    allow_network: bool = False,
     base_url: str = "",
     api_mode: str = "",
 ) -> Optional[bool]:
@@ -234,19 +286,9 @@ def _lookup_supports_pdf(
     )
     if mo_override is not None:
         return mo_override
-    if canonical and model_clean:
-        lookup_model = model_clean
-        if canonical == "openai-codex":
-            from agent.model_metadata import strip_codex_context_variant_suffix
-            lookup_model = strip_codex_context_variant_suffix(model_clean) or model_clean
-        from agent.models_dev import get_model_info
-        try:
-            info = get_model_info(canonical, lookup_model, allow_network=allow_network)
-        except (ImportError, OSError, ValueError, TypeError, RuntimeError, AttributeError) as exc:
-            logger.debug("native_media_routing: pdf lookup failed for %s:%s — %s", provider_clean, model_clean, exc)
-            info = None
-        if info is not None:
-            return info.supports_pdf()
+    verdict = _catalog_supports_modality(canonical, model_clean, cfg, "pdf", allow_network=allow_network)
+    if verdict is not None:
+        return verdict
     mo_default = _model_override_modality(
         cfg, provider_clean, model_clean, "supports_pdf", requested_provider=requested_clean, default_only=True,
     )
@@ -254,7 +296,7 @@ def _lookup_supports_pdf(
         return mo_default
     if (
         _is_native_gemini_user_media_route(provider_clean, model_clean, cfg, base_url=base_url)
-        or _is_native_anthropic_pdf_route(provider_clean, model_clean, base_url=base_url, api_mode=api_mode)
+        or _is_native_anthropic_pdf_route(provider_clean, model_clean, cfg, base_url=base_url, api_mode=api_mode)
     ):
         return True
     return None
@@ -266,12 +308,11 @@ def _lookup_supports_video(
     cfg: Optional[dict[str, Any]] = None,
     *,
     requested_provider: str = "",
-    allow_network: bool = True,
+    allow_network: bool = False,
     base_url: str = "",
 ) -> Optional[bool]:
-    """Delegate video capability lookup to upstream ``agent.media_input.lookup_supports_video``
-    with explicit config/model_overrides precedence and native Gemini fallback on catalog miss."""
-    del allow_network  # upstream get_model_info defaults to allow_network=False (hot path)
+    """Resolve video capability with explicit config/model_overrides precedence, catalog lookup
+    (including Nous Portal), and native Gemini fallback on catalog miss."""
     provider_clean = _ir._clean_str(provider)
     model_clean = _ir._clean_str(model)
     requested_clean = _resolve_requested_provider(provider_clean, model_clean, requested_provider)
@@ -288,7 +329,10 @@ def _lookup_supports_video(
     )
     if mo_override is not None:
         return mo_override
-    verdict = _media_input.lookup_supports_video(provider_clean, model_clean, cfg, requested_provider=requested_clean)
+    if canonical == "nous":
+        verdict = _media_input.lookup_supports_video(provider_clean, model_clean, cfg, requested_provider=requested_clean)
+    else:
+        verdict = _catalog_supports_modality(canonical, model_clean, cfg, "video", allow_network=allow_network)
     if verdict is not None:
         return verdict
     mo_default = _model_override_modality(
@@ -307,12 +351,11 @@ def _lookup_supports_audio(
     cfg: Optional[dict[str, Any]] = None,
     *,
     requested_provider: str = "",
-    allow_network: bool = True,
+    allow_network: bool = False,
     base_url: str = "",
 ) -> Optional[bool]:
-    """Delegate audio capability lookup to upstream ``agent.media_input.lookup_supports_audio``
-    with explicit config/model_overrides precedence and native Gemini fallback on catalog miss."""
-    del allow_network
+    """Resolve audio capability with explicit config/model_overrides precedence, catalog lookup
+    (including Nous Portal), and native Gemini fallback on catalog miss."""
     provider_clean = _ir._clean_str(provider)
     model_clean = _ir._clean_str(model)
     requested_clean = _resolve_requested_provider(provider_clean, model_clean, requested_provider)
@@ -329,7 +372,10 @@ def _lookup_supports_audio(
     )
     if mo_override is not None:
         return mo_override
-    verdict = _media_input.lookup_supports_audio(provider_clean, model_clean, cfg, requested_provider=requested_clean)
+    if canonical == "nous":
+        verdict = _media_input.lookup_supports_audio(provider_clean, model_clean, cfg, requested_provider=requested_clean)
+    else:
+        verdict = _catalog_supports_modality(canonical, model_clean, cfg, "audio", allow_network=allow_network)
     if verdict is not None:
         return verdict
     mo_default = _model_override_modality(
@@ -340,6 +386,28 @@ def _lookup_supports_audio(
     if _is_native_gemini_user_media_route(provider_clean, model_clean, cfg, base_url=base_url):
         return True
     return None
+
+
+def _is_gemini_multimodal_model(model: str) -> bool:
+    """True for Gemini 2.5+ multimodal chat models (and rolling ``gemini-*-latest`` aliases;
+    excludes legacy 1.x/2.0, Gemma, Imagen, Veo, embedding, and TTS slugs)."""
+    from agent.gemini_model_family import bare_gemini_model_id, gemini_version
+
+    bare = bare_gemini_model_id(model).lower()
+    if not bare.startswith("gemini-") or "embedding" in bare or bare.endswith("-tts"):
+        return False
+    ver = gemini_version(bare)
+    return ver >= (2, 5) or (ver == (0, 0) and bare.endswith("-latest"))
+
+
+def _provider_is_native_gemini_profile(provider: str) -> bool:
+    profile = _profile_for_provider(provider)
+    if profile is None:
+        return False
+    prof_mode = _ir._clean_str(getattr(profile, "api_mode", "")).lower()
+    if prof_mode in ("gemini_native", "google_interactions"):
+        return True
+    return _ir._clean_str(getattr(profile, "models_dev_id", "")).lower() == "google"
 
 
 def is_native_gemini_video_route(
@@ -364,7 +432,7 @@ def is_native_gemini_video_route(
     resolved_url = _provider_base_url_for_video_route(cfg, p, base_url=base_url)
     if resolved_url:
         return is_native_gemini_base_url(resolved_url)
-    return p in _GEMINI_NATIVE_VIDEO_PROVIDERS
+    return p in _GEMINI_NATIVE_VIDEO_PROVIDERS or _provider_is_native_gemini_profile(provider)
 
 
 def _is_native_gemini_user_media_route(
@@ -374,21 +442,48 @@ def _is_native_gemini_user_media_route(
     *,
     base_url: str = "",
 ) -> bool:
-    """True when the route speaks native Gemini REST/Interactions for user-turn media (including Gemini 2.5+)."""
+    """True when the route speaks native Gemini REST/Interactions for a Gemini multimodal model (2.5+)."""
     p = _ir._clean_str(provider).lower()
     m = _ir._clean_str(model)
-    if not p or not m:
+    if not p or not m or not _is_gemini_multimodal_model(m):
         return False
     from agent.gemini_urls import is_native_gemini_base_url
     resolved_url = _provider_base_url_for_video_route(cfg, p, base_url=base_url)
     if resolved_url:
         return is_native_gemini_base_url(resolved_url)
-    return p in _GEMINI_NATIVE_VIDEO_PROVIDERS
+    return p in _GEMINI_NATIVE_VIDEO_PROVIDERS or _provider_is_native_gemini_profile(provider)
+
+
+def _resolve_anthropic_base_url(
+    cfg: Optional[dict[str, Any]], provider: str, base_url: str = "",
+) -> str:
+    """Resolve effective base_url for an Anthropic route from explicit arg or ``cfg``."""
+    if explicit := _ir._clean_str(base_url):
+        return explicit
+    if not isinstance(cfg, dict):
+        return ""
+    p_low = _ir._clean_str(provider).lower()
+    providers_cfg = _ir._dict_or_empty(cfg.get("providers"))
+    names = [provider, p_low]
+    if p_low in _ANTHROPIC_PDF_PROVIDERS:
+        names.append("anthropic")
+    for name in dict.fromkeys(filter(None, names)):
+        if p_url := _entry_base_url(_ir._dict_or_empty(providers_cfg.get(name))):
+            return p_url
+    model_cfg = _ir._dict_or_empty(cfg.get("model"))
+    cfg_provider = _ir._clean_str(model_cfg.get("provider")).lower()
+    if cfg_provider and cfg_provider == p_low and (m_url := _entry_base_url(model_cfg)):
+        return m_url
+    for entry in _ir._custom_provider_entries(cfg, (provider, p_low)):
+        if c_url := _entry_base_url(entry):
+            return c_url
+    return ""
 
 
 def _is_native_anthropic_pdf_route(
     provider: str,
     model: str,
+    cfg: Optional[dict[str, Any]] = None,
     *,
     base_url: str = "",
     api_mode: str = "",
@@ -397,7 +492,7 @@ def _is_native_anthropic_pdf_route(
     if not _ir._clean_str(model):
         return False
     p = _ir._clean_str(provider).lower()
-    clean_url = _ir._clean_str(base_url)
+    clean_url = _resolve_anthropic_base_url(cfg, p, base_url=base_url)
     if p in _ANTHROPIC_PDF_PROVIDERS:
         if api_mode and api_mode != "anthropic_messages":
             return False
@@ -494,7 +589,7 @@ def supports_pdf_in_user_turns(
     """Whether provider+model accepts native PDF documents inside user-turn messages."""
     if api_mode in ("bedrock_converse", "codex_responses"):
         return False
-    if _is_native_anthropic_pdf_route(provider, model, base_url=base_url, api_mode=api_mode):
+    if _is_native_anthropic_pdf_route(provider, model, cfg, base_url=base_url, api_mode=api_mode):
         return True
     if api_mode == "anthropic_messages":
         return False
@@ -507,12 +602,13 @@ def decide_video_input_mode(
     cfg: Optional[dict[str, Any]],
     *,
     requested_provider: str = "",
-    allow_network: bool = True,
+    allow_network: bool = False,
     base_url: str = "",
     api_mode: str = "",
 ) -> str:
     """Return ``"native"`` or ``"text"`` for video input routing (``"auxiliary"`` coerces to ``"text"``)."""
-    del api_mode
+    if api_mode in ("anthropic_messages", "bedrock_converse", "codex_app_server"):
+        return "text"
     mode_cfg = _coerce_video_mode(_ir._dict_or_empty(_ir._dict_or_empty(cfg).get("agent")).get("video_input_mode"))
     if mode_cfg != "auto":
         return mode_cfg
@@ -533,12 +629,13 @@ def decide_audio_input_mode(
     cfg: Optional[dict[str, Any]],
     *,
     requested_provider: str = "",
-    allow_network: bool = True,
+    allow_network: bool = False,
     base_url: str = "",
     api_mode: str = "",
 ) -> str:
     """Return ``"native"`` or ``"text"`` for audio input routing (``"auxiliary"`` coerces to ``"text"``)."""
-    del api_mode
+    if api_mode in ("anthropic_messages", "bedrock_converse", "codex_app_server"):
+        return "text"
     mode_cfg = _coerce_audio_mode(_ir._dict_or_empty(_ir._dict_or_empty(cfg).get("agent")).get("audio_input_mode"))
     if mode_cfg != "auto":
         return mode_cfg
@@ -557,7 +654,7 @@ def decide_pdf_input_mode(
     cfg: Optional[dict[str, Any]],
     *,
     requested_provider: str = "",
-    allow_network: bool = True,
+    allow_network: bool = False,
     base_url: str = "",
     api_mode: str = "",
 ) -> str:
@@ -565,6 +662,8 @@ def decide_pdf_input_mode(
     mode_cfg = _coerce_pdf_mode(_ir._dict_or_empty(_ir._dict_or_empty(cfg).get("agent")).get("pdf_input_mode"))
     if mode_cfg != "auto":
         return mode_cfg
+    if api_mode and not supports_pdf_in_user_turns(provider, model, cfg, base_url=base_url, api_mode=api_mode):
+        return "text"
     return (
         "native"
         if _lookup_supports_pdf(

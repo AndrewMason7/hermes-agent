@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re as _re
+from pathlib import Path
 
 from .method_ctx import HandlerRegistry, bind_module
 
@@ -294,6 +295,15 @@ def _referenced_in_place(session: dict, path: Path, workspace: Path, *, staged: 
     return not is_staged_upload(Path(profile_home) if profile_home else _hermes_home, path)
 
 
+def _file_has_bytes(path: os.PathLike[str], payload: bytes) -> bool:
+    """Whether the file at *path* holds exactly *payload*. An unreadable file does not."""
+    try:
+        with open(path, "rb") as source:
+            return os.fstat(source.fileno()).st_size == len(payload) and source.read(len(payload) + 1) == payload
+    except OSError:
+        return False
+
+
 def _decode_inline_attachment_data_url(data_url: str, *, max_bytes: int | None) -> bytes:
     """Decode an inline base64 data URL (any media type) under the attachment byte cap."""
     import binascii as _binascii
@@ -307,9 +317,20 @@ def _decode_inline_attachment_data_url(data_url: str, *, max_bytes: int | None) 
         raise ValueError("invalid data_url payload") from exc
 
 
+def _inline_attachment_payload(
+    raw_bytes: bytes | None, data_url: str, max_bytes: int | None,
+) -> bytes:
+    """Validate direct raw bytes or decode an inline data URL under ``max_bytes``."""
+    if raw_bytes is None:
+        return _decode_inline_attachment_data_url(data_url, max_bytes=max_bytes)
+    if max_bytes is not None and len(raw_bytes) > max_bytes:
+        raise ValueError(_too_large("attachment", len(raw_bytes), max_bytes))
+    return raw_bytes
+
+
 def _stage_session_file_attachment(
     session: dict, *, raw_path: str, data_url: str, name: str, max_bytes: int | None = None,
-    staged: bool = False,
+    staged: bool = False, raw_bytes: bytes | None = None,
 ) -> tuple[Path, bool]:
     """Make a desktop file attachment available to the gateway agent: ``(stored_path, uploaded)``.
     Inside the workspace -> as-is; gateway-visible but outside -> copied into ``attachments/``
@@ -317,7 +338,12 @@ def _stage_session_file_attachment(
     gateway -> ``data_url`` bytes decoded into ``attachments/``. A browser upload (*staged*, or a
     path in the profile's ``uploads/``) is always copied. ``max_bytes`` caps the copy of a
     browser upload; a host file is copied whatever its size, inline bytes up to
-    ``_ATTACHMENT_MAX_BYTES``."""
+    ``_ATTACHMENT_MAX_BYTES``.
+
+    A client sends ``data_url`` with a path after reading the file itself, so those bytes are the
+    attachment: this host's file at the same path may be another file (two machines, one user name,
+    both with ``~/Downloads/handoff.md`` -- #142876). It is used only when its bytes are the same,
+    which keeps a workspace file picked over a remote connection a reference to that file."""
     workspace = Path(_session_cwd(session)).resolve()
     resolved = None
     if raw_path:
@@ -335,11 +361,19 @@ def _stage_session_file_attachment(
                 resolved = Path(found).resolve() if found is not None else None
     source_handle = None
     payload: bytes | None = None
-    if resolved is not None:
+    if raw_bytes is not None or data_url:
+        payload = _inline_attachment_payload(raw_bytes, data_url, max_bytes)
+        if (resolved is not None and _referenced_in_place(session, resolved, workspace, staged=staged)
+                and _file_has_bytes(resolved, payload)):
+            return resolved, False
+        filename = _sanitize_attachment_name(name or Path(str(raw_path or "")).name)
+    elif resolved is None:
+        raise ValueError("file not found on gateway and no data_url provided")
+    else:
         try:
             # Verify/open the source before returning in-place or allocating in attachments/ so
             # source EPERM (e.g. macOS TCC on ~/Downloads or ~/Desktop, even when workspace is ~)
-            # stays distinct from destination storage errors and triggers the byte fallback.
+            # stays distinct from destination storage errors and triggers the client's byte fallback.
             if _referenced_in_place(session, resolved, workspace, staged=staged):
                 with resolved.open("rb"):
                     pass
@@ -350,14 +384,7 @@ def _stage_session_file_attachment(
                 payload = _read_attachment_bytes(resolved, max_bytes)
             filename = resolved.name
         except PermissionError as exc:
-            if not data_url:
-                raise AttachmentReadPermissionError(resolved, exc) from exc
-            resolved = None
-    if resolved is None:
-        if not data_url:
-            raise ValueError("file not found on gateway and no data_url provided")
-        payload = _decode_inline_attachment_data_url(data_url, max_bytes=max_bytes)
-        filename = _sanitize_attachment_name(name or Path(str(raw_path or "")).name)
+            raise AttachmentReadPermissionError(resolved, exc) from exc
     try:
         root = _session_home_dir(session, "attachments")
         root.mkdir(parents=True, exist_ok=True)

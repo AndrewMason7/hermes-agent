@@ -296,3 +296,43 @@ def test_file_uri_single_unquote_and_nt_namespace_safety(tmp_path):
         ):
             assert budget._image_key(nt_uri).startswith("nt:")
     assert not any("attacker.example" in p or "pipe" in p.lower() for p in resolved_calls)
+
+
+def test_image_key_normalizes_url_scheme_and_host_case(monkeypatch):
+    """Mixed-case URL scheme/host map to one repeat-cap key while preserving path/query case."""
+    from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
+
+    k_upper = budget._image_key("HTTPS://EXAMPLE.COM/Media/Clip.mp4#t=10")
+    k_lower = budget._image_key("https://example.com/Media/Clip.mp4")
+    k_diff_path = budget._image_key("https://example.com/media/clip.mp4")
+    assert k_upper == k_lower == "url:https://example.com/Media/Clip.mp4"
+    assert k_diff_path != k_lower
+
+    k_v6_upper = budget._image_key("HTTPS://[2001:DB8::1]:8443/Video.MP4?Token=AbC#frag")
+    k_v6_lower = budget._image_key("https://[2001:db8::1]:8443/Video.MP4?Token=AbC")
+    assert k_v6_upper == k_v6_lower
+
+    monkeypatch.setenv(DELEGATED_CHILD_ENV_MARKER, "1")
+    monkeypatch.setenv("HERMES_SESSION_ID", "url-case-cap")
+    _write_config("vision:\n  max_calls_per_image: 1\n")
+    refusal1, _ = budget.reserve_embed("HTTPS://EXAMPLE.COM/Media/Clip.mp4")
+    refusal2, _ = budget.reserve_embed("https://example.com/Media/Clip.mp4")
+    assert refusal1 is None
+    assert refusal2 is not None
+
+
+def test_image_payload_is_strictly_image_only_by_default():
+    """compaction.media._image_payload defaults to images_only=True so PDFs/audio/video never enter image dedup."""
+    from agent.compaction.media import _image_payload
+
+    msg = {
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,IMGDATA"}},
+            {"type": "document", "mime_type": "application/pdf", "data": "PDFDATA"},
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,VIDDATA"}},
+            {"type": "audio", "mime_type": "audio/mpeg", "data": "AUDDATA"},
+        ],
+    }
+    assert _image_payload(msg) == ["data:image/png;base64,IMGDATA"]
+    assert len(_image_payload(msg, images_only=False)) == 4

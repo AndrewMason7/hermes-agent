@@ -188,11 +188,22 @@ def test_ssh_scp_and_tar_include_option_terminators(monkeypatch, tmp_path):
     assert "--" in captured[0]
     assert captured[0].index("--") < captured[0].index("-dash.txt")
 
+    import io
+
     tar_cmds = []
-    monkeypatch.setattr(
-        "terminal_backends.ssh.subprocess.run",
-        lambda cmd, **kw: tar_cmds.append(cmd) or SimpleNamespace(returncode=0, stdout=b"", stderr=b""),
-    )
+
+    class _FakePopen:
+        def __init__(self, cmd, **kw):
+            tar_cmds.append(cmd)
+            self.stdout = io.BytesIO(b"")
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr("terminal_backends.ssh.subprocess.Popen", _FakePopen)
     env._ssh_bulk_download(tmp_path / "out.tar")
     assert " -C / -- " in tar_cmds[0][-1]
 

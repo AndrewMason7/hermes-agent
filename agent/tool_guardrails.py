@@ -21,8 +21,8 @@ from typing import Any, Mapping
 
 from utils import safe_json_loads
 from tools.results import (
-    GUARDRAIL_REFUSAL_KEY, shape_failure_error, file_mutation_result_landed, has_failure_marker, is_guardrail_refusal, is_rate_limited,
-    is_user_decline, tool_may_have_side_effect)
+    GUARDRAIL_REFUSAL_KEY, shape_failure_error, file_mutation_result_landed, has_failure_marker, is_guardrail_refusal,
+    is_policy_stop, is_rate_limited, is_user_decline, tool_may_have_side_effect)
 from session_rules.turns import _is_multimodal_tool_result
 
 
@@ -473,7 +473,9 @@ class ToolCallGuardrailController:
                 return self._decide("halt", "same_tool_failure_halt", tool_name, same_count, signature)
             if warnings and not throttled and exact_count >= self.config.exact_failure_warn_after:
                 return self._decide("warn", "repeated_exact_failure_warning", tool_name, exact_count, signature)
-            if warnings and same_count >= self.config.same_tool_failure_warn_after:
+            # The approval policy's stop (``is_policy_stop``) already told the model to stop trying
+            # variations; the recovery hint below would tell it to try them. Other failures keep it.
+            if warnings and same_count >= self.config.same_tool_failure_warn_after and not is_policy_stop(result):
                 return self._decide(
                     "warn", "same_tool_failure_warning", tool_name, same_count, signature,
                     message=_tool_failure_recovery_hint(tool_name, same_count),
@@ -636,10 +638,12 @@ class ToolCallGuardrailController:
         return None
 
     def release_dropped_result(self, messages: list[dict[str, Any]] | None = None) -> None:
-        """After context reduction: when the result a stub would name is no longer whole in *messages*
-        (None: nothing earlier is replayed), the next identical one is delivered whole. A result saved to
-        a file keeps its stub, which names the file. Loop counters are kept, so repeating a call across
-        compactions is still steered."""
+        """After context reduction: repeat-read counts restart, because the read refusal says the result is
+        "already above" and that may no longer be true (#146217). When the result a stub would name is no longer whole
+        in *messages* (None: nothing earlier is replayed), the next identical one is delivered whole. A
+        result saved to a file keeps its stub, which names the file. Failure counts, per-turn caps and the
+        advisory streak of back-to-back identical calls are kept."""
+        self._no_progress.clear()
         first_id = self._identical_streak_first_call_id
         sig, size = self._identical_streak_sig, self._identical_streak_result_len
         if sig is None or size < IDENTICAL_RESULT_STUB_MIN_CHARS or first_id in self._persisted_result_paths:
@@ -809,10 +813,56 @@ def _without_identifiers(value: Any) -> Any:
     return value
 
 
+_MULTIMODAL_HASH_CHUNK = 1_048_576
+
+
+def _multimodal_result_hash(result: dict[str, Any], *, strip_identifiers: bool) -> str:
+    """Streaming SHA-256 fingerprint for ``_multimodal`` dicts without a 20 MiB ``json.dumps``."""
+    hasher = hashlib.sha256()
+
+    def _feed_str(value: str) -> None:
+        hasher.update(f"S{len(value)}:".encode("ascii"))
+        for offset in range(0, len(value), _MULTIMODAL_HASH_CHUNK):
+            hasher.update(value[offset:offset + _MULTIMODAL_HASH_CHUNK].encode("utf-8", "surrogatepass"))
+        hasher.update(b";")
+
+    def _feed(value: Any) -> None:
+        if value is None:
+            hasher.update(b"N;")
+        elif isinstance(value, bool):
+            hasher.update(b"T;" if value else b"F;")
+        elif isinstance(value, int):
+            hasher.update(f"I{value};".encode("ascii"))
+        elif isinstance(value, float):
+            hasher.update(f"R{value!r};".encode("ascii"))
+        elif isinstance(value, str):
+            _feed_str(value)
+        elif isinstance(value, (list, tuple)):
+            hasher.update(f"L{len(value)}[".encode("ascii"))
+            for item in value:
+                _feed(item)
+            hasher.update(b"]")
+        elif isinstance(value, dict):
+            hasher.update(b"D{")
+            for k in sorted(value.keys(), key=lambda key: (type(key).__name__, str(key))):
+                if strip_identifiers and _is_identifier_key(k):
+                    continue
+                _feed(k)
+                _feed(value[k])
+            hasher.update(b"}")
+        else:
+            _feed_str(str(value))
+
+    _feed(result)
+    return hasher.hexdigest()
+
+
 def _replay_result_hash(result: Any) -> str:
     """Fingerprint of a successful result for the successful-replay streak: identifier fields
     (``comment_id``, ``url``, ``created_at``) are dropped, so a re-posted comment still matches
     while a poll whose progress or state changed does not."""
+    if isinstance(result, dict) and result.get("_multimodal") is True:
+        return _multimodal_result_hash(result, strip_identifiers=True)
     parsed = result if isinstance(result, (dict, list)) else safe_json_loads(result if isinstance(result, str) else "")
     if parsed is None:
         return _sha256(str(result or ""))
@@ -822,6 +872,8 @@ def _replay_result_hash(result: Any) -> str:
 def _result_hash(result: Any, tool_name: str = "") -> str:
     if isinstance(result, dict):
         parsed = _without_execute_code_metadata(result) if tool_name == "execute_code" else result
+        if parsed.get("_multimodal") is True:
+            return _multimodal_result_hash(parsed, strip_identifiers=False)
         return _sha256(_canonical_json(parsed))
     if not isinstance(result, str):
         return _sha256("" if result is None else _canonical_json(result))

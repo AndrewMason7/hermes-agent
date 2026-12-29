@@ -33,7 +33,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from agent.delegation_context import is_delegated_child_context
 from hermes_time import get_timezone_name
 from terminal_backends import hosted_scope as _hosted_scope
+from terminal_backends.backends import is_retired_env
 from tools import context as _tools_context
+from tools.clean_truncation import captured_stream
 from tools.code_execution_rpc import (
     RpcLog, _execute_checked, _private_dirs_cmd, _remote_write, in_flight_fields, tool_errors_since,
 )
@@ -360,6 +362,16 @@ def shutdown_remote_kernels_for_owner(owner: str) -> None:
 def shutdown_remote_kernels_where(owner_matches: Callable[[str], bool]) -> None:
     """Dispose every remote kernel whose owner satisfies the predicate (a finished child's kernels)."""
     _REGISTRY.shutdown(owner_matches=owner_matches)
+
+
+def stop_idle_kernels_in(env: Any) -> None:
+    """Drop the kernels that live in *env*, a retired one; their owners' next call reports the loss. One that runs
+    a cell is stopped when that ends (``execute_in_remote_kernel``)."""
+    with _REGISTRY.lock:
+        dropped = [_REGISTRY.pop_lost(key, "gone") for key, kernel in list(_REMOTE_KERNELS.items()) if kernel.env is env]
+        doomed = [kernel for kernel in dropped if not kernel.attached]
+    for kernel in doomed:
+        kernel.kill()
 
 
 def _reap_unlocked(idle_timeout: int) -> list[RemoteKernel]:
@@ -739,6 +751,9 @@ def _prepare_remote_kernel_locked(
         for doomed in evicted:
             doomed.kill()
         return "ready", reused, lost_why
+    if kernel.pid and is_retired_env(kernel.env):
+        stop_idle_kernels_in(kernel.env)
+        return "retry", reused, "gone"
     if not _use_coalesced_remote() and kernel._registered and not kernel.is_alive():
         # Transport drop, container restart, self-reaped on idle, OOM — report loss and respawn.
         _REGISTRY.discard(key, kernel, lost="gone")
@@ -791,7 +806,10 @@ def execute_in_remote_kernel(
                 kernel.attached -= 1
                 kernel.last_used = time.monotonic()
                 orphaned = kernel._registered and kernel.attached == 0 and _REMOTE_KERNELS.get(key) is not kernel
-            if orphaned and kernel.pid:
+                detached = kernel.attached == 0
+            if detached and is_retired_env(kernel.env):
+                _REGISTRY.discard(key, kernel, lost="gone")
+            elif orphaned and kernel.pid:
                 kernel.kill()
     return None
 
@@ -856,12 +874,12 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
     if cell_status == "dead-before-send":
         _REGISTRY.discard(key, kernel, lost="gone")
         return None
-    stdout_val = str(cell_payload.get("stdout") or "")
-    stderr_val = str(cell_payload.get("stderr") or "")
     traceback_val = str(cell_payload.get("traceback") or "")
     kernel_info: dict[str, Any] = {"reused": reused, "remote": True}
     result: dict[str, Any] = {
-        "status": "error", "stdout": stdout_val, "stderr": stderr_val,
+        "status": "error",
+        "stdout": captured_stream({**cell_payload, "stdout": cell_payload.get("stdout") or ""}, "stdout"),
+        "stderr": captured_stream({**cell_payload, "stderr": cell_payload.get("stderr") or ""}, "stderr"),
         "traceback": traceback_val, "tool_calls_made": tool_call_counter[0], "kernel": kernel_info,
         "tool_errors": tool_errors_since(tool_call_log),
     }

@@ -99,6 +99,7 @@ def _parse_fetch_chunk(
 
 class DeviceEnvironment(BaseEnvironment):
     _stdin_mode = "payload"
+    stdin_carries_bytes = False
     is_local = False
     uses_host_filesystem = False
     exact_read_chunk_bytes = _FETCH_CHUNK_BYTES

@@ -902,3 +902,191 @@ class TestAudioAnalyzeSupport:
         b64_png = base64.b64encode(png_bytes).decode("ascii")
         resolved_data = asyncio.run(ims.resolve_image_source(f"DATA:image/png;BASE64,{b64_png}", ims.ResolveContext()))
         assert resolved_data.mime == "image/png" and resolved_data.origin == "data"
+
+    def test_supports_media_in_tool_results_gates_gemini_profile_slugs(self):
+        from providers.base import ProviderProfile
+        from tools.vision_tools import _supports_media_in_tool_results
+
+        for profile in (
+            ProviderProfile(
+                name="google-ai-ultra",
+                base_url="https://generativelanguage.googleapis.com/v1beta",
+                supports_vision=True,
+                models_dev_id="google",
+            ),
+            ProviderProfile(
+                name="google-ai-ultra-openai",
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                supports_vision=True,
+            ),
+        ):
+            with patch("providers.get_provider_profile", return_value=profile):
+                assert _supports_media_in_tool_results(profile.name, "gemini-2.5-flash") is False
+                assert _supports_media_in_tool_results(profile.name, "gemini-3-flash") is True
+
+    def test_native_video_and_audio_fast_path_forward_api_mode_and_base_url(self):
+        from tools.vision_tools_native_fast_path import (
+            _native_tool_result_audio,
+            _native_tool_result_video,
+            should_use_native_audio_fast_path,
+            should_use_native_video_fast_path,
+        )
+
+        assert _native_tool_result_video("gemini", "gemini-3-pro", {}, api_mode="anthropic_messages") is False
+        assert _native_tool_result_audio("gemini", "gemini-3-pro", {}, api_mode="codex_responses") is False
+
+        with (
+            patch("agent.auxiliary_client._read_main_provider", return_value="gemini"),
+            patch("agent.auxiliary_client._read_main_model", return_value="gemini-3-pro"),
+            patch("hermes_cli.config.load_config", return_value={}),
+            patch(
+                "agent.image_routing._runtime_main",
+                side_effect=lambda k: {"api_mode": "anthropic_messages", "base_url": "", "requested_provider": "gemini"}.get(k, ""),
+            ),
+        ):
+            assert should_use_native_video_fast_path() is False
+            assert should_use_native_audio_fast_path() is False
+
+    def test_materialize_media_non_local_forwards_parsed_source_and_max_host_bytes(self, tmp_path, monkeypatch):
+        from tools.image_source import ResolvedImage
+        from tools.vision_tools_native_fast_path import materialize_media
+
+        monkeypatch.setenv("TERMINAL_ENV", "docker")
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+        captured: dict = {}
+
+        async def fake_resolve(src, ctx, *, permitted=("image",), max_host_bytes=None):
+            captured["src"] = src
+            captured["permitted"] = permitted
+            captured["max_host_bytes"] = max_host_bytes
+            return ResolvedImage(data=b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 16, mime="video/mp4", origin="container")
+
+        temp_paths: list = []
+        with patch("tools.image_source.resolve_image_source", side_effect=fake_resolve):
+            out = asyncio.run(
+                materialize_media("file:///workspace/my%20clip.mp4", "t1", temp_paths, max_bytes=12345),
+            )
+            try:
+                assert out.is_file()
+                assert captured["src"] == "/workspace/my clip.mp4"
+                assert captured["max_host_bytes"] == 12345
+                assert captured["permitted"] == ("video", "audio")
+            finally:
+                for tp in temp_paths:
+                    tp.unlink(missing_ok=True)
+
+    def test_video_analyze_tool_runs_hosted_read_before_base64_encoding(self, tmp_path):
+        clip = tmp_path / "hosted.mp4"
+        clip.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+
+        with (
+            patch(
+                "tools.vision_tools.analyze_video_via_hosted_read",
+                new_callable=AsyncMock,
+                return_value="Hosted Astra analysis",
+            ) as mock_hosted,
+            patch(
+                "tools.vision_tools_native_fast_path._read_and_encode_video_bounded",
+                side_effect=AssertionError("Should not base64-encode before hosted read"),
+            ),
+        ):
+            raw = asyncio.run(video_analyze_tool(str(clip), "Summarize"))
+
+        payload = json.loads(raw)
+        assert payload["success"] is True
+        assert payload["analysis"] == "Hosted Astra analysis"
+        mock_hosted.assert_awaited_once()
+
+    def test_native_video_and_audio_results_include_source_and_honest_persistence_note(self):
+        from tools.vision_tools_native_fast_path import (
+            _build_native_audio_tool_result,
+            _build_native_video_tool_result,
+        )
+
+        yt = _build_native_video_tool_result(
+            "https://youtu.be/dQw4w9WgXcQ",
+            "What happens?",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            native_youtube=True,
+        )
+        assert "https://www.youtube.com/watch?v=dQw4w9WgXcQ" in yt["content"][0]["text"]
+        assert "not retained in saved history" in yt["content"][0]["text"]
+
+        vid = _build_native_video_tool_result(
+            "/tmp/clip.mp4", "Describe", "data:video/mp4;base64,AA==", video_size_bytes=1024,
+        )
+        assert "/tmp/clip.mp4" in vid["content"][0]["text"]
+        assert "not retained in saved history" in vid["content"][0]["text"]
+
+        aud = _build_native_audio_tool_result(
+            "/tmp/voice.wav", "Transcribe", "audio/wav", "AA==", audio_size_bytes=512,
+        )
+        assert "/tmp/voice.wav" in aud["content"][0]["text"]
+        assert "not retained in saved history" in aud["content"][0]["text"]
+
+
+def test_roast_v5_video_analyze_validation_mismatch_gate_retry_and_zero_copy(tmp_path):
+    """H1.3, E5.1+H3.3, E4.5, H4.6, schema parity."""
+    from tools.builtin.files.tool import READ_FILE_SCHEMA
+    from tools.vision_tools import VIDEO_ANALYZE_SCHEMA
+    from tools.vision_tools_native_fast_path import (
+        _is_audio_source_hint,
+        _read_and_encode_video_bounded,
+        _unsupported_media_format,
+        materialize_media,
+        video_analyze_native,
+    )
+
+    # H1.3: Non-string video_url returns structured tool_error instead of raising AttributeError
+    assert _is_audio_source_hint(12345) is False  # type: ignore[arg-type]
+    bad = json.loads(asyncio.run(_handle_video_analyze({"video_url": 12345, "question": "q"})))
+    assert bad["success"] is False
+    assert "non-empty string" in bad["error"].lower()
+
+    # E5.1+H3.3: Resolved modality flip re-checks fast-path gate + audio wording in unsupported error
+    assert "Unsupported audio format" in _unsupported_media_format(".xyz", media_label="audio")
+    wav = tmp_path / "flipped.wav"
+    wav.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 16)
+    with (
+        patch("tools.vision_tools_native_fast_path.materialize_media", new_callable=AsyncMock, return_value=wav),
+        patch("tools.vision_tools_native_fast_path.should_use_native_audio_fast_path", return_value=False) as gate,
+    ):
+        flip_res = json.loads(asyncio.run(video_analyze_native("https://example.com/stream", "listen")))
+    gate.assert_called_once()
+    assert flip_res["success"] is False
+    assert "audio" in flip_res["error"].lower()
+
+    # E4.5: materialize_media passes retry_all=False to _download_media
+    dl_kwargs: dict = {}
+
+    async def fake_dl(url, dest, *args, **kwargs):
+        dl_kwargs.update(kwargs)
+        dest.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 16)
+        return dest
+
+    temps: list = []
+    with (
+        patch("utils.url_safety.async_is_safe_url", new_callable=AsyncMock, return_value=True),
+        patch("tools.vision_tools_native_fast_path.check_website_access", return_value=None),
+        patch("tools.vision_tools._download_media", side_effect=fake_dl),
+    ):
+        asyncio.run(materialize_media("https://example.com/clip.mp4", None, temps))
+    for tp in temps:
+        tp.unlink(missing_ok=True)
+    assert dl_kwargs.get("retry_all") is False
+
+    # H4.6: as_data_url=False returns raw base64 without data: prefix
+    sz, b64_raw, err = _read_and_encode_video_bounded(
+        wav, "audio/wav", max_raw_bytes=1024, max_base64_bytes=4096,
+        strict_container=True, check_file_safety=False, is_audio=True, as_data_url=False,
+    )
+    assert err is None and sz == len(wav.read_bytes())
+    assert b64_raw is not None and not b64_raw.startswith("data:")
+    assert base64.b64decode(b64_raw).startswith(b"RIFF")
+
+    # Schemas document YouTube, native vs aux caps, full extensions, and native unpaginated PDF
+    vdesc = VIDEO_ANALYZE_SCHEMA["description"].lower()
+    assert "youtube" in vdesc and "15 mib" in vdesc and "50 mb" in vdesc
+    for ext in ("m4v", "mpg", "3gp", "flv", "wmv", "oga", "opus", "aif"):
+        assert ext in vdesc
+    assert "attach natively" in READ_FILE_SCHEMA["description"].lower()

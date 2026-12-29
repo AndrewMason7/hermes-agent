@@ -274,10 +274,9 @@ def _iter_import_nodes(tree: ast.Module) -> Iterator[ast.Import | ast.ImportFrom
     stack: list[ast.AST] = list(tree.body)
     while stack:
         node = stack.pop()
-        node_type = type(node)
-        if node_type is ast.Import or node_type is ast.ImportFrom:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
             yield node
-        elif node_type in _STMT_CONTAINER_TYPES:
+        elif type(node) in _STMT_CONTAINER_TYPES:
             for attr in ("body", "orelse", "finalbody", "handlers", "cases"):
                 sub = getattr(node, attr, None)
                 if sub:

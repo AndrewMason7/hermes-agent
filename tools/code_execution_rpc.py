@@ -8,6 +8,7 @@ files via ``env.execute()``.
 
 import base64
 import binascii
+import functools
 import json
 import logging
 import re
@@ -21,8 +22,10 @@ from agent.session_worktrees import note_nested_tool_call
 from agent.thread_scoped_output import thread_scoped_silence
 from tools import terminal_tool as _terminal_tool
 from tools.builtin.files.tracking import programmatic_file_read
+from tools.context import CallIds, outside_script_stop
 from tools.registry import tool_error
 from tools.terminal_tool_guards import trailing_amp_background_command
+from tools.user_device.dispatch import routes_device
 
 # Logger name kept as the origin module's so existing log expectations hold.
 logger = logging.getLogger("tools.code_execution_tool")
@@ -45,6 +48,21 @@ def dispatch_sandbox_call(tool_name: str, tool_args: dict, task_id: str, **ident
     # health: allow PLC0415 -- tools.calls triggers discovery of code_execution_tool, which imports this module.
     from tools import calls as tool_calls
 
+    # ``device`` sends a call to another machine (the user's computer, a saved SSH machine). The
+    # model picks that in a tool call of its own; a script's calls stay on the agent's own backend,
+    # where the script runs next to whatever else can read its RPC token, and the stubs never send
+    # it. Refused, not dropped: dropping would run the call on a machine its sender did not name.
+    # A plugin tool's own ``device`` parameter is not a routing target and passes, as in dispatch.
+    # Decided here, not in the RPC loop: the session kernel's serving thread carries no context,
+    # and which tool a name resolves to depends on the cell's profile.
+    if (isinstance(tool_args, dict) and tool_args.get("device") not in (None, "", "agent")
+            and routes_device(tool_name)):
+        result = tool_error("'device' is not available to tool calls made from execute_code: terminal and file "
+                            "calls there always use the agent's own terminal backend. Call the tool directly to "
+                            "use another device.")
+        # Plugins that watch tool calls saw this attempt while it was still dispatched; they still do.
+        tool_calls.notify_refused_call(tool_name, tool_args, result, CallIds(task_id=task_id, **identity))
+        return result
     with programmatic_file_read():
         result = tool_calls.handle_function_call(tool_name, tool_args, task_id=task_id, **identity)
     note_nested_tool_call(tool_name, tool_args, task_id, result)
@@ -127,7 +145,8 @@ def _handle_rpc_request(request: dict, *, allowed_tools: frozenset, tool_call_co
                         max_tool_calls: int, dispatch, tool_call_log: list, call_start: float,
                         where: str) -> str:
     """Enforce allow-list + budget, then dispatch one authenticated request. Only a dispatched
-    call consumes budget and is logged; refusals are free."""
+    call consumes budget and is logged; refusals made here are free, one made by the dispatch
+    counts as a failed call."""
     if not isinstance(request, dict):
         return tool_error("Malformed RPC request: expected a JSON object.")
     tool_name = request.get("tool", "")
@@ -240,13 +259,17 @@ def _rpc_server_loop(server_sock: socket.socket, task_id: str, tool_call_log: li
                 continue
         if conn is None:
             return
-        conn.settimeout(300)
+        conn.settimeout(0.2)
+        idle_deadline = time.monotonic() + 300
         buf = b""
-        while True:
+        while not stop_event.is_set():
             try:
                 chunk = conn.recv(65536)
             except TimeoutError:
-                break
+                if time.monotonic() >= idle_deadline:
+                    break
+                continue
+            idle_deadline = time.monotonic() + 300
             if not chunk:
                 break
             buf += chunk
@@ -422,8 +445,8 @@ def _dispatch_and_write_rpc_response(
     # replay the tool call every poll cycle.
     tool_result = str(tool_result).encode("utf-8", "backslashreplace").decode("utf-8")
     try:
-        write_result = _remote_write(env, f"{rpc_dir}/{res_name}", tool_result,
-                                     atomic=True, timeout=60)
+        write_result = outside_script_stop(_remote_write, env, f"{rpc_dir}/{res_name}", tool_result,
+                                           atomic=True, timeout=60)
         if write_result is not None and (
             not isinstance(write_result, dict) or write_result.get("returncode", 0) != 0
         ):
@@ -440,6 +463,7 @@ def _process_legacy_rpc_files(
     stop_event: threading.Event, rpc_token: str,
 ) -> bool:
     """Per-file read/remove path used when the backend returns plain ``ls -1`` filenames."""
+    run = functools.partial(outside_script_stop, env.execute)
     req_files = sorted(f for f in (line.strip() for line in output.split("\n"))
                        if f and not f.endswith(".tmp") and "/req_" in f)
     had_work = bool(req_files)
@@ -449,28 +473,28 @@ def _process_legacy_rpc_files(
         call_start = time.monotonic()
         quoted_req_file = shlex.quote(req_file)
         # Guard against FIFOs, symlinks, and unbounded files before reading.
-        read_result = env.execute(
+        read_result = run(
             f"test -f {quoted_req_file} && test ! -L {quoted_req_file} "
             f"&& head -c {max_req_read} -- {quoted_req_file}",
             cwd="/", timeout=10,
         )
         if not isinstance(read_result, dict) or read_result.get("returncode", 1) != 0:
             logger.debug("Skipping unreadable/non-regular RPC request %s", req_file)
-            env.execute(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
+            run(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
             continue
         raw_output = read_result.get("output", "")
         if not isinstance(raw_output, str):
             logger.debug("Malformed RPC request output type in %s", req_file)
-            env.execute(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
+            run(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
             continue
         validated = _validate_rpc_payload(req_file, raw_output.encode("utf-8", errors="replace"), rpc_token)
         if validated is None:
-            env.execute(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
+            run(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
             continue
         request, res_name = validated
         # Consume the request before dispatch AND verify removal succeeded so a
         # failed rm -f or failed _remote_write can never replay the tool call.
-        rm_result = env.execute(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
+        rm_result = run(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
         if not isinstance(rm_result, dict) or rm_result.get("returncode", 1) != 0:
             logger.warning("Refusing to dispatch RPC request %s: rm -f failed (%r)",
                            req_file, rm_result)
@@ -489,10 +513,12 @@ def _rpc_poll_loop(env, rpc_dir: str, task_id: str, tool_call_log: list, tool_ca
                    *, initial_delay: float = 0.0):
     """Poll the remote filesystem for request files and answer them. Background thread; each
     ``env.execute()`` is an independent process, so this is safe alongside the script-execution
-    thread. Malformed or unauthorized requests are removed without a response."""
+    thread. Malformed or unauthorized requests are removed without a response. A stop of the script reaches
+    the dispatched calls only: an interrupted bridge command would lose a reply or leave its request to run again."""
     if initial_delay > 0 and stop_event.wait(initial_delay):
         return
     dispatch = _default_dispatch(task_id, session_id, turn_id, conversation_id)
+    run = functools.partial(outside_script_stop, env.execute)
     poll_interval = _RPC_POLL_ACTIVE_INTERVAL
     quoted_rpc_dir = shlex.quote(rpc_dir)
     max_req_read = MAX_RPC_REQUEST_BYTES + 1
@@ -500,7 +526,7 @@ def _rpc_poll_loop(env, rpc_dir: str, task_id: str, tool_call_log: list, tool_ca
     while not stop_event.is_set():
         had_work = False
         try:
-            ls_result = env.execute(batch_cmd, cwd="/", timeout=15)
+            ls_result = run(batch_cmd, cwd="/", timeout=15)
             output = ls_result.get("output", "") if isinstance(ls_result, dict) else ""
             if output.startswith(_RPC_BATCH_MARKER):
                 entries = _parse_rpc_batch(output)

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -12,6 +14,7 @@ from agent.context_references import (
     _ensure_reference_path_allowed,
     _resolve_path,
     parse_context_references,
+    render_reference_chips,
 )
 from agent.gemini_urls import normalize_youtube_url
 from agent.redact import redact_sensitive_text
@@ -36,13 +39,13 @@ from tools.media_io import (
     normalize_audio_mime,
     pdf_has_redacted_text,
     peek_file_header_and_size_nofollow,
-    peek_file_header_nofollow,
     read_file_bounded_nofollow,
 )
 
 _MAX_STAGED_NATIVE_MEDIA = 32
 MAX_NATIVE_ATTACHMENTS_PER_TURN = 8
-_MAX_NATIVE_ATTACHMENTS_PER_TURN = MAX_NATIVE_ATTACHMENTS_PER_TURN
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -199,10 +202,18 @@ def stage_native_media_candidate(session: dict, ref_path: str, stored_path: Path
             staged.pop(next(iter(staged)))
 
 
+def _host_native_media_refs_enabled() -> bool:
+    """True when host-side ``@``-reference and media-processing features are both permitted."""
+    from tools.context import host_feature_enabled
+    return host_feature_enabled("context_references") and host_feature_enabled("media_processing")
+
+
 def _resolve_untracked_media_ref(
     ref_target: str, cwd: str | Path, *, own_home: str | Path | None = None,
 ) -> dict[str, str] | None:
     """Resolve a direct ``@file:<media>`` reference under the context-reference security boundary."""
+    if not _host_native_media_refs_enabled():
+        return None
     classified = classify_native_media_path(Path(ref_target))
     if classified is None:
         return None
@@ -235,16 +246,13 @@ def has_native_media_ref_syntax(prompt: str) -> bool:
 
 def _resolve_youtube_url_ref(ref_target: str, flags: dict[str, bool]) -> dict[str, str] | None:
     """Resolve a ``@url:`` YouTube link into a native video record if policy and model allow."""
-    if not flags.get("video", False):
+    if not flags.get("video", False) or not _host_native_media_refs_enabled():
         return None
     yt_url = normalize_youtube_url(ref_target)
     if not yt_url:
         return None
-    from tools.context import host_feature_enabled
     from tools.website_policy import check_website_access
 
-    if not host_feature_enabled("media_processing"):
-        return None
     if check_website_access(ref_target) or check_website_access(yt_url):
         return None
     return {
@@ -264,9 +272,10 @@ def resolve_native_media_file_refs(
     max_attachments: int = MAX_NATIVE_ATTACHMENTS_PER_TURN,
     max_total_bytes: int = MAX_NATIVE_MEDIA_TURN_RAW_BYTES,
     own_home: str | Path | None = None,
+    _prefetched_out: dict[str, bytes] | None = None,
 ) -> tuple[list[dict[str, str]], set[tuple[int, int]]]:
     """Resolve eligible ``@file:`` media and ``@url:`` YouTube refs in *prompt* without encoding bodies."""
-    if not has_native_media_ref_syntax(prompt) or not any(flags.values()):
+    if not has_native_media_ref_syntax(prompt) or not any(flags.values()) or not _host_native_media_refs_enabled():
         return [], set()
 
     refs = [
@@ -332,8 +341,11 @@ def resolve_native_media_file_refs(
         if kind == "document":
             raw_pdf = read_file_bounded_nofollow(raw_path, max_bytes=file_cap)
             if raw_pdf is None or not is_safe_native_pdf_bytes(raw_pdf):
+                logger.debug("native_media: skipping @file:%s (unreadable, oversize, or redacted PDF)", ref.target)
                 continue
             file_size = len(raw_pdf)
+            if _prefetched_out is not None:
+                _prefetched_out[raw_path] = raw_pdf
         remaining_bytes = max(0, remaining_bytes - file_size)
         filename = entry.get("filename") or Path(raw_path).name
         mime_type = entry.get("mime_type") or spec.default_mime
@@ -375,15 +387,23 @@ def mask_handled_file_refs(prompt: str, handled_spans: set[tuple[int, int]]) -> 
 
 
 def merge_masked_context_expansion(original_prompt: str, masked_prompt: str, expanded_message: str) -> str:
-    """Reattach the suffix added by ``preprocess_context_references`` onto *original_prompt*."""
-    base = masked_prompt.strip()
-    if expanded_message == base:
-        return original_prompt
-    if base and expanded_message.startswith(base):
-        return f"{original_prompt}{expanded_message[len(base):]}".strip()
-    if expanded_message.startswith(masked_prompt):
-        return f"{original_prompt}{expanded_message[len(masked_prompt):]}".strip()
-    return f"{original_prompt}\n\n{expanded_message}".strip()
+    """Reattach the suffix added by ``preprocess_context_references`` onto chip-rendered *original_prompt*."""
+    rendered_original = render_reference_chips(original_prompt, parse_context_references(original_prompt))
+    rendered_masked = render_reference_chips(masked_prompt, parse_context_references(masked_prompt))
+    for prefix in (rendered_masked.strip(), rendered_masked, masked_prompt.strip(), masked_prompt):
+        if not prefix:
+            continue
+        if expanded_message == prefix:
+            return rendered_original
+        if expanded_message.startswith(prefix):
+            return f"{rendered_original}{expanded_message[len(prefix):]}".strip()
+    for marker in ("\n\n--- Context Warnings ---\n", "\n\n--- Attached Context ---\n\n"):
+        idx = expanded_message.find(marker)
+        if idx >= 0:
+            return f"{rendered_original}{expanded_message[idx:]}".strip()
+    if not expanded_message.strip():
+        return rendered_original
+    return f"{rendered_original}\n\n{expanded_message}".strip()
 
 
 def materialize_native_media_records(
@@ -391,6 +411,7 @@ def materialize_native_media_records(
     *,
     max_attachments: int = MAX_NATIVE_ATTACHMENTS_PER_TURN,
     max_total_bytes: int = MAX_NATIVE_MEDIA_TURN_RAW_BYTES,
+    prefetched_bytes: dict[str, bytes] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Build outbound ``audio``/``video_url``/``document`` parts within per-turn count and byte caps."""
     parts: list[dict[str, Any]] = []
@@ -398,14 +419,16 @@ def materialize_native_media_records(
     remaining_bytes = max(0, max_total_bytes)
     for item in records:
         if len(parts) >= max_attachments:
-            skipped.append(item)
+            logger.debug("native_media: skipping record (cap_exceeded)")
+            skipped.append({**item, "reason": "cap_exceeded"})
             continue
         kind = str(item.get("kind") or "")
         raw_url = str(item.get("url") or "")
         if kind == "video" and raw_url:
             yt_url = normalize_youtube_url(raw_url)
             if not yt_url:
-                skipped.append(item)
+                logger.debug("native_media: skipping URL record (invalid_youtube_url)")
+                skipped.append({**item, "reason": "invalid_youtube_url"})
                 continue
             parts.append({"type": "video_url", "video_url": {"url": yt_url}})
             continue
@@ -415,15 +438,40 @@ def materialize_native_media_records(
         spec = NATIVE_MEDIA_SPECS.get(kind)
         file_cap = min(MAX_NATIVE_MEDIA_RAW_BYTES, remaining_bytes)
         if not raw_path or spec is None or file_cap <= 0:
-            skipped.append(item)
+            logger.debug("native_media: skipping record (invalid_spec_or_budget: kind=%s cap=%d)", kind, file_cap)
+            skipped.append({**item, "reason": "invalid_spec_or_budget"})
             continue
-        raw = read_file_bounded_nofollow(raw_path, max_bytes=file_cap)
-        if raw is None:
-            skipped.append(item)
-            continue
-        part = build_native_media_part(kind, raw, mime_type or spec.default_mime, filename)
+        from_prefetch = prefetched_bytes is not None and raw_path in prefetched_bytes
+        if from_prefetch:
+            raw = prefetched_bytes[raw_path]
+            if len(raw) > file_cap:
+                logger.debug("native_media: skipping prefetched %s (cap_exceeded: %d > %d)", kind, len(raw), file_cap)
+                skipped.append({**item, "reason": "cap_exceeded"})
+                continue
+        else:
+            raw = read_file_bounded_nofollow(raw_path, max_bytes=file_cap)
+            if raw is None:
+                logger.debug("native_media: skipping %s (unreadable_or_oversize)", kind)
+                skipped.append({**item, "reason": "unreadable_or_oversize"})
+                continue
+        if kind == "document":
+            if not spec.validate_bytes(raw):
+                logger.debug("native_media: skipping document (redacted_or_invalid_media: bad magic)")
+                skipped.append({**item, "reason": "redacted_or_invalid_media"})
+                continue
+            verified_sha = str(item.get("_verified_sha256") or "")
+            already_safe = from_prefetch or (
+                bool(verified_sha) and hashlib.sha256(raw).hexdigest() == verified_sha
+            )
+            if already_safe or is_safe_native_pdf_bytes(raw):
+                part = spec.build_part(raw, mime_type or spec.default_mime, filename)
+            else:
+                part = None
+        else:
+            part = build_native_media_part(kind, raw, mime_type or spec.default_mime, filename)
         if part is None:
-            skipped.append(item)
+            logger.debug("native_media: skipping %s (redacted_or_invalid_media)", kind)
+            skipped.append({**item, "reason": "redacted_or_invalid_media"})
             continue
         remaining_bytes = max(0, remaining_bytes - len(raw))
         parts.append(part)
@@ -488,7 +536,8 @@ def _agent_native_flags(agent: Any) -> dict[str, bool]:
         base_url = getattr(agent, "base_url", "") or ""
         requested_provider = getattr(agent, "requested_provider", "") or ""
         cfg = _hermes_config.load_config()
-    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ConfigBackendUnavailable):
+    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ConfigBackendUnavailable) as exc:
+        logger.debug("native_media: capability lookup failed; disabling native flags: %s", exc)
         return {kind: False for kind in NATIVE_MEDIA_SPECS}
     return native_user_media_flags(
         provider,
@@ -518,7 +567,8 @@ def _upstream_media_input_takes(agent: Any) -> dict[str, bool]:
             ) == "native"
             for kind in ("audio", "video")
         }
-    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ConfigBackendUnavailable):
+    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ConfigBackendUnavailable) as exc:
+        logger.debug("native_media: upstream media_input lookup failed; falling back to direct: %s", exc)
         return {"audio": False, "video": False}
 
 
@@ -564,7 +614,12 @@ def collect_turn_native_media_split(
 
     Returns ``(local_av_paths, other_parts, other_notes, handled_spans)``.
     """
-    if not has_native_media_ref_syntax(prompt) or max_attachments <= 0 or max_total_bytes <= 0:
+    if (
+        not has_native_media_ref_syntax(prompt)
+        or max_attachments <= 0
+        or max_total_bytes <= 0
+        or not _host_native_media_refs_enabled()
+    ):
         return [], [], [], set()
 
     refs = [
@@ -586,6 +641,7 @@ def collect_turn_native_media_split(
                 if ref.kind == "file" and ref.target in staged:
                     staged_hits[ref.target] = dict(staged[ref.target])
 
+    prefetched_bytes: dict[str, bytes] = {}
     queued, handled_spans = resolve_native_media_file_refs(
         prompt,
         cwd,
@@ -594,6 +650,7 @@ def collect_turn_native_media_split(
         max_attachments=max_attachments,
         max_total_bytes=max_total_bytes,
         own_home=own_home,
+        _prefetched_out=prefetched_bytes,
     )
     if not queued:
         return [], [], [], set()
@@ -612,7 +669,10 @@ def collect_turn_native_media_split(
     kept_other_records = other_records
     if other_records:
         other_parts, skipped = materialize_native_media_records(
-            other_records, max_attachments=max_attachments, max_total_bytes=max_total_bytes,
+            other_records,
+            max_attachments=max_attachments,
+            max_total_bytes=max_total_bytes,
+            prefetched_bytes=prefetched_bytes,
         )
         if skipped:
             skipped_keys = {item.get("path") or item.get("url") for item in skipped}
@@ -636,90 +696,25 @@ def collect_turn_native_media_split(
     if not local_av_paths and not other_parts:
         return [], [], [], set()
 
-    if staged_hits:
-        consumed_paths = av_path_set | {item.get("path") for item in kept_other_records if item.get("path")}
-        with session["history_lock"]:
-            staged = session.get("staged_native_media")
-            if isinstance(staged, dict):
-                for target_key, entry in staged_hits.items():
-                    if entry.get("path") in consumed_paths:
-                        staged.pop(target_key, None)
-
     return local_av_paths, other_parts, native_media_guidance_notes(kept_other_records), handled_spans
 
 
-def collect_turn_native_media(
-    agent: Any,
+def consume_staged_native_media(
     session: dict,
     prompt: Any,
-    cwd: str | Path,
-    *,
-    own_home: str | Path | None = None,
-    max_attachments: int = MAX_NATIVE_ATTACHMENTS_PER_TURN,
-    max_total_bytes: int = MAX_NATIVE_MEDIA_TURN_RAW_BYTES,
-) -> tuple[list[dict[str, Any]], list[str], set[tuple[int, int]]]:
-    """Build native multimodal parts for ``@file:`` media and ``@url:`` YouTube refs in *prompt*."""
-    if not has_native_media_ref_syntax(prompt) or max_attachments <= 0 or max_total_bytes <= 0:
-        return [], [], set()
-
+    handled_spans: set[tuple[int, int]],
+) -> None:
+    """Remove ``staged_native_media`` entries whose ``@file:`` refs were consumed by *handled_spans*."""
+    if not handled_spans or not isinstance(prompt, str):
+        return
     refs = [
         ref for ref in parse_context_references(prompt, plugins=False)
-        if (ref.kind == "file" and ref.line_start is None) or ref.kind == "url"
+        if ref.kind == "file" and ref.line_start is None and (ref.start, ref.end) in handled_spans
     ]
     if not refs:
-        return [], [], set()
-
-    flags = _agent_native_flags(agent)
-    if not any(flags.values()):
-        return [], [], set()
-
-    staged_hits: dict[str, dict[str, str]] = {}
+        return
     with session["history_lock"]:
         staged = session.get("staged_native_media")
-        if isinstance(staged, dict) and staged:
+        if isinstance(staged, dict):
             for ref in refs:
-                if ref.kind == "file" and ref.target in staged:
-                    staged_hits[ref.target] = dict(staged[ref.target])
-
-    queued, handled_spans = resolve_native_media_file_refs(
-        prompt,
-        cwd,
-        flags,
-        staged_entries=staged_hits,
-        max_attachments=max_attachments,
-        max_total_bytes=max_total_bytes,
-        own_home=own_home,
-    )
-    if not queued:
-        return [], [], set()
-
-    parts, skipped = materialize_native_media_records(
-        queued, max_attachments=max_attachments, max_total_bytes=max_total_bytes,
-    )
-    if not parts:
-        return [], [], set()
-    if skipped:
-        skipped_keys = {item.get("path") or item.get("url") for item in skipped}
-        queued = [item for item in queued if (item.get("path") or item.get("url")) not in skipped_keys]
-        kept_spans: set[tuple[int, int]] = set()
-        for ref in refs:
-            if (ref.start, ref.end) not in handled_spans:
-                continue
-            if ref.kind == "url":
-                key = normalize_youtube_url(ref.target)
-            else:
-                staged_entry = staged_hits.get(ref.target)
-                entry = staged_entry or _resolve_untracked_media_ref(ref.target, cwd, own_home=own_home)
-                key = entry.get("path") if entry else None
-            if key and key not in skipped_keys:
-                kept_spans.add((ref.start, ref.end))
-        handled_spans = kept_spans
-    if staged_hits:
-        consumed_paths = {item.get("path") for item in queued if item.get("path")}
-        with session["history_lock"]:
-            staged = session.get("staged_native_media")
-            if isinstance(staged, dict):
-                for target_key, entry in staged_hits.items():
-                    if entry.get("path") in consumed_paths:
-                        staged.pop(target_key, None)
-    return parts, native_media_guidance_notes(queued), handled_spans
+                staged.pop(ref.target, None)

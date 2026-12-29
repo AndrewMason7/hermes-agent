@@ -4,6 +4,7 @@ provider profile that claims the endpoint, see :func:`responses_endpoint_quirks`
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -192,7 +193,7 @@ _FULLWIDTH_PIPE = "\uff5c"
 
 _TEXT_PART_TYPES = {"text", "input_text", "output_text"}
 _IMAGE_PART_TYPES = {"image_url", "input_image"}
-_AUDIO_PART_TYPES = {"audio", "input_audio"}
+_AUDIO_PART_TYPES = {"audio", "input_audio", "audio_url"}
 _VIDEO_PART_TYPES = {"video", "video_url", "input_video"}
 _AUDIO_MEDIA_TYPES = {
     "wav": "audio/wav", "x-wav": "audio/wav", "wave": "audio/wav", "vnd.wave": "audio/wav",
@@ -213,7 +214,11 @@ _OUTPUT_TEXT_TYPES = {"output_text", "text"}
 _ASSISTANT_IMAGE_PLACEHOLDER = "[Assistant image omitted during replay]"
 # Inline data-URL subtypes the Responses backends accept as ``input_image``. Anything else
 # (SVG source, BMP, TIFF, ...) 400s the WHOLE request — and, once baked into history, every
-# later turn too — so it is downgraded to a text placeholder at this converging seam (#29711).
+# later turn too — so it is re-encoded to PNG, or downgraded to a text placeholder, at this
+# converging seam (#29711).
+# xAI decodes only JPG/PNG/WebP/ICO: a GIF answers 400 ``invalid_image`` on both wires, and
+# the corrupt-image recovery then strips it, so the model replies as if nothing was attached.
+_XAI_REJECTED_IMAGE_TYPES = frozenset({"image/gif"})
 _INCOMPLETE_STATUSES = {"queued", "in_progress", "incomplete"}
 _RESPONSE_MESSAGE_STATUSES = {"completed", "incomplete", "in_progress"}
 
@@ -270,6 +275,56 @@ def downgrade_persistent_reasoning_for_toolless_request(api_kwargs: dict[str, An
     reasoning["effort"] = effort
     api_kwargs["reasoning"] = reasoning
     return True
+
+
+# ChatGPT web-search citation tokens: U+E200 "cite" U+E202 <ids> U+E201 (and an encoded REF form). Only
+# chatgpt.com renders them; everywhere else they show as boxes around "turn0search1", and replayed they teach
+# the model to write more (#168151). Dropped with the whitespace before them unless they start the line. Only a
+# whole token goes: a private-use glyph on its own is the text's own character (an icon font, say).
+_CITATION_TOKEN = r"(?:\ue200cite\ue202?[^\ue200\ue201\r\n]*\ue201|\ue002REF[A-Za-z0-9_+/=-]+\ue003)"
+_CITATION_RE = re.compile(rf"(?<=\S)[ \t]*{_CITATION_TOKEN}|{_CITATION_TOKEN}")
+_CITATION_OPENERS = (("\ue200", "\ue201"), ("\ue002", "\ue003"))
+
+
+def strip_citation_markers(text: str) -> str:
+    """``text`` without ChatGPT's private-use citation tokens (unchanged when it has none)."""
+    if not text or not any(ch in text for ch in "\ue200\ue201\ue202\ue002"):
+        return text
+    return _CITATION_RE.sub("", text)
+
+
+class CitationStreamScrubber:
+    """``strip_citation_markers`` over streamed deltas: holds back trailing whitespace and an unterminated
+    token (bounded, single line) until the next delta shows what it was; ``flush()`` at end of stream."""
+
+    _MAX_TOKEN_CHARS = 256
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._pending, self._prev = "", ""
+
+    def _release(self, chunk: str) -> str:
+        cleaned = strip_citation_markers(self._prev + chunk)
+        out = cleaned[len(self._prev):] if cleaned.startswith(self._prev) else strip_citation_markers(chunk)
+        self._prev = chunk[-1:] or self._prev  # the original character: whitespace after a token goes with the next one
+        return out
+
+    def feed(self, text: str) -> str:
+        buf = self._pending + (text or "")
+        cut = len(buf.rstrip(" \t"))
+        for opener, closer in _CITATION_OPENERS:
+            start = buf.rfind(opener)
+            tail = buf[start:] if start != -1 else ""
+            if tail and closer not in tail and "\n" not in tail and len(tail) <= self._MAX_TOKEN_CHARS:
+                cut = min(cut, len(buf[:start].rstrip(" \t")))
+        self._pending = buf[cut:]
+        return self._release(buf[:cut]) if cut else ""
+
+    def flush(self) -> str:
+        tail, self._pending = self._pending, ""
+        return self._release(tail) if tail else ""
 
 
 def _nonblank(value: Any) -> TypeGuard[str]:
@@ -374,12 +429,32 @@ def _iter_content_parts(content: list) -> Iterator[tuple[str, Any]]:
                 yield "document", part
 
 
-def _input_image_part(part: dict[str, Any], role: str = "user", *, keep_empty_url: bool) -> Optional[dict[str, Any]]:
+def _png_data_url(url: str, mime: str) -> Optional[str]:
+    """PNG data URL for an inline image the backend rejects: SVG rasterized, other rasters
+    re-encoded by Pillow (first frame of an animation). None when neither is possible."""
+    from tools.vision_tools_image_prep import rasterize_svg_data_url
+    if mime == "image/svg+xml":
+        return rasterize_svg_data_url(url)
+    header, _, payload = url.partition(",")
+    if ";base64" not in header.lower():
+        return None
+    from agent.image_routing import _transcode_to_png
+    try:
+        png = _transcode_to_png(base64.b64decode(payload))
+    except ValueError:
+        return None
+    return None if png is None else "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+
+def _input_image_part(
+    part: dict[str, Any], role: str = "user", *, keep_empty_url: bool,
+    rejected_types: frozenset = frozenset(),
+) -> Optional[dict[str, Any]]:
     """Responses image part from a chat/Responses image part (``image_url`` may be a str or
     ``{url, detail}``). Assistant → text placeholder (an assistant ``input_image`` 400s every
-    replay); user → ``input_image``, None for an empty url unless ``keep_empty_url``; an inline
-    SVG is rasterized to PNG when a rasterizer is installed, any other unsupported inline
-    subtype (or an SVG with no rasterizer) → text placeholder."""
+    replay); user → ``input_image``, None for an empty url unless ``keep_empty_url``. An inline
+    subtype the backend rejects (``rejected_types`` adds this backend's own refusals) is
+    re-encoded to PNG; one that cannot be (SVG with no rasterizer, undecodable) → text placeholder."""
     if role == "assistant":
         return {"type": "output_text", "text": _ASSISTANT_IMAGE_PLACEHOLDER}
     url, detail = part.get("image_url"), part.get("detail")
@@ -389,14 +464,10 @@ def _input_image_part(part: dict[str, Any], role: str = "user", *, keep_empty_ur
         return None
     url = str(url or "")
     # Lazy import: the prep module only depends on hermes_constants at import time (no cycle).
-    from tools.vision_tools_image_prep import rasterize_svg_data_url, unsupported_inline_image_media_type
-    mime = unsupported_inline_image_media_type(url)
-    if mime == "image/svg+xml":
-        # Rasterize so the model still sees the drawing; the placeholder is the fallback only
-        # when no rasterizer (cairosvg / svglib / rsvg-convert / inkscape) is available.
-        png_url = rasterize_svg_data_url(url)
-        if png_url is not None:
-            url, mime = png_url, None
+    from tools.vision_tools_image_prep import unsupported_inline_image_media_type
+    mime = unsupported_inline_image_media_type(url, rejected_types)
+    if mime is not None and (png_url := _png_data_url(url, mime)) is not None:
+        url, mime = png_url, None
     if mime is not None:
         return {"type": "input_text", "text": f"[image omitted: {mime} is not a supported image format]"}
     image_part: dict[str, Any] = {"type": "input_image", "image_url": url}
@@ -416,14 +487,18 @@ def _inline_audio_wire_part(mime: Optional[str], data: str) -> tuple[Optional[di
 
 
 def _input_audio_part(part: dict[str, Any], role: str = "user") -> dict[str, Any]:
-    """Convert Chat Completions (``input_audio: {data, format}``) or Responses (``audio_url`` /
-    ``file_id``) audio parts to Responses ``input_audio``. Non-user or invalid clips degrade to
-    an explicit ``[audio omitted: ...]`` text part instead of silently dropping or 400ing."""
+    """Convert Chat Completions (``input_audio: {data, format}``), Gemini (``type: "audio"`` with
+    ``data`` + ``mime_type``/``media_type``), or Responses (``audio_url`` / ``file_id``) audio parts
+    to Responses ``input_audio``. Non-user or invalid clips degrade to an explicit
+    ``[audio omitted: ...]`` text part instead of silently dropping or 400ing."""
     if role != "user":
         reason = _AUDIO_ROLE_OMISSIONS.get(role, "only user messages can carry audio")
         return {"type": _text_type_for(role), "text": f"[audio omitted: {reason}]"}
+    source_keys: tuple[str, ...] = ("file_id", "input_audio", "audio_url")
+    if part.get("type") == "audio":
+        source_keys = (*source_keys, "data")
     sources = [
-        k for k in ("file_id", "input_audio", "audio_url")
+        k for k in source_keys
         if (bool(v.strip()) if isinstance(v := part.get(k), str) else bool(v))
     ]
     if len(sources) != 1:
@@ -435,15 +510,22 @@ def _input_audio_part(part: dict[str, Any], role: str = "user") -> dict[str, Any
         if not isinstance(val, str) or not val.strip():
             return {"type": _text_type_for(role), "text": "[audio omitted: the clip has no data]"}
         return {"type": "input_audio", "file_id": val.strip()}
-    if src_key == "input_audio":
+    if src_key == "data":
+        if not _nonblank(val):
+            return {"type": _text_type_for(role), "text": "[audio omitted: the clip has no data]"}
+        raw_mime = str(part.get("mime_type") or part.get("media_type") or "").split(";", 1)[0].strip().lower()
+        subtype = raw_mime.removeprefix("audio/") if raw_mime.startswith("audio/") else raw_mime
+        wire, reason = _inline_audio_wire_part(_AUDIO_MEDIA_TYPES.get(subtype), str(val).strip())
+    elif src_key == "input_audio":
         if not isinstance(val, dict) or not _nonblank(val.get("data")):
             return {"type": _text_type_for(role), "text": "[audio omitted: the clip has no data]"}
         mime = _AUDIO_MEDIA_TYPES.get(str(val.get("format") or "").strip().lower())
         wire, reason = _inline_audio_wire_part(mime, str(val["data"]).strip())
     else:
-        if not isinstance(val, str):
+        raw_url = val.get("url") if isinstance(val, dict) else val
+        if not isinstance(raw_url, str) or not raw_url.strip():
             return {"type": _text_type_for(role), "text": "[audio omitted: the clip has no data]"}
-        url = val.strip()
+        url = raw_url.strip()
         header, _, data = url.partition(",")
         if not header.lower().startswith("data:"):
             return {"type": _text_type_for(role), "text": "[audio omitted: remote audio URLs are not supported; send the clip inline]"}
@@ -459,31 +541,41 @@ def _video_reference_part(part: dict[str, Any]) -> dict[str, Any]:
     return {"type": "input_video_reference", "execution": "client", "video_id": str(part.get("video_id") or "")}
 
 
-def _chat_content_to_responses_parts(content: Any, *, role: str = "user") -> list[dict[str, Any]]:
+def _chat_content_to_responses_parts(
+    content: Any, *, role: str = "user", rejected_image_types: frozenset = frozenset(),
+    allow_unsupported_video: bool = False,
+) -> list[dict[str, Any]]:
     """Chat-style multimodal content → Responses API input parts ([] if not a list). Text is
     ``input_text`` (user) / ``output_text`` (assistant) — the API rejects the wrong type per role;
     ``input_image`` and ``input_audio`` are only legal on user messages. Unsupported video parts
-    fail closed instead of silently turning a video request into a text-only request; document
-    parts downgrade to explicit omission notes."""
-    for part in _as_list(content):
-        if isinstance(part, dict) and (ptype := _part_type(part)) in _VIDEO_PART_TYPES:
-            raise CodexUnsupportedVideoError(
-                f"Codex Responses does not support {ptype} input; use a video-capable provider."
-            )
+    fail closed on the wire unless ``allow_unsupported_video`` is set for preflight replay checks;
+    document parts downgrade to explicit omission notes."""
     text_type = _text_type_for(role)
+    if not allow_unsupported_video:
+        for part in _as_list(content):
+            if isinstance(part, dict) and (ptype := _part_type(part)) in _VIDEO_PART_TYPES:
+                raise CodexUnsupportedVideoError(
+                    f"Codex Responses does not support {ptype} input; use a video-capable provider."
+                )
     converted: list[dict[str, Any]] = []
-    for kind, payload in _iter_content_parts(_as_list(content)):
-        if kind == "text":
-            converted.append({"type": text_type, "text": payload})
-        elif kind == "audio":
-            converted.append(_input_audio_part(payload, role))
-        elif kind == "video_ref":
-            if role == "user":  # only the client video_read route emits these (agent.transports.video_read)
-                converted.append(_video_reference_part(payload))
-        elif kind == "document":
-            converted.append({"type": text_type, "text": "[document omitted — unsupported by Codex Responses]"})
-        elif (part := _input_image_part(payload, role, keep_empty_url=False)) is not None:
-            converted.append(part)
+    for part in _as_list(content):
+        if isinstance(part, dict) and _part_type(part) in _VIDEO_PART_TYPES:
+            converted.append({"type": text_type, "text": "[video omitted — unsupported by Codex Responses]"})
+            continue
+        for kind, payload in _iter_content_parts([part]):
+            if kind == "text":
+                converted.append({"type": text_type, "text": payload})
+            elif kind == "audio":
+                converted.append(_input_audio_part(payload, role))
+            elif kind == "video_ref":
+                if role == "user":  # only the client video_read route emits these (agent.transports.video_read)
+                    converted.append(_video_reference_part(payload))
+            elif kind == "document":
+                converted.append({"type": text_type, "text": "[document omitted — unsupported by Codex Responses]"})
+            elif (img_part := _input_image_part(
+                payload, role, keep_empty_url=False, rejected_types=rejected_image_types,
+            )) is not None:
+                converted.append(img_part)
     return converted
 
 
@@ -715,7 +807,7 @@ def _replay_message_items(
         if not (isinstance(raw_item, dict) and raw_item.get("type") == "message" and raw_item.get("role") == "assistant"):
             continue
         content = [
-            {"type": "output_text", "text": _str_or_empty(part.get("text", ""))}
+            {"type": "output_text", "text": strip_citation_markers(_str_or_empty(part.get("text", "")))}
             for part in _as_list(raw_item.get("content"))
             if isinstance(part, dict) and str(part.get("type") or "").strip() in _OUTPUT_TEXT_TYPES
         ]
@@ -823,6 +915,8 @@ def _replay_tool_call_items(
 def _tool_output_items(
     msg: dict[str, Any], *, tool_audio: bool = False, wire_ids: Optional[_WireCallIds] = None,
     video_calls: Optional[dict[str, str]] = None, active_variant_ids: Optional[dict[str, str]] = None,
+    rejected_image_types: frozenset = frozenset(),
+    allow_unsupported_video: bool = False,
 ) -> list[dict[str, Any]]:
     """Convert a tool-role message to ``[function_call_output]`` (``[]`` if unpairable). ``tool_audio``:
     the route takes ``input_audio`` in a tool result. Only the ChatGPT Codex backend is proven to (as Codex
@@ -854,7 +948,11 @@ def _tool_output_items(
     is_parts = isinstance(tool_content, list)
     parts_role = "user" if tool_audio else "tool"
     output_value: Any = (
-        (_chat_content_to_responses_parts(tool_content, role=parts_role) or "") if is_parts else str(tool_content or "")
+        (_chat_content_to_responses_parts(
+            tool_content, role=parts_role, rejected_image_types=rejected_image_types,
+            allow_unsupported_video=allow_unsupported_video,
+        ) or "")
+        if is_parts else str(tool_content or "")
     )
     wire_call_id = wire_ids.for_output(call_id) if wire_ids else _clamp_responses_call_id(call_id)
     return [{"type": "function_call_output", "call_id": wire_call_id, "output": output_value}]
@@ -864,7 +962,7 @@ def _chat_messages_to_responses_input(
     messages: list[dict[str, Any]], *, is_xai_responses: bool = False, drop_replay_item_ids: bool = False,
     replay_encrypted_reasoning: bool = True, current_issuer_kind: Optional[str] = None,
     current_issuer_model: Optional[str] = None, native_compaction_eligible: bool = False,
-    client_video_read: bool = False,
+    client_video_read: bool = False, allow_unsupported_video: bool = False,
 ) -> list[dict[str, Any]]:
     """Convert internal chat-style messages to Responses input items.
 
@@ -894,7 +992,7 @@ def _chat_messages_to_responses_input(
     "input item ID does not belong to this connection" even for short ids (see #32716). ``phase``/``status``/
     ``content`` are still replayed there; only ``id`` is unsafe to reuse across such a connection.
     ``native_compaction_eligible`` mirrors, for THIS request, the decision made by
-    ``native_compaction.native_compaction_context_management`` — it is True only when that gate returned a
+    ``modes.native.native_compaction_context_management`` — it is True only when that gate returned a
     payload, i.e. when the request actually carries ``context_management``. It controls two things that must
     never outlive the gate: replaying ``type: "compaction"`` checkpoint items, and restructuring the wire
     around them (``prune_pre_checkpoint_items``). Checkpoints are persisted in the ``codex_reasoning_items``
@@ -926,6 +1024,7 @@ def _chat_messages_to_responses_input(
     # (#51512). It accepts only typed parts, so string text goes out as ``input_text``/``output_text``
     # there; other Responses routes keep the string shorthand they have always received.
     typed_text_only = current_issuer_kind == "codex_backend"
+    rejected_image_types = _XAI_REJECTED_IMAGE_TYPES if current_issuer_kind == "xai_responses" else frozenset()
     def emit(new_items: list[dict[str, Any]], msg: dict[str, Any]) -> None:
         items.extend(new_items)
         item_sources.extend([msg] * len(new_items))
@@ -943,6 +1042,8 @@ def _chat_messages_to_responses_input(
             emit(_tool_output_items(
                 msg, tool_audio=current_issuer_kind == "codex_backend", wire_ids=wire_ids,
                 video_calls=video_calls, active_variant_ids=active_variant_ids,
+                rejected_image_types=rejected_image_types,
+                allow_unsupported_video=allow_unsupported_video,
             ), msg)
             continue
         if role not in {"user", "assistant"}:
@@ -950,12 +1051,17 @@ def _chat_messages_to_responses_input(
         content = msg.get("content", "")
         if client_video_read and role == "user":
             content = replace_video_groups(content)[0]
-        content_parts = _chat_content_to_responses_parts(content, role=role)  # [] unless a list
+        content_parts = _chat_content_to_responses_parts(
+            content, role=role, rejected_image_types=rejected_image_types,
+            allow_unsupported_video=allow_unsupported_video,
+        )  # [] unless a list
         text_type = _text_type_for(role)
         content_text = (
             "".join(p["text"] for p in content_parts if p["type"] == text_type)
             if isinstance(content, list) else _str_or_empty(content)
         )
+        if role == "assistant":  # history stored before the adapter stripped citation tokens
+            content_text = strip_citation_markers(content_text)
         def wire_content(value: Any) -> Any:
             return [{"type": text_type, "text": value}] if typed_text_only and isinstance(value, str) else value
         if role == "user":
@@ -1008,7 +1114,7 @@ def _chat_messages_to_responses_input(
     # produced (#90976).
     if not native_compaction_eligible:
         return items
-    from agent.compaction.native_compaction import prune_pre_checkpoint_items
+    from agent.compaction.modes.native import prune_pre_checkpoint_items
     return prune_pre_checkpoint_items(items, item_sources=item_sources)
 
 
@@ -1023,6 +1129,16 @@ class ResponsesRouteFlags(NamedTuple):
     is_codex_backend: bool
     is_xai_responses: bool
     endpoint: ResponsesEndpointQuirks
+
+
+def responses_wire_route(agent):
+    from agent.compaction.modes.native import native_compaction_context_management
+    is_codex_backend, is_xai_responses, endpoint = classify_responses_route(agent)
+    context_management = native_compaction_context_management(agent, is_codex_backend=is_codex_backend,
+        is_xai_responses=is_xai_responses, endpoint=endpoint)
+    return endpoint, dict(is_codex_backend=is_codex_backend, is_xai_responses=is_xai_responses,
+        replay_encrypted_reasoning=bool(getattr(agent, "_codex_reasoning_replay_enabled", True)),
+        context_management=context_management)
 
 
 def classify_responses_route(agent: Any) -> ResponsesRouteFlags:
@@ -1056,7 +1172,7 @@ def native_replay_route(agent: Any) -> Optional[NativeReplayRoute]:
     if getattr(agent, "api_mode", None) != "codex_responses":
         return None
     route = classify_responses_route(agent)._asdict()
-    from agent.compaction.native_compaction import native_compaction_context_management
+    from agent.compaction.modes.native import native_compaction_context_management
     from agent.fast_mode import effective_request_overrides
     if not native_compaction_context_management(agent, **route):
         return None
@@ -1085,7 +1201,9 @@ def native_responses_replay_items(
             messages = [dict(msg) for msg in messages]
             for msg in messages:
                 substitute_api_content(msg)
-        return _chat_messages_to_responses_input(messages, **route._asdict(), native_compaction_eligible=True)
+        return _chat_messages_to_responses_input(
+            messages, **route._asdict(), native_compaction_eligible=True, allow_unsupported_video=True,
+        )
     except Exception:
         logger.debug(
             "native Responses replay conversion failed; using the generic fallback",
@@ -1331,7 +1449,7 @@ _PREFLIGHT_OPTIONAL_FIELDS: tuple[tuple[str, Callable[[Any], bool], Optional[Cal
         (key, lambda v: v is not None, None)
         for key in ("tool_choice", "parallel_tool_calls", "prompt_cache_key", "prompt_cache_retention")
     ),
-    # Native compaction directive; eligibility is resolved in agent/compaction/native_compaction.py.
+    # Native compaction directive; eligibility is resolved in agent/compaction/modes/native.py.
     ("context_management", lambda v: isinstance(v, list) and bool(v), None),
 )
 
@@ -1512,7 +1630,7 @@ def _responses_message_parts(item: Any) -> list[dict[str, str]]:
         ptype = _field(part, "type")
         text = _field(part, "refusal") if ptype == "refusal" else (_field(part, "text") if ptype in _OUTPUT_TEXT_TYPES else None)
         if isinstance(text, str):
-            parts.append({"type": "output_text", "text": text})
+            parts.append({"type": "output_text", "text": strip_citation_markers(text)})
     return parts
 
 
@@ -1717,10 +1835,10 @@ def _normalize_codex_response(
     scan = _OutputScan(response_status)
     scan.scan(output, issuer_kind, issuer_model)
     tool_calls, reasoning_parts = scan.tool_calls, scan.reasoning_parts
-    final_text = "\n".join(scan.content_parts).strip()
+    final_text = "\n\n".join(scan.content_parts).strip()
     if not final_text and (scan.saw_final_answer_phase or not scan.saw_commentary_phase):
         out_text = getattr(response, "output_text", "")
-        final_text = out_text.strip() if isinstance(out_text, str) else final_text
+        final_text = strip_citation_markers(out_text).strip() if isinstance(out_text, str) else final_text
     # Tool-call leak recovery: gpt-5.x sometimes emits the intended ``function_call`` as plain Harmony text
     # (``to=functions.foo {json}``) or Codex-CLI shell JSON (``{"cmd": ...}``). Treat as incomplete so the
     # continuation re-elicits a real call; clear the garbage.

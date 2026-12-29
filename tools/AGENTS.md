@@ -16,9 +16,10 @@ consume it. Discovery imports the modules listed in `registry.py::_TOOL_MODULES`
 from `tools/<pkg>/tool.py`, listed as `tools.<pkg>.tool`; every sibling in the package is a library,
 and the package needs an `__init__.py` (setuptools would drop it from the wheel). The registry handles schema collection, dispatch (`handle_function_call()`),
 availability (`check_fn`, TTL-cached per profile), and error wrapping. **All handlers return a JSON
-string**, except native-media tools (images/video/audio/PDF): they may return the multimodal envelope
-`{"_multimodal": True, "content": [text, image_url|video_url|audio_url|input_audio|document…], "text_summary": str}` (`registry._normalize_handler_result`
-accepts that shape). Native checks go through `vision_tools._native_tool_result_*`, `agent.media_input`, or `agent.native_media_routing` — never private.
+string**, except native-media tools: they may return
+`{"_multimodal": True, "content": [text, image_url|video_url|audio|document…], "text_summary": str}`
+(`registry._normalize_handler_result`). Route checks via `vision_tools._native_tool_result_images`,
+`vision_tools_native_fast_path._native_tool_result_{video,audio}`, `agent.media_input`, or `agent.native_media_routing`.
 
 ## Adding a core tool (3 edits) — only when the user is explicitly contributing a core tool
 
@@ -167,7 +168,7 @@ resolved like the `delegation` section, `service_tier` checked like `/fast` in `
 the child is built, leases and converses inside that profile's scope) and may add enum-checked per-task schema params; it
 never owns lifecycle. The bundled `default` gives every task the one `delegation` route; choosing a model per task
 is for a plugin the user installs, so core and bundled code never add or assume it. Fails closed: an unusable backend is a tool error naming it (never a silent `default`), an
-unroutable task is refused alone (`TaskRoute.error`), as is a task sending a parameter its backend lacks. A session routes on the backend its `delegate_task` was built from (`agent._delegation_backend`, pinned with its tools), so a save applies at `/new` or `--now` (`agent/delegation_backends.py`). Internal `credentials_cfg` callers (/review) and the lifecycle API bypass it. **Child processes:** a child's background
+unroutable task is refused alone (`TaskRoute.error`), as is a task sending a parameter its backend lacks; a `model`/`provider` (task or call level) the route does not run on refuses the whole call, and any on a `continue`. A session routes on the backend its `delegate_task` was built from (`agent._delegation_backend`, pinned with its tools), so a save applies at `/new` or `--now` (`agent/delegation_backends.py`). Internal `credentials_cfg` callers (/review) and the lifecycle API bypass it. **Child processes:** a child's background
 processes are killed at its teardown and their notices are suppressed in the parent; `process_manage(action="handoff")`
 (children only) flips `ProcessSession.owner_task_id` to the parent under the registry lock
 (`process_registry.transfer_ownership`) so the completion routes and reaps by the new owner; un-handed leftovers land on
