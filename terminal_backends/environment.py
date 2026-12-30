@@ -57,10 +57,15 @@ def _resolve_idle_timeout(explicit: float | None = None) -> float:
     """Resolve foreground silence timeout (seconds). ``0`` disables.
 
     Prefers an explicit caller value; otherwise reads ``TERMINAL_IDLE_TIMEOUT``
-    (bridged from ``terminal.idle_timeout``). Invalid or non-positive values
-    disable idle killing rather than aborting command execution.
+    through the active profile's ``terminal_scope`` (bridged from
+    ``terminal.idle_timeout``). Invalid or non-positive values disable idle
+    killing rather than aborting command execution.
     """
-    raw: Any = os.environ.get("TERMINAL_IDLE_TIMEOUT", "") if explicit is None else explicit
+    if explicit is None:
+        from terminal_backends.terminal_scope import terminal_env  # health: allow PLC0415 -- lightweight scope lookup
+        raw: Any = terminal_env("TERMINAL_IDLE_TIMEOUT", "")
+    else:
+        raw = explicit
     if raw in (None, ""):
         return 0.0
     try:

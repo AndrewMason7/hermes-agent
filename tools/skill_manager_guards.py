@@ -305,7 +305,7 @@ def pin_staged_targets(payload: dict[str, Any]) -> Optional[dict[str, Any]]:
             continue  # malformed arguments are refused by the write itself on approval
         path, version = _file_version(name, file)
         if file and path is not None and _background_review_read_digest(path) is not None and (
-                refusal := _background_review_read_before_write_guard(name, path, op["action"], file, old)):
+                refusal := _background_review_read_before_write_guard(name, path, op.get("action", ""), file, old)):
             return refusal
         pins.append({"name": name, "file": file, "version": version, "old": old})
     payload["replaces"] = pins

@@ -576,13 +576,18 @@ def _native_pdf_route_enabled(path: str, _resolved, offset: int, task_id: str, t
         return False
     try:
         from agent import native_media_routing as _native_routing  # health: allow PLC0415 -- lazy import during tool load
-        from hermes_cli.config import load_config  # health: allow PLC0415 -- avoid circular import with hermes_cli.config during tool-stack load
+        from hermes_cli import config as _hermes_config  # health: allow PLC0415 -- avoid circular import with hermes_cli.config during tool-stack load
         provider = _image_routing._runtime_main("provider")
         model = _image_routing._runtime_main("model")
         base_url = _image_routing._runtime_main("base_url")
         requested_provider = _image_routing._runtime_main("requested_provider")
         api_mode = _image_routing._runtime_main("api_mode")
-        cfg = load_config()
+        # Reuse the zero-copy cached config reader unless a test monkeypatched load_config.
+        cfg = (
+            _hermes_config.load_config_readonly()
+            if getattr(_hermes_config.load_config, "__module__", "") == "hermes_cli.config"
+            else _hermes_config.load_config()
+        )
         return (
             _native_routing.supports_pdf_in_tool_results(
                 provider, model, cfg, base_url=base_url, api_mode=api_mode,
@@ -604,6 +609,7 @@ def _native_pdf_route_enabled(path: str, _resolved, offset: int, task_id: str, t
 
 def _try_read_native_pdf(
     path: str, _resolved, offset: int, task_id: str, tail: int | None = None, *, entry_path=None,
+    fallback_extracted: dict | None = None,
 ):
     """Return a ``_multimodal`` PDF envelope when safe and supported by the active model/route; else None.
 
@@ -642,10 +648,16 @@ def _try_read_native_pdf(
             if post_action == "refuse":
                 return tool_error("Refused to read non-regular or symlink PDF file.", path=path)
             return None
-        if _media_io.pdf_has_redacted_text(
-            raw,
-            lambda text: redact_sensitive_text(text, file_read=True, secret_file=False),
-        ):
+        redactor = lambda text: redact_sensitive_text(text, file_read=True, secret_file=False)
+        from tools import pdf_redaction as _pdf_redaction  # health: allow PLC0415 -- lazy import
+        if _media_io.pdf_has_redacted_text is _pdf_redaction.pdf_has_redacted_text:
+            redacted_hit, extracted_layer_a = _pdf_redaction.pdf_redaction_scan(raw, redactor)
+            if redacted_hit and fallback_extracted is not None and isinstance(extracted_layer_a, str):
+                fallback_extracted["text"] = extracted_layer_a
+                fallback_extracted["file_size"] = len(raw)
+        else:
+            redacted_hit = _media_io.pdf_has_redacted_text(raw, redactor)
+        if redacted_hit:
             logger.debug("read_file: skipping native PDF attachment due to redaction hit or undecodable stream")
             return None
         if reserved_key is None:
@@ -696,7 +708,11 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
     (size cap, encrypted, malformed), or ``None`` to fall through to the normal
     read path. Runs BEFORE the binary-extension guard.
     """
-    native_pdf = _try_read_native_pdf(path, _resolved, offset, task_id, tail=tail, entry_path=entry_path)
+    fallback_extracted: dict = {}
+    native_pdf = _try_read_native_pdf(
+        path, _resolved, offset, task_id, tail=tail, entry_path=entry_path,
+        fallback_extracted=fallback_extracted,
+    )
     if native_pdf is not None:
         return native_pdf
     from terminal_backends.hosted_scope import hosted_scope
@@ -726,20 +742,25 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
     # gets the path as the model gave it, like the ordinary read in read_file_tool.
     byte_path = str(_resolved) if _file_ops_uses_host_paths(file_ops) else path
     try:
-        binary = file_ops.read_file_bytes(byte_path, max_bytes=MAX_DOCUMENT_BYTES)
-        if binary._not_regular and (listing := _remote_directory_listing(path, task_id)):
-            return listing
-        if binary.error or binary.base64_content is None:
-            raise ExtractionError(binary.error or "Document bytes unavailable")
-        document_bytes = base64.b64decode(binary.base64_content, validate=True)
-        if archived:
-            # Each wrapped line, gutter included, must also fit the read budget: a line the budget cuts
-            # mid-way advances next_offset past its remainder.
-            wrap_width = max(1, min(get_max_line_length(), _get_max_read_chars() - _ARCHIVE_GUTTER_CHARS))
-            extracted_text, wrapped = pageable_archive_text(
-                document_bytes.decode("utf-8", errors="replace"), str(_resolved), wrap_width)
+        if not archived and "text" in fallback_extracted:
+            extracted_text = fallback_extracted["text"]
+            doc_file_size = fallback_extracted["file_size"]
         else:
-            extracted_text = extract_document_bytes(document_bytes, str(_resolved))
+            binary = file_ops.read_file_bytes(byte_path, max_bytes=MAX_DOCUMENT_BYTES)
+            if binary._not_regular and (listing := _remote_directory_listing(path, task_id)):
+                return listing
+            if binary.error or binary.base64_content is None:
+                raise ExtractionError(binary.error or "Document bytes unavailable")
+            doc_file_size = binary.file_size
+            document_bytes = base64.b64decode(binary.base64_content, validate=True)
+            if archived:
+                # Each wrapped line, gutter included, must also fit the read budget: a line the budget cuts
+                # mid-way advances next_offset past its remainder.
+                wrap_width = max(1, min(get_max_line_length(), _get_max_read_chars() - _ARCHIVE_GUTTER_CHARS))
+                extracted_text, wrapped = pageable_archive_text(
+                    document_bytes.decode("utf-8", errors="replace"), str(_resolved), wrap_width)
+            else:
+                extracted_text = extract_document_bytes(document_bytes, str(_resolved))
     except (ExtractionError, ValueError, binascii.Error) as exc:
         logger.debug("document extraction failed for %s", path, exc_info=True)
         # Binary formats surface the specific failure (fallthrough would only
@@ -765,7 +786,7 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
     result_dict = {
         "content": numbered,
         "total_lines": total_lines,
-        "file_size": binary.file_size,
+        "file_size": doc_file_size,
         "truncated": total_lines > end_line,
         "extracted_document": True}
     if truncated_lines:  # clipped rows are not recoverable by paging; say so like the plain read path

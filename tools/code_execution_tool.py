@@ -81,7 +81,8 @@ def _parse_bool_flag(value: Any) -> Optional[bool]:
 
 
 def _truncate_stdout_text(stdout_text: str, env: Any = None, *,
-                          already_sanitized: bool = False) -> tuple[str, dict[str, Any]]:
+                          already_sanitized: bool = False,
+                          skip_spill: bool = False) -> tuple[str, dict[str, Any]]:
     """Cap stdout by bytes (40% head / 60% tail) with explicit truncation metadata: byte counts
     ride alongside the textual marker because a client layer can miss or re-truncate it. The
     omitted middle is spilled to cache/exec and the result carries the path (recover-don't-rerun);
@@ -100,7 +101,8 @@ def _truncate_stdout_text(stdout_text: str, env: Any = None, *,
     metadata["warning"] = ("execute_code stdout was truncated; the script did run, but only "
                            "the captured head/tail output is included. Re-run only with "
                            "narrower output if the omitted data is required.")
-    spill_path = _spill_full_stdout(stdout_text, env, already_sanitized=already_sanitized)
+    spill_path = None if skip_spill else _spill_full_stdout(
+        stdout_text, env, already_sanitized=already_sanitized)
     if spill_path:
         metadata["stdout_spill_path"] = spill_path
         if len(stdout_text) > MAX_SPILLED_STDOUT_BYTES:
@@ -129,13 +131,10 @@ def _spill_full_stdout(stdout_text: str, env: Any = None, *, already_sanitized: 
     try:
         import hashlib
         from hermes_constants import get_hermes_dir
-        from utils.spill_safety import ensure_spill_dir, write_text_exclusive
+        from utils.spill_safety import ensure_spill_dir, open_exclusive
         from tools.results import _persist_hosted
         if not already_sanitized:
             stdout_text = _sanitize_output_text(stdout_text)
-        # Replace lone surrogates before hashing/spilling so oversized output containing
-        # invalid UTF-8 code points never raises UnicodeEncodeError and drops the spill path.
-        stdout_text = stdout_text.encode("utf-8", errors="replace").decode("utf-8")
         # Keep the cap in characters (parity with the runner's _RUNNER_SPILL_CHARS
         # and TestCellStdoutSpill.test_cell_spill_keeps_full_non_ascii_output).
         if len(stdout_text) > MAX_SPILLED_STDOUT_BYTES:
@@ -143,12 +142,17 @@ def _spill_full_stdout(stdout_text: str, env: Any = None, *, already_sanitized: 
             end = clean_cut(stdout_text, MAX_SPILLED_STDOUT_BYTES, redact_code_output, keep="head")
             stdout_text = (stdout_text[:end]
                            + f"\n\n[... spill capped at {MAX_SPILLED_STDOUT_BYTES:,} chars ...]")
-        digest = hashlib.sha256(stdout_text.encode("utf-8", errors="replace")).hexdigest()[:12]
-        if (hosted_path := _persist_hosted(stdout_text, f"exec-stdout-{digest}", env)) is not None:
+        # Encode UTF-8 once (replacing lone surrogates) and reuse the bytes for both
+        # sha256 digest and local file write instead of triple-encoding multi-MB strings.
+        stdout_bytes = stdout_text.encode("utf-8", errors="replace")
+        digest = hashlib.sha256(stdout_bytes).hexdigest()[:12]
+        hosted_text = stdout_bytes.decode("utf-8") if b"\xef\xbf\xbd" in stdout_bytes else stdout_text
+        if (hosted_path := _persist_hosted(hosted_text, f"exec-stdout-{digest}", env)) is not None:
             return hosted_path or None
         cache_dir = ensure_spill_dir(get_hermes_dir("cache/exec", "exec_spill"), keep_group=True)
         path = cache_dir / f"stdout-{digest}.txt"
-        write_text_exclusive(path, stdout_text, overwrite=True, errors="replace")
+        with open_exclusive(path, overwrite=True, errors="replace") as fh:
+            fh.buffer.write(stdout_bytes)
         return to_agent_visible_cache_path(str(path), host_spill=True)
     except Exception as exc:
         logger.debug("Failed to spill execute_code stdout: %s", exc)

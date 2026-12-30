@@ -16,7 +16,6 @@ from terminal_backends.plugin import hosted_shell
 from terminal_backends.device import build_device_environment
 from terminal_backends.docker import DockerEnvironment as _DockerEnvironment
 from terminal_backends.local import LocalEnvironment as _LocalEnvironment
-from terminal_backends.managed_modal import ManagedModalEnvironment as _ManagedModalEnvironment
 from terminal_backends.modal import ModalEnvironment as _ModalEnvironment
 from terminal_backends.ssh import SSHEnvironment as _SSHEnvironment
 from tools.managed_tool_gateway import is_managed_tool_gateway_ready
@@ -184,7 +183,11 @@ def _build_modal_env(*, image, cwd, timeout, cc, task_id, **_):
     selected = modal_state["selected_backend"]
     if selected not in ("managed", "direct"):
         raise ValueError(_modal_unavailable_reason(modal_state)[1])
-    cls = _ManagedModalEnvironment if selected == "managed" else _ModalEnvironment
+    if selected == "managed":
+        from terminal_backends.managed_modal import ManagedModalEnvironment  # health: allow PLC0415 -- avoids eager requests import on non-modal backends
+        cls = ManagedModalEnvironment
+    else:
+        cls = _ModalEnvironment
     return cls(image=image, cwd=cwd, timeout=timeout, modal_sandbox_kwargs=sandbox_kwargs,
                persistent_filesystem=res["persistent_filesystem"], task_id=task_id)
 

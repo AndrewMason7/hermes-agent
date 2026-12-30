@@ -139,7 +139,16 @@ class SecretHandoff:
             break
         if fd < 0:
             fd = os.open(os.devnull, os.O_RDONLY)
-        return fd, _pipe_with(script.encode("utf-8", "surrogateescape"))
+        try:
+            restore_fd = (
+                _pipe_with(script.encode("utf-8", "surrogateescape"))
+                if script
+                else os.open(os.devnull, os.O_RDONLY)
+            )
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd, restore_fd
 
     def start_reader(self, snapshot_path: str, generation: str) -> tuple[int, threading.Thread]:
         """Open the channel for one spawn: returns the inheritable write fd to hand the child and the
@@ -147,12 +156,17 @@ class SecretHandoff:
         The thread must run while the child does, since a pipe holds only ~64 KB before the writer
         blocks."""
         read_fd, write_fd = os.pipe()
-        os.set_inheritable(write_fd, True)
-        # health: allow HX012 -- reads one pipe into this object; no secret scope, config or home is read
-        reader = threading.Thread(
-            target=self._collect, args=(read_fd, snapshot_path, generation), name="hermes-secret-handoff",
-            daemon=True)
-        reader.start()
+        try:
+            os.set_inheritable(write_fd, True)
+            # health: allow HX012 -- reads one pipe into this object; no secret scope, config or home is read
+            reader = threading.Thread(
+                target=self._collect, args=(read_fd, snapshot_path, generation), name="hermes-secret-handoff",
+                daemon=True)
+            reader.start()
+        except BaseException:
+            os.close(read_fd)
+            os.close(write_fd)
+            raise
         return write_fd, reader
 
     def _collect(self, read_fd: int, snapshot_path: str, generation: str) -> None:

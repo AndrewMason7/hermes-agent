@@ -10,6 +10,18 @@ from agent.redaction.cut import Hide, clean_cut, hidden_near, join_cut, seal
 
 _CLIPPED_STDERR_RE = re.compile(r"\n\n\.\.\. \[OUTPUT TRUNCATED - (\d+) chars of stderr omitted\] \.\.\.\n\Z")
 
+HEAD_RATIO = 0.4
+
+
+def truncation_notice(omitted: int, total: int, *, label: str = "OUTPUT", unit: str = "chars") -> str:
+    return f"\n\n... [{label} TRUNCATED - {omitted:,} {unit} omitted out of {total:,} total] ...\n\n"
+
+
+def head_tail_split(budget: int) -> tuple[int, int]:
+    """``(head, tail)`` character budgets for ``budget`` total."""
+    head = int(budget * HEAD_RATIO)
+    return head, budget - head
+
 
 def truncate_middle(text: str, max_chars: int, hide: Hide, *, label: str = "OUTPUT") -> str:
     """``tools.results.truncate_head_tail`` for text that *hide* goes over afterwards: a secret at a cut is
@@ -17,7 +29,6 @@ def truncate_middle(text: str, max_chars: int, hide: Hide, *, label: str = "OUTP
     if len(text) <= max_chars:
         return text
     from agent.redaction.exact_stream import redact_exact_values  # health: allow PLC0415 -- as on main: not loaded with this module
-    from tools.results import head_tail_split, truncation_notice  # health: allow PLC0415 -- as on main: not loaded with this module
     text = redact_exact_values(text)
     if len(text) <= max_chars:
         return text

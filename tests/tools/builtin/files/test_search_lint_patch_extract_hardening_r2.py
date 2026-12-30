@@ -293,22 +293,39 @@ def test_search_rg_passes_no_config_immune_to_ripgrep_config_path(tmp_path, monk
     if shutil.which("rg") is None:
         pytest.skip("rg not installed")
     cfg = tmp_path / "hostile.ripgreprc"
-    cfg.write_text("--glob=!*.py\n--max-count=1\n", encoding="utf-8")
+    cfg.write_text(
+        "--color=always\n"
+        "--smart-case\n"
+        "--column\n"
+        "--with-filename\n"
+        "--trim\n"
+        "--fixed-strings\n"
+        "--glob=!*.skipme\n",
+        encoding="utf-8",
+    )
     monkeypatch.setenv("RIPGREP_CONFIG_PATH", str(cfg))
 
     proj = tmp_path / "proj"
     proj.mkdir()
-    (proj / "code.py").write_text("MATCH_LINE = 1\nMATCH_LINE = 2\n", encoding="utf-8")
+    (proj / "code.py").write_text("  match_line = 1\n  MATCH_LINE = 2\n", encoding="utf-8")
+    (proj / "ignored.skipme").write_text("match_line = 99\n", encoding="utf-8")
 
     ops = ShellFileOperations(LocalEnvironment(cwd=str(proj)), cwd=str(proj))
-    r_content = ops.search("MATCH_LINE", path=str(proj), target="content")
-    assert r_content.error is None and r_content.total_count == 2
+    # Case-sensitive regex still works despite --smart-case / --fixed-strings, output parses despite --color/--column/--trim,
+    # and the user's --glob=!*.skipme file-selection rule is preserved.
+    r_content = ops.search("match_l.ne", path=str(proj), target="content")
+    assert r_content.error is None
+    assert r_content.total_count == 1
+    assert r_content.matches[0].line_number == 1
+    assert r_content.matches[0].content.startswith("  match_line")
 
-    r_files = ops.search("*.py", path=str(proj), target="files")
-    assert r_files.error is None and any(f.endswith("code.py") for f in r_files.files)
+    r_files = ops.search("*", path=str(proj), target="files")
+    assert r_files.error is None
+    assert any(f.endswith("code.py") for f in r_files.files)
+    assert not any(f.endswith("ignored.skipme") for f in r_files.files)
 
-    hmc = ops.searcher.hidden_match_counts("MATCH_LINE", str(proj), None)
-    assert hmc is not None and sum(hmc.values()) == 2
+    hmc = ops.searcher.hidden_match_counts("match_l.ne", str(proj), None)
+    assert hmc is not None and sum(hmc.values()) == 1
 
 
 def test_search_count_mode_parses_valid_rows_before_pagination():

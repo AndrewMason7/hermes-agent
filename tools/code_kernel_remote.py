@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from agent.delegation_context import is_delegated_child_context
-from hermes_constants import hermes_home_key
+from hermes_constants import get_hermes_home_override, hermes_home_key
 from hermes_time import get_timezone_name
 from terminal_backends import hosted_scope as _hosted_scope
 from terminal_backends.backends import is_retired_env
@@ -72,6 +72,14 @@ KDIR = os.environ["HERMES_KERNEL_DIR"]
 CELLS = os.path.join(KDIR, "cells")
 _CAPTURE_LIMIT = {capture_limit}
 IDLE_EXIT_SECONDS = {idle_exit}
+
+# Become our own process group leader on POSIX (including macOS, which lacks the
+# ``setsid`` CLI) so ``kill -TERM/-KILL -- "-$pid"`` reaps the entire tree.
+if hasattr(os, "setsid"):
+    try:
+        os.setsid()
+    except OSError:
+        pass
 
 {cell_source}
 
@@ -312,7 +320,10 @@ class RemoteKernel:
                 "    fi; "
                 "  fi; "
                 'elif command -v ps >/dev/null 2>&1; then '
-                '  if ! ps -p "$pid" -o args= 2>/dev/null | grep -q "kernel_runner.py"; then '
+                '  _args=$(ps -p "$pid" -o args= 2>/dev/null); '
+                '  if ! printf "%s\\n" "$_args" | grep -q "kernel_runner.py"; then '
+                "    owned=0; "
+                f'  elif [ -n {q_dir} ] && printf "%s\\n" "$_args" | grep -q "/kernel_runner.py" && ! printf "%s\\n" "$_args" | grep -Fq -- {q_dir}; then '
                 "    owned=0; "
                 "  fi; "
                 "fi; "
@@ -353,12 +364,13 @@ def shutdown_all_remote_kernels() -> None:
 
 def shutdown_remote_kernels_for_owner(owner: str) -> None:
     """Session-boundary disposal — wired to the same clear_session hook as
-    local kernels, so /new and session close reap both kinds. The owner is
-    resolved for the CURRENT scope, so a session close touches only the
-    current agent's remote kernels, never another hosted agent's."""
+    local kernels, so /new and session close reap both kinds. When called under
+    a routed profile override, scoped to ``hermes_home_key()`` so one profile's
+    session close does not kill another profile's remote kernel."""
     if owner:
         from tools.code_kernel import session_close_owner
-        _REGISTRY.shutdown(session_close_owner(owner))
+        home_key = hermes_home_key() if get_hermes_home_override() else None
+        _REGISTRY.shutdown(session_close_owner(owner), home_key=home_key)
 
 
 def shutdown_remote_kernels_where(owner_matches: Callable[[str], bool]) -> None:
@@ -451,14 +463,16 @@ def _build_remote_spawn_cmd(kernel_dir: str, runner_src: str, tools_src: str,
         "('hermes_tools.py',p[2].split('\\n',1)[1])):\n"
         " with os.fdopen(os.open(n,fl,0o600),'w',encoding='utf-8') as f: f.write(b)\n"  # windows-footgun: ok
     )
+    q_dir = shlex.quote(kernel_dir)
+    q_runner = shlex.quote(f"{kernel_dir}/kernel_runner.py")
     cmd = (
-        f"umask 077 && ( cd {shlex.quote(kernel_dir)} && "
+        f"umask 077 && ( cd {q_dir} && "
         f"base64 -d | python3 -c {shlex.quote(unpacker)} && "
         "set -a && . ./kernel.env && set +a && rm -f ./kernel.env && "
         "touch runner.log && chmod 600 runner.log && "
         "{ if command -v setsid >/dev/null 2>&1; then "
-        "nohup setsid python3 kernel_runner.py </dev/null >runner.log 2>&1 & "
-        "else nohup python3 kernel_runner.py </dev/null >runner.log 2>&1 & fi; "
+        f"nohup setsid python3 {q_runner} </dev/null >runner.log 2>&1 & "
+        f"else nohup python3 {q_runner} </dev/null >runner.log 2>&1 & fi; "
         'pid=$!; echo "PID:$pid"; sleep 0.02; kill -s 0 "$pid" 2>/dev/null && echo ALIVE; } )'
     )
     return cmd, encoded
@@ -494,12 +508,13 @@ def _spawn_remote_kernel(env, env_type: str, owner: str, task_env_id: str,
         else:
             _remote_write(env, f"{kernel_dir}/kernel_runner.py", runner_src, check=True)
             _remote_write(env, f"{kernel_dir}/hermes_tools.py", tools_src, check=True)
+            q_runner = shlex.quote(f"{kernel_dir}/kernel_runner.py")
             launch_cmd = _ship_env_file_and_launch(
                 env, kernel_dir, "kernel.env",
                 "rm -f ./kernel.env && touch runner.log && chmod 600 runner.log && "
                 "{ if command -v setsid >/dev/null 2>&1; then "
-                "nohup setsid python3 kernel_runner.py </dev/null >runner.log 2>&1 & "
-                "else nohup python3 kernel_runner.py </dev/null >runner.log 2>&1 & fi; "
+                f"nohup setsid python3 {q_runner} </dev/null >runner.log 2>&1 & "
+                f"else nohup python3 {q_runner} </dev/null >runner.log 2>&1 & fi; "
                 'echo "PID:$!"; }',
                 rpc_dir=f"{kernel_dir}/rpc", rpc_token=rpc_token,
                 HERMES_KERNEL_DIR=kernel_dir, PYTHONPATH=kernel_dir)

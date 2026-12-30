@@ -227,17 +227,7 @@ def get_max_line_length() -> int: return get_tool_output_limits()["max_line_leng
 
 # --- Truncation ---
 
-HEAD_RATIO = 0.4
-
-
-def truncation_notice(omitted: int, total: int, *, label: str = "OUTPUT", unit: str = "chars") -> str:
-    return f"\n\n... [{label} TRUNCATED - {omitted:,} {unit} omitted out of {total:,} total] ...\n\n"
-
-
-def head_tail_split(budget: int) -> tuple[int, int]:
-    """``(head, tail)`` character budgets for ``budget`` total."""
-    head = int(budget * HEAD_RATIO)
-    return head, budget - head
+from tools.clean_truncation import HEAD_RATIO, head_tail_split, truncation_notice
 
 
 def truncate_head_tail(text: str, max_chars: int, *, label: str = "OUTPUT") -> str:

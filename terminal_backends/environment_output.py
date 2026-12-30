@@ -23,7 +23,7 @@ from agent.terminal_env_provider import ProcessHandle
 from hermes_constants import get_hermes_home
 from terminal_backends.environment_session_env import _cwd_fallback_path
 from terminal_backends.fd_wait import open_fd_waiter
-from tools.results import head_tail_split, truncation_notice
+from tools.clean_truncation import head_tail_split, truncation_notice
 from hermes_cli._subprocess_compat import windows_hide_flags
 from utils import unlink_files_older_than
 

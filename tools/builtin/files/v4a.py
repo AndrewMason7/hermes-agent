@@ -425,6 +425,7 @@ def _validate_operations(
         key = _overlay_key(path, file_ops)
         removed_paths.add(key)
         pending_content.pop(key, None)
+        moved_from.pop(key, None)
 
     for op_index, op in enumerate(operations):
         if op.operation == OperationType.UPDATE:
@@ -477,8 +478,10 @@ def _validate_operations(
             elif add_taken:
                 errors.append(f"{op.file_path}: {add_taken}")
             else:
-                removed_paths.discard(_overlay_key(op.file_path, file_ops))
-                pending_content[_overlay_key(op.file_path, file_ops)] = '\n'.join(
+                add_key = _overlay_key(op.file_path, file_ops)
+                removed_paths.discard(add_key)
+                moved_from.pop(add_key, None)
+                pending_content[add_key] = '\n'.join(
                     line.content for hunk in op.hunks for line in hunk.lines if line.prefix == '+')
     if not errors and real_change_count == 0:
         errors.append("Patch contains no changes (only context lines were provided)")

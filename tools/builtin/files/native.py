@@ -151,8 +151,6 @@ def atomic_write(path: str, data: bytes) -> Optional[str]:
     A rename needs only the directory's permission, so a file the user made read-only is refused first,
     as a plain ``open(path, "w")`` would."""
     target = os.path.realpath(path) if os.path.islink(path) else path
-    if os.path.isdir(target):
-        return f"{target} {DIRECTORY_TARGET_ERROR}"
     parent = os.path.dirname(target) or "."
     try:
         os.makedirs(parent, exist_ok=True)
@@ -162,12 +160,12 @@ def atomic_write(path: str, data: bytes) -> Optional[str]:
             mode = None
         else:
             if stat.S_ISDIR(st.st_mode):
-                return f"Cannot write '{path}': path is a directory."
+                return f"{target} {DIRECTORY_TARGET_ERROR}"
             if not stat.S_ISREG(st.st_mode):
                 return f"Cannot write '{path}': not a regular file (FIFO, socket, or device)."
+            if not os.access(target, os.W_OK):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), target)
             mode = stat.S_IMODE(st.st_mode)
-        if is_read_only(target):
-            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), target)
         tmp = os.path.join(parent, f".hermes-tmp.{secrets.token_hex(6)}")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
                      0o666 if mode is None else 0o600)
@@ -508,6 +506,7 @@ __all__ = [
     "atomic_write_shell_script",
     "check_regular_target",
     "find_unicode_variant_match",
+    "is_read_only",
     "list_dir_entries_native",
     "parent_dir",
     "parse_fenced_sha256",

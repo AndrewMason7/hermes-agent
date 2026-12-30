@@ -60,6 +60,13 @@ def _machine_entry(entry: Mapping[str, Any]) -> Optional[dict[str, Any]]:
             "facts": normalize_facts(entry.get("facts"))}
 
 
+def _clone_machine(entry: dict[str, Any]) -> dict[str, Any]:
+    copy = dict(entry)
+    if isinstance(copy.get("facts"), dict):
+        copy["facts"] = dict(copy["facts"])
+    return copy
+
+
 def list_agent_machines() -> tuple[dict[str, Any], ...]:
     """Enabled SSH machines from the shared gateway-connections registry, sorted by id.
 
@@ -72,7 +79,7 @@ def list_agent_machines() -> tuple[dict[str, Any], ...]:
         return ()
     cached = _machines_cache.get(path)
     if cached is not None and cached[0] == sig:
-        return tuple(dict(m) for m in cached[1])
+        return tuple(_clone_machine(m) for m in cached[1])
     if sig[0] == _MISSING_SIG:
         _machines_cache[path] = (sig, ())
         return ()
@@ -88,7 +95,7 @@ def list_agent_machines() -> tuple[dict[str, Any], ...]:
     rows.sort(key=lambda item: item["id"])
     result = tuple(rows)
     _machines_cache[path] = (sig, result)
-    return tuple(dict(m) for m in result)
+    return tuple(_clone_machine(m) for m in result)
 
 
 def agent_machines(agent: Any) -> tuple[dict[str, Any], ...]:

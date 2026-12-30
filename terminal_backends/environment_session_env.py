@@ -280,6 +280,8 @@ def _export_dump_excluding_session_vars(
         # on ``source`` and an inherited errexit then ends every later command; options are not
         # environment the next command needs, so they stay out of the snapshot.
         "builtin export -n SHELLOPTS BASHOPTS 2>/dev/null; "
+        # Wrapper temporaries must never leak into the snapshot (e.g. if the user ran ``set -a``).
+        "builtin unset __hermes_exp_pre __hermes_exp_post __hermes_ec __hermes_rc __hermes_ps __hermes_snap_tmp 2>/dev/null; "
         f"{spellings}{handoff}export -p; ) || true")
     if stdout_only:
         return body
@@ -287,18 +289,36 @@ def _export_dump_excluding_session_vars(
     return f"{{ {body}; }} >| {tmp_path}"
 
 
-# EREs for the arguments of an alias that only asks before acting: a confirmation flag,
-# with nothing beside it but flags that do not change what the command does.
-_ASK_FLAG = "-v*[iI][iIv]*|--interactive(=once|=always)?"
-_NEUTRAL_FLAG = "-v+|--verbose|--preserve-root"
+# Pure POSIX-sh loop that unaliases rm/cp/mv/ln when the alias only adds confirmation flags
+# (-i/-I/--interactive[=once|=always]) plus optional neutral flags (-v/--verbose/--preserve-root),
+# matching ``rm -i``, ``command rm -iv``, ``/bin/cp -i`` (stock in RHEL-family root accounts)
+# without forking external ``grep``. Aliases with other semantics (``rm='trash'``,
+# ``ln='ln -i --backup'``, ``cp='cp --reflink=auto'``) stay untouched.
 _DROP_LOOP = (
-    "for __hermes_a in rm cp mv ln; do alias $__hermes_a >/dev/null 2>&1 && alias $__hermes_a | command grep -qE "
-    "\"^(alias )?$__hermes_a='(command +)?[\\\\]?(/[^ ']*/)?$__hermes_a"
-    f"( +({_NEUTRAL_FLAG}))* +({_ASK_FLAG})( +({_NEUTRAL_FLAG}|{_ASK_FLAG}))* *'\\$\" "
-    "&& unalias $__hermes_a; done; unset __hermes_a; ")
-# One line that unaliases rm/cp/mv/ln whose value is that same command plus such flags (``rm -i``,
-# ``command rm -iv``, ``/bin/cp -i``; stock in RHEL-family root accounts): nobody can answer the question,
-# so the command does nothing or waits for its timeout. ``rm='trash'`` or ``cp='cp --reflink=auto'`` stays.
+    "for __hermes_a in rm cp mv ln; do "
+    "alias $__hermes_a >/dev/null 2>&1 || continue; "
+    "__hermes_v=$(alias $__hermes_a 2>/dev/null); "
+    "__hermes_v=${__hermes_v#alias }; "
+    "case \"$__hermes_v\" in \"$__hermes_a='\"*\"'\") "
+    "__hermes_v=${__hermes_v#\"$__hermes_a='\"}; __hermes_v=${__hermes_v%\"'\"} ;; "
+    "*) continue ;; esac; "
+    "__hermes_v=\"$__hermes_v \"; __hermes_st=0; __hermes_ask=0; "
+    "while [ -n \"$__hermes_v\" ]; do "
+    "__hermes_w=${__hermes_v%% *}; __hermes_v=${__hermes_v#* }; "
+    "[ -z \"$__hermes_w\" ] && continue; "
+    "if [ \"$__hermes_st\" = 0 ]; then "
+    "if [ \"$__hermes_w\" = command ]; then __hermes_st=1; continue; fi; __hermes_st=1; fi; "
+    "if [ \"$__hermes_st\" = 1 ]; then "
+    "case \"$__hermes_w\" in \"$__hermes_a\"|\"\\\\$__hermes_a\"|*/\"$__hermes_a\") __hermes_st=2 ;; "
+    "*) __hermes_ask=0; break ;; esac; continue; fi; "
+    "case \"$__hermes_w\" in "
+    "--interactive|--interactive=once|--interactive=always) __hermes_ask=1 ;; "
+    "--verbose|--preserve-root) ;; "
+    "-*) __hermes_f=${__hermes_w#-}; case \"$__hermes_f\" in "
+    "\"\"|*[!iIv]*) __hermes_ask=0; break ;; *[iI]*) __hermes_ask=1 ;; esac ;; "
+    "*) __hermes_ask=0; break ;; esac; done; "
+    "[ \"$__hermes_ask\" = 1 ] && unalias $__hermes_a; done; "
+    "unset __hermes_a __hermes_v __hermes_w __hermes_st __hermes_ask __hermes_f; ")
 # Goes after every startup file (each new shell can bring the aliases back) and before the command is
 # parsed, where aliases expand. Plain sh for every shell ``_find_shell`` returns; silent, and ``$?`` is
 # kept: the ``"$?"`` words expand before ``eval`` runs, and the ``&&`` hides the restore from ``set -e``.
@@ -333,6 +353,7 @@ def _snapshot_bootstrap_script(
             f"{dump}\n"
             f"{_BOOTSTRAP_FUNCTIONS_SNIPPET}\n"
             '[ -n "$__hermes_fns" ] && declare -f $__hermes_fns 2>/dev/null || true\n'
+            f"{_DROP_CONFIRMATION_ALIASES}\n"
             "alias -p\n"
             "echo 'shopt -s expand_aliases'\n"
             "echo 'set +e'\n"
@@ -346,6 +367,7 @@ def _snapshot_bootstrap_script(
         f"{_export_dump_excluding_session_vars(_SNAP_TMP, excluded_names, secret_fd=secret_fd, secret_names=secret_names, secret_gen=secret_gen, declared_keys=declared_keys)}\n"
         f"{_BOOTSTRAP_FUNCTIONS_SNIPPET}\n"
         f"[ -n \"$__hermes_fns\" ] && declare -f $__hermes_fns >> {_SNAP_TMP} 2>/dev/null || true\n"
+        f"{_DROP_CONFIRMATION_ALIASES}\n"
         f"alias -p >> {_SNAP_TMP}\n"
         f"echo 'shopt -s expand_aliases' >> {_SNAP_TMP}\n"
         f"echo 'set +e' >> {_SNAP_TMP}\n"
@@ -422,7 +444,14 @@ def _wrap_command_script(
     elif snapshot_ready:
         parts.append(f"source {quoted_snap} >/dev/null 2>&1 || true")
     parts += restore
-    run = f"{_DROP_CONFIRMATION_ALIASES}; " + (_eval_capturing_pipestatus(escaped) if capture else f"eval '{escaped}'")
+    eval_stmt = _eval_capturing_pipestatus(escaped) if capture else f"eval '{escaped}'"
+    run = f"{_DROP_CONFIRMATION_ALIASES}; {eval_stmt}"
+    close_fds = " ".join(
+        part for part in (
+            f"{secret_fd}>&-" if secret_fd else "",
+            f"{secret_src}>&- {secret_restore}<&-" if snapshot_ready and secret_src else "",
+        ) if part
+    )
     use_skip = bool(snapshot_ready and persist_env and skip_unchanged_env)
     parts += [
         'export AI_AGENT="${AI_AGENT:-hermes-agent}" HERMES_AGENT="${HERMES_AGENT:-true}"',
@@ -432,9 +461,10 @@ def _wrap_command_script(
     if use_skip:
         parts.append("__hermes_exp_pre=$(builtin export -p) || __hermes_exp_pre=")
     parts += [
-        f"{run} {secret_fd}>&-{f' {secret_src}>&- {secret_restore}<&-' if snapshot_ready and secret_src else ''}"
-        if secret_fd else run,
+        f"{{ {run}; }} {close_fds}" if close_fds else run,
         "__hermes_ec=$?",
+        "builtin set +e +u +a 2>/dev/null || true",
+        "builtin export -n __hermes_ec 2>/dev/null || true",
         "umask 077"]
     if snapshot_ready and persist_env:
         if snap_tmp_path:
@@ -457,7 +487,6 @@ def _wrap_command_script(
                 f"2>/dev/null || rm -f {_SNAP_TMP} 2>/dev/null || true")
         if use_skip:
             parts.append(
-                "builtin set +e +u 2>/dev/null || true\n"
                 "__hermes_exp_post=$(builtin export -p) || __hermes_exp_post=\n"
                 'if [ -z "${__hermes_exp_pre-}" ] || [ "${__hermes_exp_pre-}" != "${__hermes_exp_post-}" ]; then\n'
                 f"{dump_stmt}\n"

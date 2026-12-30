@@ -474,7 +474,7 @@ _RG_NAME_FILTER_TYPE = "hermesglob"
 
 # Output flags that win over a personal ripgreprc (RIPGREP_CONFIG_PATH), whose rows would not parse or would match
 # differently (``--color=always``, ``--smart-case``). Its rules for which files to search still apply.
-_RG_PLAIN = "--no-config --color never --no-column --no-trim --case-sensitive --no-fixed-strings"
+_RG_PLAIN = "--color never --no-column --no-trim --case-sensitive --no-fixed-strings"
 
 
 def _rg_name_filter_words(glob: str, quote) -> list[str]:
@@ -701,6 +701,7 @@ class Searcher:
         self.shell = shell
         self._rg_modified_capability: dict[str, Optional[str]] = {}
         self._last_hidden_probe_empty: Optional[tuple[str, str, Optional[str]]] = None
+        self._grep_null_supported: Optional[bool] = None
 
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
@@ -1150,7 +1151,7 @@ class Searcher:
                 glob_expr_probe = f"{glob_expr} {self._search_prune_glob_args()}"
             else:
                 glob_expr_probe = glob_expr
-            probe_words = [rg, "--no-config", flags, _rg_crlf_flag(pattern), "--count-matches", glob_expr_probe,
+            probe_words = [rg, flags, _rg_crlf_flag(pattern), "--count-matches", glob_expr_probe,
                            "-e", self.shell.quote(pattern, translate_path=False), "--", self.shell.quote_native(path)]
             probe = self._run_rg_bounded(probe_words, 50, timeout=30)
             lines = (probe.stdout or "").splitlines()
@@ -1645,14 +1646,14 @@ class Searcher:
         # (last match wins), so ``-g '*'`` would otherwise re-include pruned dirs.
         prune_suffix = f" {prune_args}" if prune_args else ""
         name_filter = " ".join(_rg_name_filter_words(glob_pattern, self.shell.quote))
-        rg_cmd = (f"{rg} --files --no-config --color never{sort_arg}{hidden_env_args} {name_filter}"
+        rg_cmd = (f"{rg} --files --color never{sort_arg}{hidden_env_args} {name_filter}"
                   f"{prune_suffix}{exclusion_args} -- {root_args}")
         result = self._run_rg_bounded([rg_cmd], fetch_limit, timeout=60, native_ok=not scoped_common,
                                       merge_stderr=True,
                                       shell_prefix=f"set -o pipefail; {cd_prefix}")
         stdout, limit_reason = _search_stdout_and_limit(result)
         if not include_hidden_ignored and not stdout.strip() and result.exit_code in (0, 1):
-            fallback_cmd = (f"{rg} --files --no-config{sort_arg} --hidden --no-ignore "
+            fallback_cmd = (f"{rg} --files --color never{sort_arg} --hidden --no-ignore "
                             f"-g {self.shell.quote(glob_pattern)}{prune_suffix}{exclusion_args} -- {root_args}")
             fb_result = self._run_rg_bounded([fallback_cmd], fetch_limit, timeout=60, native_ok=not scoped_common,
                                              merge_stderr=True,
@@ -1866,12 +1867,19 @@ class Searcher:
         for name, rows in by_path.items():
             path, rg_path = self.shell.quote(name), self.shell.quote_native(name)  # rg is native
             if rg_executable:
-                find = (f"{rg} -n -b --column -E none --max-columns 64 {_rg_crlf_flag(pattern)} -e {pat} -- {rg_path} 2>/dev/null"
+                find = (f"{rg} --no-filename -n -b --column -E none --max-columns 64 {_rg_crlf_flag(pattern)} -e {pat} -- {rg_path} 2>/dev/null"
                         f" | grep -a -m{len(rows)} -E '^({'|'.join(map(str, rows))}):'")
-            else:  # -o offsets are the match's own, so its column is 1
-                grep = " ".join(self._grep_cmd(["grep", "-nobF"], pattern, "content", 0))
-                find = (f"for n in {' '.join(map(str, rows))}; do {grep} {path} 2>/dev/null | grep -a -m1 \"^$n:\"; done"
-                        " | sed 's/:/:1:/'")
+            else:  # -o offsets are the match's own, so its column is 1; scan the file once
+                grep_head = ["grep", "-nobF"]
+                grep_pat = pattern
+                if grep_pat.startswith("(?i)"):
+                    grep_pat = grep_pat[len("(?i)"):]
+                    grep_head.append("-i")
+                grep = " ".join([*grep_head, "-e", self.shell.quote(grep_pat, translate_path=False), "--"])
+                row_rx = "|".join(map(str, rows))
+                find = (f"{grep} {path} 2>/dev/null"
+                        f" | grep -a -E '^({row_rx}):'"
+                        f" | awk -F: '!seen[$1]++ {{ print $1 \":1:\" $2 \":\"; if (++c >= {len(rows)}) exit }}'")
             reads.append(
                 f"{find} | while IFS=: read -r n c b _; do case \"$c$b\" in ''|*[!0-9]*) continue;; esac; "
                 f"o=$((b + c - 1)); s=$((o > {span} ? o - {span} : 0)); "
@@ -1884,6 +1892,17 @@ class Searcher:
                 if window and number.isdigit() and (row := rows.get(int(number))):
                     row.content, row.dots, row.before, row.after = window
 
+    def _grep_supports_null(self) -> bool:
+        """Cache whether this shell's ``grep --null`` + ``cut`` preserve NUL framing (BusyBox does not)."""
+        if self._grep_null_supported is None:
+            probe = self.shell.run(
+                "echo x | grep -q --null x 2>/dev/null"
+                " && ! printf 'a\\0b\\n' | cut -c1-5 | grep -qa '^a$' && echo yes",
+                timeout=10,
+            )
+            self._grep_null_supported = probe.exit_code == 0 and "yes" in (probe.stdout or "")
+        return self._grep_null_supported
+
     def _grep_cmd(self, head: list[str], pattern: str, output_mode: str, context: int,
                   file_glob: Optional[str] = None) -> list[str]:
         """``head`` + context/include/mode flags + quoted pattern (argument order is fixed)."""
@@ -1895,9 +1914,8 @@ class Searcher:
             parts.append("-i")
         if context > 0:
             parts.extend(["-C", str(context)])
-        if output_mode not in _OUTPUT_MODE_FLAGS:  # BusyBox grep lacks --null, its cut turns NUL into LF
-            parts.append("$(echo x | grep -q --null x 2>/dev/null"
-                         " && ! printf 'a\\0b\\n' | cut -c1-5 | grep -qa '^a$' && echo --null)")
+        if output_mode not in _OUTPUT_MODE_FLAGS and self._grep_supports_null():
+            parts.append("--null")
         if file_glob:
             parts.extend(["--include", self.shell.quote(file_glob)])
         if output_mode in _OUTPUT_MODE_FLAGS:

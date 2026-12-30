@@ -228,11 +228,18 @@ def _name_key(name: str) -> str:
 
 
 def _cursor_rule_name(path: str) -> str | None:
-    """The file name of a ``.cursor/rules/*.mdc`` path, else None: only Cursor's instruction directory
-    makes .mdc files protected."""
-    parts = path.replace("\\", "/").rstrip("/").split("/")[-3:]
+    """The relative path under ``.cursor/rules/`` for a ``.cursor/rules/**/*.mdc`` file, else None:
+    only Cursor's instruction directory makes .mdc files protected."""
+    parts = [p for p in path.replace("\\", "/").rstrip("/").split("/") if p]
+    if len(parts) < 3:
+        return None
     keys = [_name_key(part) for part in parts]
-    return parts[-1] if keys[:-1] == [".cursor", "rules"] and keys[-1].endswith(".mdc") else None
+    if not keys[-1].endswith(".mdc"):
+        return None
+    for i in range(len(keys) - 2):
+        if keys[i] == ".cursor" and keys[i + 1] == "rules":
+            return "/".join(parts[i + 2:])
+    return None
 
 
 def _protected_instruction_config() -> tuple[bool, list[str]]:

@@ -42,9 +42,10 @@ from agent import deadline as agent_deadline
 from agent.delegation_context import current_delegation_id, is_delegated_child_context
 from agent.redaction.cut import CONTEXT_CHARS, seal
 from hermes_cli._subprocess_compat import agent_job_prefix
-from hermes_constants import hermes_home_key
+from hermes_constants import get_hermes_home_override, hermes_home_key
 from tools.code_execution_rpc import (
-    RpcLog, _handle_rpc_request, _rpc_token_ok, dispatch_sandbox_call, in_flight_fields, tool_errors_since,
+    MAX_RPC_REQUEST_BYTES, RpcLog, _handle_rpc_request, _rpc_token_ok, dispatch_sandbox_call,
+    in_flight_fields, tool_errors_since,
 )
 from tools.context import propagate_context_to_thread, script_stop_scope
 from tools.registry import tool_error
@@ -680,10 +681,15 @@ class KernelRegistry:
         """Why *key*'s previous kernel was dropped, or ``""``; consumed (caller holds the lock)."""
         return self.lost.pop(key, "")
 
-    def shutdown(self, owner: Optional[str] = None, *, owner_matches: Optional[Callable[[str], bool]] = None) -> None:
+    def shutdown(self, owner: Optional[str] = None, *,
+                 owner_matches: Optional[Callable[[str], bool]] = None,
+                 home_key: Optional[str] = None) -> None:
         """Tear down every kernel, every kernel one owner (key[0]) holds, or every kernel whose owner
-        satisfies ``owner_matches``. A deliberate disposal: pending loss reports for those owners go too."""
+        satisfies ``owner_matches`` (optionally scoped to a single profile ``home_key`` at ``key[1]``).
+        A deliberate disposal: pending loss reports for those owners go too."""
         def matches(key: tuple) -> bool:
+            if home_key is not None and (len(key) < 2 or key[1] != home_key):
+                return False
             return ((owner is None and owner_matches is None) or key[0] == owner
                     or (owner_matches is not None and owner_matches(key[0])))
         with self.lock:
@@ -817,11 +823,15 @@ def session_close_owner(owner: str) -> str:
 def shutdown_kernels_for_owner(owner: str) -> None:
     """Dispose every kernel a session owns — wired into ``approval.gate.clear_session``
     so kernels die at the same boundary that clears approval/yolo state (/new, session close).
+    When called under a routed profile override (``get_hermes_home_override()``), scoped to
+    that profile's ``hermes_home_key()`` so two profiles with the same session id do not tear
+    down each other's kernels; outside an override, disposes all profiles' kernels for *owner*.
 
     See #88637.
     """
     if owner:
-        _REGISTRY.shutdown(session_close_owner(owner))
+        home_key = hermes_home_key() if get_hermes_home_override() else None
+        _REGISTRY.shutdown(session_close_owner(owner), home_key=home_key)
 
 
 def delegated_child_owner_matcher(child_session_id: str) -> Callable[[str], bool]:
@@ -870,7 +880,7 @@ def _dispatch_rpc_line(
     call_start = time.monotonic()
     try:
         request = json.loads(line.decode("utf-8", errors="replace"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         return tool_error(f"Invalid RPC request: {exc}")
     if not _rpc_token_ok(request, kernel.rpc_token):
         return tool_error("Unauthorized RPC request")
@@ -894,7 +904,7 @@ def _serve_rpc_connection(
     kernel: SessionKernel, conn: socket.socket, max_tool_calls: int, sandbox_tools: frozenset,
 ) -> None:
     conn.settimeout(300)
-    buf = b""
+    buf = bytearray()
     while not kernel.stop_event.is_set():
         try:
             chunk = conn.recv(65536)
@@ -902,14 +912,31 @@ def _serve_rpc_connection(
             break
         if not chunk:
             break
-        buf += chunk
-        while b"\n" in buf:
-            line, buf = buf.split(b"\n", 1)
+        buf.extend(chunk)
+        oversized = False
+        while True:
+            nl = buf.find(b"\n")
+            if nl < 0:
+                break
+            line = bytes(buf[:nl])
+            del buf[:nl + 1]
+            if len(line) > MAX_RPC_REQUEST_BYTES:
+                oversized = True
+                break
             line = line.strip()
             if not line:
                 continue
             resp = _dispatch_rpc_line(kernel, line, max_tool_calls, sandbox_tools)
-            conn.sendall((resp + "\n").encode("utf-8", errors="replace"))
+            conn.sendall((str(resp) + "\n").encode("utf-8", errors="backslashreplace"))
+        if oversized or len(buf) > MAX_RPC_REQUEST_BYTES:
+            err_resp = tool_error(
+                f"RPC request too large: exceeds maximum allowed size ({MAX_RPC_REQUEST_BYTES} bytes)"
+            )
+            try:
+                conn.sendall((err_resp + "\n").encode("utf-8", errors="backslashreplace"))
+            except OSError:
+                pass
+            break
 
 
 def _rpc_forever(kernel: SessionKernel, max_tool_calls: int,
@@ -958,72 +985,84 @@ def _stdout_reader(kernel: SessionKernel) -> None:
         # The spill cap, not the inline one: _truncate_stdout_text then sees the real size, says so
         # and saves the full text.
         kernel.raw.append(data, _RUNNER_SPILL_CHARS)
-    buf = b""
+    buf = bytearray()
     while True:
         # read1 returns as soon as any bytes arrive; a plain read(n) on a BufferedReader
         # blocks until n bytes or EOF and would sit on a complete small frame forever.
         try:
-            chunk = read1(4096)
+            chunk = read1(65536)
         except (OSError, ValueError):
             chunk = b""
         if not chunk:
             if buf:
-                raw(buf)
+                raw(bytes(buf))
             kernel.response_q.put({"status": "kernel-eof"})
             return
-        buf += chunk
+        buf.extend(chunk)
         while True:
             index = buf.find(marker)
             if index < 0:
                 # Keep a marker-sized tail (marker may be split across reads); the rest is raw.
-                spill = buf[: -len(marker)] if len(buf) > len(marker) else b""
-                if spill:
-                    raw(spill)
-                    buf = buf[len(spill):]
+                spill_len = len(buf) - len(marker)
+                if spill_len > 0:
+                    raw(bytes(buf[:spill_len]))
+                    del buf[:spill_len]
                 break
             if index:
-                raw(buf[:index])
-            rest = buf[index + len(marker):]
-            newline = rest.find(b"\n")
+                raw(bytes(buf[:index]))
+            rest_start = index + len(marker)
+            newline = buf.find(b"\n", rest_start)
             if newline < 0:
-                if len(rest) > _MAX_FRAME_HEADER_BYTES:
+                if len(buf) - rest_start > _MAX_FRAME_HEADER_BYTES:
                     # Too long to be a real frame header (length <= 32 MiB): flush as raw.
                     raw(marker)
-                    buf = rest
+                    del buf[:rest_start]
                     continue
-                buf = buf[index:]
+                if index:
+                    del buf[:index]
                 break
-            if newline > _MAX_FRAME_HEADER_BYTES:
+            if newline - rest_start > _MAX_FRAME_HEADER_BYTES:
                 raw(marker)
-                buf = rest
+                del buf[:rest_start]
                 continue
             try:
-                length = int(rest[:newline])
+                length = int(buf[rest_start:newline])
             except ValueError:
                 # Not a real frame header (user output containing the marker bytes): raw.
                 raw(marker)
-                buf = rest
+                del buf[:rest_start]
                 continue
             if length < 0 or length > 32 * 1024 * 1024:
                 raw(marker)
-                buf = rest
+                del buf[:rest_start]
                 continue
-            body = rest[newline + 1:]
-            while len(body) < length:
-                try:
-                    more = read1(length - len(body))
-                except (OSError, ValueError):
-                    more = b""
-                if not more:
-                    kernel.response_q.put({"status": "kernel-eof"})
-                    return
-                body += more
+            del buf[:newline + 1]
+            if len(buf) < length:
+                chunks = [bytes(buf)] if buf else []
+                got = len(buf)
+                buf.clear()
+                while got < length:
+                    try:
+                        more = read1(min(65536, length - got))
+                    except (OSError, ValueError):
+                        more = b""
+                    if not more:
+                        kernel.response_q.put({"status": "kernel-eof"})
+                        return
+                    chunks.append(more)
+                    got += len(more)
+                joined = b"".join(chunks)
+                frame_bytes = joined[:length]
+                if len(joined) > length:
+                    buf.extend(joined[length:])
+            else:
+                frame_bytes = bytes(buf[:length])
+                del buf[:length]
             try:
-                parsed = json.loads(body[:length].decode("utf-8", errors="replace"))
+                parsed = json.loads(frame_bytes.decode("utf-8", errors="replace"))
                 kernel.response_q.put(parsed if isinstance(parsed, dict) else {"status": "protocol-error"})
             except ValueError:
                 kernel.response_q.put({"status": "protocol-error"})
-            buf = body[length:]
 
 
 def _stderr_reader(kernel: SessionKernel) -> None:
@@ -1419,26 +1458,29 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
                  authority: Optional[CellAuthority] = None) -> dict[str, Any]:
     """Assemble the tool result for one settled cell (disposing the kernel where the contract says so)."""
     from tools.code_execution_tool import (
-        _sandbox_failure_hint, _sanitize_output_text, _truncate_stdout_text,
+        _sandbox_failure_hint, _sanitize_output_text, _spill_full_stdout, _truncate_stdout_text,
     )
     def clean(text: str) -> str:
         return _sanitize_output_text(text)
-    in_flight = in_flight_fields(kernel.tool_call_log)  # snapshot before teardown can finish a call
+    call_counter = authority.tool_call_counter if authority is not None else kernel.tool_call_counter
+    call_log = authority.tool_call_log if authority is not None else kernel.tool_call_log
+    log_start = 0 if authority is not None else kernel.cell_log_start
+    in_flight = in_flight_fields(call_log)  # snapshot before teardown can finish a call
     if status in ("timeout", "interrupted"):
         # No safe way to interrupt one cell in place: kill the kernel, report the loss, respawn next call.
         _REGISTRY.discard(key, kernel)
     duration = round(time.monotonic() - exec_start, 2)
     _update_execution_count(kernel, payload)
     stderr_raw = kernel.stderr.drain()
-    stdout_text, stdout_metadata = _truncate_stdout_text(
-        clean(captured_stream(payload, "stdout") + kernel.raw.drain()),
-        already_sanitized=True,
-    )
+    cell_spill = str(payload.get("stdout_spill_path", "") or "")
+    has_cell_spill = bool(cell_spill and payload.get("stdout_clipped"))
+    sanitized_stdout = clean(captured_stream(payload, "stdout") + kernel.raw.drain())
+    trunc_kwargs: dict[str, Any] = {"already_sanitized": True}
+    if has_cell_spill:
+        trunc_kwargs["skip_spill"] = True
+    stdout_text, stdout_metadata = _truncate_stdout_text(sanitized_stdout, **trunc_kwargs)
     cell_stderr = clean(captured_stream(payload, "stderr") + stderr_raw)
     cell_status = payload.get("status", "")
-    call_counter = authority.tool_call_counter if authority is not None else kernel.tool_call_counter
-    call_log = authority.tool_call_log if authority is not None else kernel.tool_call_log
-    log_start = 0 if authority is not None else kernel.cell_log_start
     result: dict[str, Any] = {
         "status": status, "output": stdout_text, "exit_code": 0,
         "tool_calls_made": call_counter[0], "duration_seconds": duration,
@@ -1453,11 +1495,9 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
         result["tool_errors"] = tool_errors
     # Cell-side spill (runner clipped before replying): the runner writes raw stdout, so
     # _sanitize_cell_spill re-publishes it sanitized under cache/exec before the path is
-    # advertised. When it fails the host-side spill of the clipped head (set above by
-    # _truncate_stdout_text) is still a valid, sanitized page target; say so rather than
-    # leaving a path the warning never mentions.
-    cell_spill = str(payload.get("stdout_spill_path", "") or "")
-    if cell_spill and payload.get("stdout_clipped"):
+    # advertised. When it fails, fall back to spilling the clipped head here so the
+    # advertised path is still a valid, sanitized page target.
+    if has_cell_spill:
         published = _sanitize_cell_spill(kernel, cell_spill, str(payload.get("stdout_spill_after") or ""))
         if published:
             result["stdout_spill_path"] = published
@@ -1471,19 +1511,24 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
                 f"{saved_output_advice(published)} "
                 "(Kernel state persists: printing a narrower slice next call is often cheaper.)"
             )
-        elif result.get("stdout_spill_path"):
-            host_spill = result["stdout_spill_path"]
-            result["warning"] = (
-                "Cell stdout exceeded the inline cap; head shown. Only the first part of "
-                f'the output was saved to {host_spill}; page it with '
-                f'read_file(path="{host_spill}", offset=...) and re-run with a narrower '
-                "output slice for the omitted middle."
-            )
         else:
-            result["warning"] = (
-                "Cell stdout exceeded the inline cap; head shown. "
-                "Re-run with a narrower output slice for the omitted middle."
+            host_spill = result.get("stdout_spill_path") or (
+                _spill_full_stdout(sanitized_stdout, already_sanitized=True)
+                if result.get("stdout_truncated") else None
             )
+            if host_spill:
+                result["stdout_spill_path"] = host_spill
+                result["warning"] = (
+                    "Cell stdout exceeded the inline cap; head shown. Only the first part of "
+                    f'the output was saved to {host_spill}; page it with '
+                    f'read_file(path="{host_spill}", offset=...) and re-run with a narrower '
+                    "output slice for the omitted middle."
+                )
+            else:
+                result["warning"] = (
+                    "Cell stdout exceeded the inline cap; head shown. "
+                    "Re-run with a narrower output slice for the omitted middle."
+                )
     stale_warning = stale_modules_warning(payload)
     if stale_warning:
         result["warning"] = " ".join(filter(None, [result.get("warning"), stale_warning]))
@@ -1516,7 +1561,7 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
     elif cell_stderr:
         result["output"] = _with_stderr(stdout_text, cell_stderr)
     if result["status"] != "success":
-        result.update(in_flight or in_flight_fields(kernel.tool_call_log))
+        result.update(in_flight or in_flight_fields(call_log))
     return result
 
 

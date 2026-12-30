@@ -41,6 +41,9 @@ _PDF_INDIRECT_PREDICTOR_RE = re.compile(
 )
 _PDF_CUSTOM_FONT_MAP_RE = re.compile(rb"/(?:ToUnicode|Differences|Identity-H|Identity-V)(?![A-Za-z0-9._-])")
 _PDF_SUBTYPE_IMAGE_RE = re.compile(rb"/Subtype\s*/Image(?![A-Za-z0-9._-])")
+_PDF_IMAGE_WIDTH_RE = re.compile(rb"/Width\s+\+?([1-9]\d*)(?!\s+\d+\s+R(?![A-Za-z0-9._-]))")
+_PDF_IMAGE_HEIGHT_RE = re.compile(rb"/Height\s+\+?([1-9]\d*)(?!\s+\d+\s+R(?![A-Za-z0-9._-]))")
+_PDF_IMAGE_COLORSPACE_RE = re.compile(rb"/ColorSpace(?![A-Za-z0-9._-])")
 _PDF_PAREN_OR_BS_RE = re.compile(rb"\\+|[()]")
 _PDF_HEX_WS_BYTES = frozenset(b"0123456789ABCDEFabcdef\x00\t\n\f\r ")
 _PDF_LIT_ESC_RE = re.compile(rb"\\(\r\n|\r|\n|[0-7]{1,3}|.)", re.DOTALL)
@@ -916,6 +919,16 @@ def _scan_pdf_stream(
         decoded, remaining = _decode_pdf_filter_chain(body, filters, decode_parms, remaining)
         if decoded is None:
             return True, b"", remaining
+        if (
+            _PDF_SUBTYPE_IMAGE_RE.search(top_dict)
+            and all(f in (b"FlateDecode", b"Fl") for f in filters)
+            and _PDF_IMAGE_WIDTH_RE.search(top_dict)
+            and _PDF_IMAGE_HEIGHT_RE.search(top_dict)
+            and _PDF_IMAGE_COLORSPACE_RE.search(top_dict)
+        ):
+            if _has_embedded_pdf_object(body) or _has_embedded_pdf_object(decoded):
+                return True, b"", remaining
+            return False, b"", remaining
         return _scan_pdf_buffer(decoded, redactor), decoded, remaining
     # Unfiltered stream: reject smuggled object/stream markers, try strict zlib, else scan text.
     if _has_embedded_pdf_object(body):
@@ -981,17 +994,14 @@ def _extract_pdf_text_for_redaction(data: bytes) -> Optional[str]:
     return text if status == "ok" else None
 
 
-def pdf_has_redacted_text(data: bytes, redactor: Callable[[str], str]) -> bool:
-    """Return True if rendered PDF text, non-stream metadata, or decoded streams contain redactable secrets.
+def pdf_redaction_scan(data: bytes, redactor: Callable[[str], str]) -> tuple[bool, Optional[str]]:
+    """Run two-layer PDF secret-redaction scan; return ``(redacted_or_fail_closed, anydoc_text)``.
 
-    Fails closed (returns True) on encrypted PDFs (including ``#XX`` name-escaped ``/Encrypt``),
-    mismatched/oversized inline ``/Length``, missing or truncated stream dicts, smuggled object
-    markers inside image/unfiltered streams, invalid image magic headers, unsupported predictors
-    (e.g. TIFF Predictor 2), indirect ``/Filter`` or ``/DecodeParms``, unsupported/malformed/duplicate
-    declared filters, unverified custom ``/ToUnicode``/``/Differences`` fonts, or bomb streams.
+    ``anydoc_text`` is the Layer A extracted text when ``anydoc`` succeeded (else ``None``), so
+    callers falling back to text extraction can reuse it without parsing the PDF a second time.
     """
     if not data:
-        return False
+        return False, None
 
     # Layer A: Real xref-aware extraction first.
     anydoc_status = "skipped"
@@ -999,9 +1009,9 @@ def pdf_has_redacted_text(data: bytes, redactor: Callable[[str], str]) -> bool:
     if data[:5] == b"%PDF-" and len(data) <= _MAX_PDF_SCAN_DECOMPRESS_BYTES:
         anydoc_status, anydoc_text = _extract_pdf_text_with_status(data)
         if anydoc_status == "encrypted":
-            return True
+            return True, None
         if anydoc_status == "ok" and anydoc_text and _text_triggers_redaction(anydoc_text, redactor):
-            return True
+            return True, anydoc_text
 
     # Layer B: Single-pass structural partition + hardened stream scanner.
     remaining = _MAX_PDF_SCAN_DECOMPRESS_BYTES
@@ -1010,6 +1020,7 @@ def pdf_has_redacted_text(data: bytes, redactor: Callable[[str], str]) -> bool:
     non_stream_start = 0
     non_stream_chunks: list[bytes] = []
     has_custom_font_map = False
+    usable_text = anydoc_text if anydoc_status == "ok" else None
 
     while True:
         stream_match = _PDF_STREAM_START_RE.search(data, pos)
@@ -1017,7 +1028,7 @@ def pdf_has_redacted_text(data: bytes, redactor: Callable[[str], str]) -> bool:
             break
         status, stream_dict = _extract_stream_dict(data, stream_match.start(), min_pos=min_dict_pos)
         if status == "fail_closed":
-            return True
+            return True, usable_text
         if status == "skip":
             pos = stream_match.end()
             continue
@@ -1026,7 +1037,7 @@ def pdf_has_redacted_text(data: bytes, redactor: Callable[[str], str]) -> bool:
             data, stream_match.end(), stream_dict,
         )
         if failed_closed:
-            return True
+            return True, usable_text
         pos = next_pos
         min_dict_pos = next_min_dict_pos
         non_stream_start = next_pos
@@ -1036,7 +1047,7 @@ def pdf_has_redacted_text(data: bytes, redactor: Callable[[str], str]) -> bool:
             continue
         hit, decoded_buf, remaining = _scan_pdf_stream(stream_dict, body, remaining, redactor)
         if hit:
-            return True
+            return True, usable_text
         if decoded_buf and not has_custom_font_map and _PDF_CUSTOM_FONT_MAP_RE.search(_decode_pdf_names(decoded_buf)):
             has_custom_font_map = True
 
@@ -1044,11 +1055,23 @@ def pdf_has_redacted_text(data: bytes, redactor: Callable[[str], str]) -> bool:
     non_stream_bytes = non_stream_chunks[0] if len(non_stream_chunks) == 1 else b"".join(non_stream_chunks)
     decoded_names = _decode_pdf_names(non_stream_bytes)
     if b"/Encrypt" in non_stream_bytes or b"/Encrypt" in decoded_names:
-        return True
+        return True, None
     if not has_custom_font_map and _PDF_CUSTOM_FONT_MAP_RE.search(decoded_names):
         has_custom_font_map = True
     if _scan_pdf_buffer(non_stream_bytes, redactor):
-        return True
+        return True, usable_text
     if has_custom_font_map and (anydoc_status != "ok" or not (anydoc_text or "").strip()):
-        return True
-    return False
+        return True, usable_text
+    return False, usable_text
+
+
+def pdf_has_redacted_text(data: bytes, redactor: Callable[[str], str]) -> bool:
+    """Return True if rendered PDF text, non-stream metadata, or decoded streams contain redactable secrets.
+
+    Fails closed (returns True) on encrypted PDFs (including ``#XX`` name-escaped ``/Encrypt``),
+    mismatched/oversized inline ``/Length``, missing or truncated stream dicts, smuggled object
+    markers inside image/unfiltered streams, invalid image magic headers, unsupported predictors
+    (e.g. TIFF Predictor 2), indirect ``/Filter`` or ``/DecodeParms``, unsupported/malformed/duplicate
+    declared filters, unverified custom ``/ToUnicode``/``/Differences`` fonts, or bomb streams.
+    """
+    return pdf_redaction_scan(data, redactor)[0]

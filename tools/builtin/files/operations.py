@@ -1590,7 +1590,7 @@ class ShellFileOperations(FileOperations):
         """Read binary-safe bytes (as base64) from any shell-backed environment."""
         path = self._expand_path(path)
         # Document pagination otherwise starts two shells per page for stat and base64.
-        if (max_bytes is not None and sys.platform == "linux" and self._native_read_enabled()
+        if (max_bytes is not None and sys.platform in ("linux", "darwin") and self._native_read_enabled()
                 and self.shell.session_cwd_usable()[1]):
             data = _native_io.read_capped(self._native_path(path), max_bytes)
             if data is not None:
@@ -2044,7 +2044,7 @@ class ShellFileOperations(FileOperations):
         )
         if write_result.error:
             return PatchResult(error=f"Failed to write changes: {write_result.error}")
-        if not (write_result.verified is True and not self._native_read_enabled()):
+        if write_result.verified is not True:
             verify_error = self._verify_patch_persisted(path, new_content)
             if verify_error is not None:
                 return verify_error
