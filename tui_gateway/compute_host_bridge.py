@@ -72,6 +72,8 @@ def _compute_host_turn_frame(
         attached_media = list(session.get("attached_media") or []) if consume_live else []
         attached_docs = list(session.get("attached_documents", []) if consume_live else (attached_documents or []))
         staged_native_media = dict(session.get("staged_native_media") or {})
+        # The parent owns the queue: a fresh child session starts from its generation (ComputeHost._run_real_turn).
+        queue_generation = int(session.get("_queued_prompt_generation", 0))
     return {
         "type": "turn.start", "sid": sid, "request_id": rid,
         "session_key": session.get("session_key") or sid, "text": text,
@@ -98,7 +100,7 @@ def _compute_host_turn_frame(
         "attached_media": attached_media,
         "staged_native_media": staged_native_media,
         "auth_user_id": _session_auth_user_id(session),
-        "queued_prompt_generation": queued_prompt_generation,
+        "queued_prompt_generation": queued_prompt_generation, "queue_generation": queue_generation,
         # #101416: vouch that this process already holds the registry lease for this session, so
         # the child adopts it as an inert token instead of re-claiming and being fenced out by
         # our own entry ("Session ... already has a live owner"). No lease held = no vouch, and
@@ -336,6 +338,11 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -
     _drain_queued_prompt(rid, sid, session)
 
 
+def _compute_host_dispatch_lock(session: dict) -> threading.RLock:
+    """Orders one session's isolated ``turn.start`` against the user's Stop (``dict.setdefault`` is atomic)."""
+    return session.setdefault("_compute_host_dispatch_lock", threading.RLock())
+
+
 def _submit_prompt_to_compute_host(
     rid: str, sid: str, session: dict, text: Any, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None, display_kind: str | None = None,
@@ -351,9 +358,6 @@ def _submit_prompt_to_compute_host(
     # Caller JSON-RPC ids may repeat across sockets and turns. Use an opaque
     # dispatch lifetime token, installed before a fast child can send activity.
     turn_id = frame["turn_id"] = frame["request_id"] = uuid.uuid4().hex
-    with session["history_lock"]:
-        session["_compute_host_turn_id"] = turn_id
-        session.pop("_compute_host_activity_ns", None)
 
     def _complete(done: dict) -> None:
         # submit_turn reports a synchronous pipe failure via the callback before re-raising;
@@ -365,14 +369,30 @@ def _submit_prompt_to_compute_host(
                 session.pop("_compute_host_turn_id", None)
                 session.pop("_compute_host_activity_ns", None)
             _on_compute_host_turn_done(rid, sid, session, done)
-    try:
-        _get_compute_host_supervisor(cfg).submit_turn(frame, on_complete=_complete)
-    except Exception as exc:
+    # The user's Stop takes the same lock (_interrupt_session_turn): a claim it cancelled is never sent, and a
+    # Stop after the send reaches the child behind this frame, where it cancels the starting turn.
+    with _compute_host_dispatch_lock(session):
         with session["history_lock"]:
-            if session.get("_compute_host_turn_id") == turn_id:
-                session.pop("_compute_host_turn_id", None)
+            claim = session.get("_turn_claim")
+            stopped = claim is not None and claim.reason is not None
+            if not stopped:
+                session["_compute_host_turn_id"] = turn_id
                 session.pop("_compute_host_activity_ns", None)
-        return _err(rid, 5019, f"compute-host dispatch failed: {exc}")
+        if not stopped:
+            try:
+                _get_compute_host_supervisor(cfg).submit_turn(frame, on_complete=_complete)
+            except Exception as exc:
+                with session["history_lock"]:
+                    if session.get("_compute_host_turn_id") == turn_id:
+                        session.pop("_compute_host_turn_id", None)
+                        session.pop("_compute_host_activity_ns", None)
+                return _err(rid, 5019, f"compute-host dispatch failed: {exc}")
+    if stopped:
+        # Settled unrun outside the lock (a one-shot restore may restart workers); not an error, so the caller
+        # neither falls back inline nor counts the attachments as sent.
+        if _settle_unstarted_turn(sid, session, claim):  # ty: ignore[unresolved-reference]  # server globals
+            _drain_queued_prompt(rid, sid, session)  # ty: ignore[unresolved-reference]  # a prompt queued after the Stop
+        return _ok(rid, {"status": "cancelled", "turn_isolation": True})  # ty: ignore[unresolved-reference]  # server globals
     with session["history_lock"]:
         session["_compute_host_active"] = True
         if image_paths is None and attached_documents is None and queued_prompt_generation is None:

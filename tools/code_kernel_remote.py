@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from agent.delegation_context import is_delegated_child_context
+from hermes_constants import hermes_home_key
 from hermes_time import get_timezone_name
 from terminal_backends import hosted_scope as _hosted_scope
 from terminal_backends.backends import is_retired_env
@@ -336,8 +337,9 @@ class RemoteKernel:
 
 def _kernel_key(owner: str, env_type: str, task_env_id: str, sandbox_tools: frozenset) -> tuple:
     """The hermes_tools stub module is generated from ``sandbox_tools`` once, at spawn, so a kernel
-    is only reusable by calls with the SAME tool set; a different set gets its own kernel."""
-    return (owner, "remote", env_type, task_env_id, tuple(sorted(sandbox_tools)))
+    is only reusable by calls with the SAME tool set; a different set gets its own kernel. So does
+    another profile that holds the same session id, as for local kernels."""
+    return (owner, hermes_home_key(), "remote", env_type, task_env_id, tuple(sorted(sandbox_tools)))
 
 
 # Registry + lock shared-shape with code_kernel; teardown runs outside the lock.

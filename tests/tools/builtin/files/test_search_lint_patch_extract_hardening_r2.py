@@ -243,9 +243,10 @@ def test_search_zero_match_probe_filters_blocked_credential_paths(tmp_path, monk
     )):
         hint = ops.searcher._zero_match_probe("canary_zero_match", str(tmp_path), None)
     assert hint is not None
-    assert "secret.txt" not in hint
-    assert "2 case-insensitive match(es) in 1 file(s)" in hint
-    assert "readme.txt" in hint
+    hint_text = hint.text() if hasattr(hint, "text") else str(hint)
+    assert "secret.txt" not in hint_text
+    assert "2 case-insensitive match(es) in 1 file(s)" in hint_text
+    assert "readme.txt" in hint_text
 
 
 def test_search_find_dash_prefixed_relative_dirs_and_remote_no_local_resolve(tmp_path):

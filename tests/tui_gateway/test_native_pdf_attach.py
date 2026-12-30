@@ -182,7 +182,7 @@ def test_queued_turn_attachment_isolation_in_admit_and_compute_host(tmp_path: Pa
 
     # 1. Queued PDF-only turn must NOT steal live composer images in _admit_prompt_turn
     admitted = server._admit_prompt_turn(
-        "s-iso", session, "queued pdf", None, None, None, None, attached_documents=[queued_doc],
+        "s-iso", session, "queued pdf", None, None, None, attached_documents=[queued_doc],
     )
     assert admitted is not None
     images, _agent = admitted
@@ -207,7 +207,7 @@ def test_queued_turn_attachment_isolation_in_admit_and_compute_host(tmp_path: Pa
     # 3. agent=None refusal must neither wipe live composer docs nor leave stale _turn_attached_documents
     session["agent"] = None
     monkeypatch.setattr(server, "_emit_terminal_turn_error", lambda *a, **k: None)
-    assert server._admit_prompt_turn("s-iso", session, "hi", None, None, None, None) is None
+    assert server._admit_prompt_turn("s-iso", session, "hi", None, None, None) is None
     assert "_turn_attached_documents" not in session
     assert session["attached_documents"] == [live_doc]
     assert session["attached_images"] == [live_img]
@@ -220,7 +220,8 @@ def test_queued_turn_attachment_isolation_in_admit_and_compute_host(tmp_path: Pa
     )
     session["_queued_prompt_generation"] = 7
     admitted_q = server._admit_prompt_turn(
-        "s-iso", session, "queued text only", None, 7, None, None, attached_documents=None,
+        "s-iso", session, "queued text only", None, None, None,
+        attached_documents=None, queued_prompt_generation=7,
     )
     assert admitted_q is not None
     assert admitted_q[0] == []

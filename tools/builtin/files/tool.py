@@ -347,6 +347,10 @@ def _filter_read_blocked_search_results(result, paths: ResultPaths) -> int:
         and isinstance(getattr(result, "total_count", None), int)
     ):
         result.total_count = max(0, result.total_count - removed_total)
+    if getattr(result, "zero_match_hints", None):
+        # A hint is steering text, not a result row: a denied hit leaves it silently (no
+        # "_omitted" line), or a match count that tracks a guess would still be an oracle.
+        result.drop_hint_paths(paths.blocked)
     return omitted
 
 

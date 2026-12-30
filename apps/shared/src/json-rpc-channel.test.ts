@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { JSON_RPC_SESSION_NOT_SHOWN, JsonRpcGatewayError, JsonRpcRequestChannel, type JsonRpcTransport } from './json-rpc-channel.js'
-import type { UserDeviceDeclaration } from './user-device.js'
+import type { UserDeviceDescriptor } from './user-device.js'
 
 const spyTransport = () => {
   const sent: string[] = []
@@ -723,13 +723,12 @@ describe('JsonRpcRequestChannel', () => {
   })
 
   it('retries device withdrawal after a failed withdrawal instead of clearing deviceDeclaredTo early', async () => {
-    const sampleDevice: UserDeviceDeclaration = {
+    const sampleDevice: UserDeviceDescriptor = {
       arch: 'arm64',
       cwd: '/Users/me',
       device_id: 'dev-1',
       home: '/Users/me',
       hostname: 'mac',
-      mode: 'ask',
       os: 'macos',
       os_version: 'macOS 15.2',
       shell: '/bin/bash',
@@ -737,7 +736,7 @@ describe('JsonRpcRequestChannel', () => {
       temp_dir: '/tmp',
       username: 'me'
     }
-    let currentDevice: UserDeviceDeclaration | null = sampleDevice
+    let currentDevice: UserDeviceDescriptor | null = sampleDevice
     const channel = new JsonRpcRequestChannel({
       requestIdPrefix: 'd',
       userDevice: () => currentDevice
@@ -791,13 +790,12 @@ describe('JsonRpcRequestChannel', () => {
   })
 
   it('rolls back deviceDeclaredTo after a failed initial declaration: rejects device.*, skips spurious withdrawal, and accepts after retry', async () => {
-    const sampleDevice: UserDeviceDeclaration = {
+    const sampleDevice: UserDeviceDescriptor = {
       arch: 'arm64',
       cwd: '/Users/me',
       device_id: 'dev-1',
       home: '/Users/me',
       hostname: 'mac',
-      mode: 'ask',
       os: 'macos',
       os_version: 'macOS 15.2',
       shell: '/bin/bash',
@@ -805,7 +803,7 @@ describe('JsonRpcRequestChannel', () => {
       temp_dir: '/tmp',
       username: 'me'
     }
-    let currentDevice: UserDeviceDeclaration | null = sampleDevice
+    let currentDevice: UserDeviceDescriptor | null = sampleDevice
     const seen: string[] = []
     const channel = new JsonRpcRequestChannel({
       requestIdPrefix: 'd',
