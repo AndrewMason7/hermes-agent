@@ -7,6 +7,7 @@ import logging
 import asyncio
 import base64
 import copy
+import contextlib
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, List, Optional
 
+from agent.anthropic_endpoints import keeps_model_dots
 from agent.lazy_forward import forward_static as _forward_static
 from session_rules.turns import _is_multimodal_tool_result, _multimodal_text_summary
 from utils import base_url_host_matches, base_url_hostname
@@ -55,6 +57,16 @@ def _provider_model_key(agent: Any) -> tuple[str, str]:
         (getattr(agent, "provider", "") or "").strip().lower(),
         (getattr(agent, "model", "") or "").strip(),
     )
+
+
+def _reset_computer_use_dedup(agent: Any, tool_name: str = "computer_use") -> None:
+    """The model did not get a screenshot: the next identical capture must deliver it again."""
+    if tool_name != "computer_use":
+        return
+    with contextlib.suppress(Exception):
+        from tools.computer_use.tool import reset_screenshot_dedup
+        if agent.session_id:
+            reset_screenshot_dedup(agent.session_id)
 
 
 class VisionMessagePrepMixin:
@@ -254,6 +266,7 @@ class VisionMessagePrepMixin:
                     "content — sending text summary",
                     tool_name, getattr(self, "provider", ""),
                 )
+                _reset_computer_use_dedup(self, tool_name)
                 return _multimodal_text_summary(result)
             key = _provider_model_key(self)
             if key in (getattr(self, "_no_list_tool_content_models", None) or ()):
@@ -262,11 +275,13 @@ class VisionMessagePrepMixin:
                     "content this session — sending text summary",
                     tool_name, key[0], key[1],
                 )
+                _reset_computer_use_dedup(self, tool_name)
                 return _multimodal_text_summary(result)
             return content
 
         summary = _multimodal_text_summary(result)
         if tool_name == "computer_use":
+            _reset_computer_use_dedup(self, tool_name)
             return json.dumps({
                 "error": (
                     "computer_use returned screenshot/image content, but the active "
@@ -284,7 +299,7 @@ class VisionMessagePrepMixin:
         )
         return summary
 
-    _try_shrink_image_parts_in_messages = _forward_static("agent.conversation_compression_image_shrink", "try_shrink_image_parts_in_messages")
+    _try_shrink_image_parts_in_messages = _forward_static("agent.compaction.media", "try_shrink_image_parts_in_messages")
 
     def _try_strip_image_parts_from_tool_messages(
         self, api_messages: list, *, remember_model: bool = True
@@ -322,38 +337,13 @@ class VisionMessagePrepMixin:
             )
             changed = True
 
+        if changed:
+            _reset_computer_use_dedup(self)
         return changed
 
     def _anthropic_preserve_dots(self) -> bool:
-        """True for anthropic-compatible endpoints that keep dots in model names (DashScope, MiniMax, Xiaomi
-        MiMo, OpenCode Go/Zen, ZAI/Zhipu; Bedrock's dotted inference-profile IDs 400 on the hyphenated form).
-
-        Alibaba/DashScope keeps dots (e.g. qwen3.5-plus). OpenCode Go/Zen keeps dots for non-Claude models
-        (e.g. minimax-m2.5-free). ``global.anthropic.claude-opus-4-7``,
-        ``us.anthropic.claude-sonnet-4-5-20250929-v1:0``) and rejects the hyphenated form with ``HTTP 400
-        The provided model identifier is invalid``. Regression for #11976; mirrors the opencode-go fix for
-        #5211
-        """
-        if (getattr(self, "provider", "") or "").lower() in {
-            "alibaba", "minimax", "minimax-cn", "opencode-go", "opencode-zen", "zai", "bedrock", "xiaomi", "vertex",
-        }:
-            return True
-        base = (getattr(self, "base_url", "") or "").lower()
-        host = base_url_hostname(base)
-        return (
-            "dashscope" in host
-            or base_url_host_matches(base, "aliyuncs.com")
-            or "minimax" in host
-            or (base_url_host_matches(base, "opencode.ai") and "/zen/" in base)
-            or base_url_host_matches(base, "bigmodel.cn")
-            or base_url_host_matches(base, "xiaomimimo.com")
-            # Vertex AI OpenAI-compat endpoint — Gemini model ids keep dots
-            # (e.g. google/gemini-3.5-flash); the hyphenated form is wrong.
-            or base_url_host_matches(base, "aiplatform.googleapis.com")
-            # AWS Bedrock runtime endpoints — defense-in-depth when
-            # ``provider`` is unset but ``base_url`` still names Bedrock.
-            or host.startswith("bedrock-runtime.")
-        )
+        """Whether this route's Messages endpoint keeps dots in model names (:func:`keeps_model_dots`)."""
+        return keeps_model_dots(getattr(self, "provider", ""), getattr(self, "base_url", ""))
 
     def _is_qwen_portal(self) -> bool:
         """Return True when the base URL targets Qwen Portal."""
