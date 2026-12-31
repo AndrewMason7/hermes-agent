@@ -1897,7 +1897,7 @@ class Searcher:
         if self._grep_null_supported is None:
             probe = self.shell.run(
                 "echo x | grep -q --null x 2>/dev/null"
-                " && ! printf 'a\\0b\\n' | cut -c1-5 | grep -qa '^a$' && echo yes",
+                " && [ \"$(printf 'a\\0b\\n' | cut -c1-5 | tr '\\0' X)\" = 'aXb' ] && echo yes",
                 timeout=10,
             )
             self._grep_null_supported = probe.exit_code == 0 and "yes" in (probe.stdout or "")

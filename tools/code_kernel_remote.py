@@ -41,7 +41,8 @@ from tools.code_execution_rpc import (
     RpcLog, _execute_checked, _private_dirs_cmd, _remote_write, in_flight_fields, tool_errors_since,
 )
 from tools.code_kernel import (
-    RUNNER_CELL_SOURCE, KernelRegistry, _resolve_owner, lost_state_note, stale_modules_warning,
+    _LIVE_OUTPUT_CHARS, _LIVE_OUTPUT_NAME, RUNNER_CELL_SOURCE, KernelRegistry, _resolve_owner,
+    live_output_payload, lost_state_note, stale_modules_warning,
 )
 
 _REAL_REMOTE_WRITE = _remote_write
@@ -71,6 +72,7 @@ import time
 KDIR = os.environ["HERMES_KERNEL_DIR"]
 CELLS = os.path.join(KDIR, "cells")
 _CAPTURE_LIMIT = {capture_limit}
+_LIVE_PATH = os.path.join(CELLS, "{live_name}")
 IDLE_EXIT_SECONDS = {idle_exit}
 
 # Become our own process group leader on POSIX (including macOS, which lacks the
@@ -298,6 +300,54 @@ class RemoteKernel:
         except Exception:
             return False
 
+    def stop_and_read_output(self) -> dict[str, Any]:
+        """Kill a cell at its time limit, then return what it had printed, as its reply would have."""
+        live = shlex.quote(f"{self.kernel_dir}/cells/{_LIVE_OUTPUT_NAME}")
+        try:
+            with self._owning_scope():
+                done = self.env.execute(f"{self._kill_cmd()}; head -c {4 * (_LIVE_OUTPUT_CHARS + 8192)} {live} 2>/dev/null",
+                                        cwd="/", timeout=20)
+            return live_output_payload(done.get("output") or "") if done.get("returncode") == 0 else {}
+        except Exception:
+            # The timeout itself must still be reported when the sandbox cannot be read any more.
+            logger.warning("remote kernel: could not read the timed-out cell's output", exc_info=True)
+            return {}
+
+    def _kill_cmd(self) -> str:
+        """Best-effort kill of the runner and its subprocesses (with PID-reuse guard
+        and SIGTERM -> grace -> SIGKILL escalation)."""
+        if not self.pid or not self.pid.isdigit():
+            return "true"
+        q_pid = shlex.quote(self.pid)
+        q_dir = shlex.quote(self.kernel_dir) if self.kernel_dir else "''"
+        return (
+            f"pid={q_pid}; "
+            "owned=1; "
+            'if [ -r "/proc/$pid/cmdline" ]; then '
+            '  if ! tr "\\0" " " < "/proc/$pid/cmdline" 2>/dev/null | grep -q "kernel_runner.py"; then '
+            "    owned=0; "
+            f"  elif [ -n {q_dir} ] && [ -r \"/proc/$pid/environ\" ]; then "
+            f'    if ! tr "\\0" "\\n" < "/proc/$pid/environ" 2>/dev/null | grep -Fqx "HERMES_KERNEL_DIR="{q_dir}; then '
+            "      owned=0; "
+            "    fi; "
+            "  fi; "
+            'elif command -v ps >/dev/null 2>&1; then '
+            '  _args=$(ps -p "$pid" -o args= 2>/dev/null); '
+            '  if ! printf "%s\\n" "$_args" | grep -q "kernel_runner.py"; then '
+            "    owned=0; "
+            f'  elif [ -n {q_dir} ] && printf "%s\\n" "$_args" | grep -q "/kernel_runner.py" && ! printf "%s\\n" "$_args" | grep -Fq -- {q_dir}; then '
+            "    owned=0; "
+            "  fi; "
+            "fi; "
+            'if [ "$owned" = 1 ]; then '
+            '  kill -TERM -- "-$pid" 2>/dev/null || { pkill -TERM -P "$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null; }; '
+            '  i=0; while [ "$i" -lt 10 ] && { kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; }; do sleep 0.1; i=$((i+1)); done; '
+            '  if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then '
+            '    kill -KILL -- "-$pid" 2>/dev/null || { pkill -KILL -P "$pid" 2>/dev/null; kill -KILL "$pid" 2>/dev/null; }; '
+            "  fi; "
+            "fi; true"
+        )
+
     def kill(self) -> None:
         """Best-effort kill of the runner and its subprocesses (with PID-reuse guard
         and SIGTERM -> grace -> SIGKILL escalation), then rm -rf."""
@@ -306,37 +356,8 @@ class RemoteKernel:
                 return
             self._killed = True
         if self.pid and self.pid.isdigit():
-            q_pid = shlex.quote(self.pid)
-            q_dir = shlex.quote(self.kernel_dir) if self.kernel_dir else "''"
-            kill_cmd = (
-                f"pid={q_pid}; "
-                "owned=1; "
-                'if [ -r "/proc/$pid/cmdline" ]; then '
-                '  if ! tr "\\0" " " < "/proc/$pid/cmdline" 2>/dev/null | grep -q "kernel_runner.py"; then '
-                "    owned=0; "
-                f"  elif [ -n {q_dir} ] && [ -r \"/proc/$pid/environ\" ]; then "
-                f'    if ! tr "\\0" "\\n" < "/proc/$pid/environ" 2>/dev/null | grep -Fqx "HERMES_KERNEL_DIR="{q_dir}; then '
-                "      owned=0; "
-                "    fi; "
-                "  fi; "
-                'elif command -v ps >/dev/null 2>&1; then '
-                '  _args=$(ps -p "$pid" -o args= 2>/dev/null); '
-                '  if ! printf "%s\\n" "$_args" | grep -q "kernel_runner.py"; then '
-                "    owned=0; "
-                f'  elif [ -n {q_dir} ] && printf "%s\\n" "$_args" | grep -q "/kernel_runner.py" && ! printf "%s\\n" "$_args" | grep -Fq -- {q_dir}; then '
-                "    owned=0; "
-                "  fi; "
-                "fi; "
-                'if [ "$owned" = 1 ]; then '
-                '  kill -TERM -- "-$pid" 2>/dev/null || { pkill -TERM -P "$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null; }; '
-                '  i=0; while [ "$i" -lt 10 ] && { kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; }; do sleep 0.1; i=$((i+1)); done; '
-                '  if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then '
-                '    kill -KILL -- "-$pid" 2>/dev/null || { pkill -KILL -P "$pid" 2>/dev/null; kill -KILL "$pid" 2>/dev/null; }; '
-                "  fi; "
-                "fi; true"
-            )
             try:
-                self.sh(kill_cmd, timeout=15)
+                self.sh(self._kill_cmd(), timeout=15)
             except Exception:
                 logger.debug("remote kernel kill failed (transport?)", exc_info=True)
         if self.kernel_dir:
@@ -498,7 +519,8 @@ def _spawn_remote_kernel(env, env_type: str, owner: str, task_env_id: str,
                          "remote kernel dir setup", timeout=15)
         rpc_token = secrets.token_urlsafe(32)
         runner_src = REMOTE_KERNEL_RUNNER_SOURCE.format(
-            cell_source=RUNNER_CELL_SOURCE, capture_limit=MAX_STDOUT_BYTES, idle_exit=idle_exit)
+            cell_source=RUNNER_CELL_SOURCE, live_name=_LIVE_OUTPUT_NAME,
+            capture_limit=MAX_STDOUT_BYTES, idle_exit=idle_exit)
         tools_src = generate_hermes_tools_module(list(sandbox_tools), transport="file")
         if _use_coalesced_remote():
             launch_cmd, bundle_b64 = _build_remote_spawn_cmd(kernel_dir, runner_src, tools_src, rpc_token)
@@ -886,6 +908,8 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
     finally:
         in_flight = in_flight_fields(tool_call_log)
         stop_event.set()
+        if cell_status == "timeout":  # first: nothing may run past the limit while its output is read
+            cell_payload = kernel.stop_and_read_output()
         if rpc_thread is not None:
             rpc_thread.join(timeout=5)
     if cell_status == "dead-before-send":
@@ -899,6 +923,7 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
         "stderr": captured_stream({**cell_payload, "stderr": cell_payload.get("stderr") or ""}, "stderr"),
         "traceback": traceback_val, "tool_calls_made": tool_call_counter[0], "kernel": kernel_info,
         "tool_errors": tool_errors_since(tool_call_log),
+        "stdout_clipped": bool(cell_payload.get("stdout_clipped")),
     }
     if cell_status not in ("ok", "exit"):
         result["in_flight"] = in_flight or in_flight_fields(tool_call_log)
@@ -945,7 +970,6 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
             result["error"] = lines[-1] if lines else f"SystemExit: {exit_code}"
     else:
         result["exit_code"] = 1
-    result["stdout_clipped"] = bool(cell_payload.get("stdout_clipped"))
     result["stderr_clipped"] = bool(cell_payload.get("stderr_clipped"))
     if state_reset:
         kernel_info["state_reset"] = True

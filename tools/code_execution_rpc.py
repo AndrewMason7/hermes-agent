@@ -443,11 +443,36 @@ def _validate_rpc_payload(req_file: str, raw_bytes: bytes, rpc_token: str) -> tu
     return request, res_name
 
 
+def _send_reply(env, path: str, tool_result: str) -> str:
+    """Write one reply for the waiting script. A backend that cannot take a multi-megabyte result
+    gets a short error instead: with no reply file the script waits out its whole RPC timeout. Returns
+    that error, or an empty string."""
+    try:
+        write_result = _remote_write(env, path, tool_result, atomic=True, timeout=60)
+        failed = write_result is not None and (
+            not isinstance(write_result, dict) or write_result.get("returncode", 0) != 0
+        )
+    except Exception:
+        logger.warning("execute_code: sending a %d-character result raised", len(tool_result), exc_info=True)
+        failed = True
+    if not failed:
+        return ""
+    logger.warning("execute_code: a %d-character result could not be sent to the sandbox", len(tool_result))
+    error = (f"The call ran, but its {len(tool_result):,}-character result could not be sent back to this script. "
+             "Do not repeat a call that changes something. Write large output to a file in the sandbox and read it there.")
+    try:
+        _remote_write(env, path, tool_error(error), atomic=True, timeout=30)
+    except Exception:
+        logger.warning("execute_code: fallback error reply for %s raised", path, exc_info=True)
+    return error
+
+
 def _dispatch_and_write_rpc_response(
     env, rpc_dir: str, res_name: str, request: dict, *, allowed_tools: frozenset,
     tool_call_counter: list, max_tool_calls: int, dispatch, tool_call_log: list,
     call_start: float,
 ) -> None:
+    logged = len(tool_call_log)
     tool_result = _handle_rpc_request(
         request, allowed_tools=allowed_tools, tool_call_counter=tool_call_counter,
         max_tool_calls=max_tool_calls, dispatch=dispatch, tool_call_log=tool_call_log,
@@ -459,17 +484,9 @@ def _dispatch_and_write_rpc_response(
     # escapes; a strict encode would leave the request in place and
     # replay the tool call every poll cycle.
     tool_result = str(tool_result).encode("utf-8", "backslashreplace").decode("utf-8")
-    try:
-        write_result = outside_script_stop(_remote_write, env, f"{rpc_dir}/{res_name}", tool_result,
-                                           atomic=True, timeout=60)
-        if write_result is not None and (
-            not isinstance(write_result, dict) or write_result.get("returncode", 0) != 0
-        ):
-            logger.warning("Failed to write RPC response %s/%s: %r",
-                           rpc_dir, res_name, write_result)
-    except Exception as write_exc:
-        logger.warning("Failed to write RPC response %s/%s: %s",
-                       rpc_dir, res_name, write_exc, exc_info=True)
+    undelivered = outside_script_stop(_send_reply, env, f"{rpc_dir}/{res_name}", tool_result)
+    if undelivered and len(tool_call_log) > logged:  # the script may ignore it; the agent must not
+        tool_call_log[-1].setdefault("error", undelivered)
 
 
 def _process_legacy_rpc_files(
@@ -547,8 +564,6 @@ def _rpc_poll_loop(env, rpc_dir: str, task_id: str, tool_call_log: list, tool_ca
                 entries = _parse_rpc_batch(output)
                 had_work = bool(entries)
                 for req_file, raw_bytes, rm_ok in entries:
-                    if stop_event.is_set():
-                        break
                     call_start = time.monotonic()
                     if not rm_ok:
                         logger.warning("Refusing to dispatch RPC request %s: rm -f failed", req_file)

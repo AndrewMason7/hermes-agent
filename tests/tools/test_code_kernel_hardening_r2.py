@@ -70,6 +70,7 @@ def _stage_remote_runner(tmp_path: Path, *, idle_exit: float = 5.0, capture_limi
     runner_path = kdir / "kernel_runner.py"
     source = ckr.REMOTE_KERNEL_RUNNER_SOURCE.format(
         cell_source=ck.RUNNER_CELL_SOURCE,
+        live_name=ck._LIVE_OUTPUT_NAME,
         capture_limit=capture_limit,
         idle_exit=idle_exit,
     )
