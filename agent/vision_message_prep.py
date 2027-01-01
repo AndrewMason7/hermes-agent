@@ -285,8 +285,11 @@ class VisionMessagePrepMixin:
         > models.dev; see ``image_routing._supports_vision_override``)."""
         try:
             from agent.image_routing import _lookup_supports_vision
-            provider, model, _, requested_provider, _ = self._prep_route()
-            return _lookup_supports_vision(provider, model, self._prep_cfg(), requested_provider=requested_provider) is True
+            provider, model, base_url, requested_provider, _ = self._prep_route()
+            return _lookup_supports_vision(
+                provider, model, self._prep_cfg(), requested_provider=requested_provider,
+                base_url=base_url or None,
+            ) is True
         except _ROUTE_PROBE_ERRORS as exc:
             logger.debug("vision capability probe failed, assuming unsupported: %s", exc)
             return False
@@ -352,6 +355,7 @@ class VisionMessagePrepMixin:
             from agent.media_input import decide_media_input_mode
             return decide_media_input_mode(
                 "audio", provider, model, cfg, requested_provider=requested_provider, api_mode=api_mode,
+                base_url=base_url or None,
             ) == "native"
         except _ROUTE_PROBE_ERRORS as exc:
             logger.debug("audio capability probe failed, assuming unsupported: %s", exc)

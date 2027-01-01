@@ -689,10 +689,12 @@ def strip_request_images(
 
 
 def model_has_media_rejection(agent: Any) -> bool:
-    """True when the active ``(provider, model)`` has recorded image or modality rejections."""
+    """True when the active ``(provider, model)`` has recorded image/modality rejections or an image-count ceiling."""
     key = _provider_model_key(agent)
-    return key in (getattr(agent, "_image_rejecting_models", None) or ()) or bool(
-        _rejected_modalities_map(agent).get(key)
+    return (
+        key in (getattr(agent, "_image_rejecting_models", None) or ())
+        or bool(_rejected_modalities_map(agent).get(key))
+        or (getattr(agent, "_image_count_limits", None) or {}).get(key) is not None
     )
 
 
@@ -704,25 +706,30 @@ def strip_images_for_rejecting_model(agent: Any, api_messages: Any) -> bool:
     converted payload (Bedrock Converse ``{"image": ...}`` blocks carry no ``type``) would slip
     past it. History is never touched. Keyed on each rejecting (provider, model), so a model
     that accepts images gets them again, and video/PDF/audio rejection never blinds vision.
+    A route that rejected an image COUNT keeps its images but gets at most the ceiling it stated
+    (oldest retired, see ``agent.image_count_limit``).
     """
     if not isinstance(api_messages, list):
         return False
     key = _provider_model_key(agent)
     if key in (getattr(agent, "_image_rejecting_models", None) or ()):
         return strip_request_images(agent, api_messages, all_media=True)
-    mods = _rejected_modalities_map(agent).get(key)
-    if not mods:
-        return False
     stripped = False
-    for name, mtypes in (
-        ("video", _VIDEO_PART_TYPES),
-        ("audio", _AUDIO_PART_TYPES),
-        ("document", _DOCUMENT_PART_TYPES),
-    ):
-        if name in mods:
-            stripped |= _strip_media_types_from_messages(
-                api_messages, mtypes, label=name, preserve_empty_user=True,
-            )
+    mods = _rejected_modalities_map(agent).get(key)
+    if mods:
+        for name, mtypes in (
+            ("video", _VIDEO_PART_TYPES),
+            ("audio", _AUDIO_PART_TYPES),
+            ("document", _DOCUMENT_PART_TYPES),
+        ):
+            if name in mods:
+                stripped |= _strip_media_types_from_messages(
+                    api_messages, mtypes, label=name, preserve_empty_user=True,
+                )
+    from agent.image_count_limit import apply_learned_image_count_limit
+
+    if apply_learned_image_count_limit(agent, api_messages) > 0:
+        stripped = True
     return stripped
 
 
