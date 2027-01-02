@@ -311,17 +311,17 @@ def _project_client_message(message: dict[str, Any]) -> dict[str, Any]:
     from session_rules.bot_chat_cron import cron_reply_view
     from session_rules.turns import _COMPACTION_INTERNAL_FIELDS
     from session_rules.typed_ask import typed_ask_view
+    from session_rules.untrusted_tool_view import untrusted_tool_view
     if (message.get("display_kind") == "hidden"
             and (message.get("display_metadata") or {}).get("notification_category") == "diagnostic"):
         # Retain row identity and execution evidence in storage, not in the notification UI.
-        return {k: v for k, v in message.items() if k in {
-            "id", "session_id", "role", "timestamp", "display_kind", "platform_message_id",
-        }} | {"content": ""}
+        keep = {"id", "session_id", "role", "timestamp", "display_kind", "platform_message_id"}
+        return {k: v for k, v in message.items() if k in keep} | {"content": ""}
     projected = project_compaction_message_for_display(message)
     if projected is None:
         projected = {k: v for k, v in message.items() if k not in _COMPACTION_INTERNAL_FIELDS}
         projected |= {"content": "", "display_kind": "hidden"}
-    return typed_ask_view(projected) or cron_reply_view(projected)  # an image turn's injected context rides in its content
+    return typed_ask_view(projected) or untrusted_tool_view(projected) or cron_reply_view(projected)
 
 
 def _auto_truncate_response_history(

@@ -1132,6 +1132,11 @@ class AuthorityConnection:
             # fields (``display_content``, ``display_kind``); ``content`` stays the stored text.
             from hermes_cli.web_routers.sessions import _project_for_display
             transcript['messages'] = await to_thread(_project_for_display, history, home=self.authority.profile_id)
+        elif not omit and params.get('source') in ('mobile', 'ios', 'webapp'):
+            from session_rules.untrusted_tool_view import untrusted_tool_view
+            transcript['messages'] = [
+                untrusted_tool_view(row) or row for row in transcript['messages']
+            ]
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id, **transcript, **display,
                 'running': snapshot.handle.execution_state == 'running',
                 'turn_started_at': snapshot.turn_started_at,

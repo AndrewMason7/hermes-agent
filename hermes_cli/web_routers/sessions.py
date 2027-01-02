@@ -989,6 +989,7 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
     from agent.history_commentary import project_history_commentary
     from agent.prompt_builder import STEER_DISPLAY_KIND
     from agent.turn_failure_copy import CONTENT_REFUSED_DISPLAY_KIND, untyped_failed_turn_display_kind
+    from session_rules.untrusted_tool_view import untrusted_tool_view
 
     # inline_images=False (#116511): render content through the gateway's ``_coerce_message_text``
     # projection so a data-URI image part becomes ``[image]`` — the same branch session.resume's
@@ -1045,6 +1046,8 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
         # A pre_llm_call veto stores a placeholder; the transcript shows what the user typed.
         if message.get("role") == "user" and (typed := withheld_prompt_text(message)) is not None:
             message = {**message, "display_content": typed}
+        if message.get("role") == "tool" and (unwrapped_tool := untrusted_tool_view(message)) is not None:
+            message = unwrapped_tool
         if (media := auto_media_lines(message)) and isinstance(message.get("content"), str):
             message = {**message, "display_content": message["content"] + media}
         if not is_compaction_summary_message(message):
