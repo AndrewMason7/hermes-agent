@@ -1,21 +1,49 @@
-"""Mobile-only plain-text formatting for ``web_search`` tool outputs.
+"""Mobile-only Markdown formatting and transport routing for tool outputs.
 
-Desktop and the browser Webapp render ``web_search`` JSON payloads into custom search-result
-cards (``extractSearchResults``). Native mobile clients currently fall back to a generic
-JSON inspector for ``web_search`` objects, displaying nested keys and escaped newlines raw.
+Desktop and the browser Webapp render structured tool JSON payloads into custom cards.
+Native mobile clients fall back to a generic JSON inspector for nested arrays/objects
+(displaying escaped ``\\n`` walls) and choke on trailing ``# Hindsight live session``
+blocks appended inside tool outputs.
 
-This module formats ``web_search`` results into clean, human-readable text ONLY for mobile
-clients (identified by ``client_identity.kind == "mobile"``, ``source`` in ``("ios", "mobile")``,
-or a native mobile ``User-Agent``). Desktop, Webapp, SQLite storage, and LLM context remain
-completely untouched.
+This module identifies mobile peers (via ``client_identity.kind == "mobile"``,
+``session.resume`` ``source`` in ``("ios", "mobile")``, or a native mobile ``User-Agent``)
+and formats nested tool outputs (``web_search``, ``web_extract``, ``session_search``,
+``tool_call``, list-shaped ``search_files``, ``tool_describe``) into clean native Markdown
+ONLY for mobile clients. Desktop, Webapp, SQLite storage, and LLM context remain untouched.
 """
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
-from session_rules.untrusted_tool_view import untrusted_tool_view, unwrap_untrusted_tool_result
+from session_rules.mobile_tool_formatters import (
+    MOBILE_TOOL_FORMATTERS,
+    format_search_files_plain_text,
+    format_session_search_plain_text,
+    format_tool_call_plain_text,
+    format_tool_describe_plain_text,
+    format_tool_output_for_mobile,
+    format_web_extract_plain_text,
+    format_web_search_plain_text,
+)
+from session_rules.untrusted_tool_view import untrusted_tool_view
+
+__all__ = [
+    "MOBILE_TOOL_FORMATTERS",
+    "format_search_files_plain_text",
+    "format_session_search_plain_text",
+    "format_tool_call_plain_text",
+    "format_tool_describe_plain_text",
+    "format_tool_output_for_mobile",
+    "format_web_extract_plain_text",
+    "format_web_search_plain_text",
+    "is_mobile_request",
+    "is_mobile_user_agent",
+    "is_mobile_ws_headers",
+    "mobile_tool_view",
+    "rewrite_mobile_ws_frame",
+    "should_rewrite_mobile_ws_frame",
+]
 
 _BROWSER_UA_TOKENS = ("mozilla/", "electron/", "chrome/", "firefox/", "safari/")
 _MOBILE_UA_TOKENS = (
@@ -31,7 +59,7 @@ _MOBILE_UA_TOKENS = (
     "okhttp/",
     "dalvik/",
 )
-_EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")
+_WS_TOOL_NEEDLES = tuple(f'"{name}"' for name in MOBILE_TOOL_FORMATTERS)
 
 
 def is_mobile_user_agent(user_agent: str | None) -> bool:
@@ -61,91 +89,20 @@ def is_mobile_ws_headers(ws: Any) -> bool:
     return is_mobile_request(ws)
 
 
-def _clean_text(value: Any, *, single_line: bool = False) -> str:
-    if not isinstance(value, str):
-        return ""
-    text = value.replace("\r\n", "\n").replace("\r", "\n").strip()
-    if single_line:
-        return " ".join(text.split())
-    return _EXCESS_BLANK_LINES_RE.sub("\n\n", text)
+def should_rewrite_mobile_ws_frame(line: str) -> bool:
+    """Fast-path guard before JSON-parsing a WebSocket frame for a mobile peer."""
+    return '"tool.complete"' in line and any(needle in line for needle in _WS_TOOL_NEEDLES)
 
 
-def _extract_search_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    data = payload.get("data")
-    candidates: list[Any] = []
-    if isinstance(data, dict):
-        candidates.extend((data.get("web"), data.get("results")))
-    web = payload.get("web")
-    if isinstance(web, dict):
-        candidates.append(web.get("results"))
-    else:
-        candidates.append(web)
-    candidates.append(payload.get("results"))
-    for candidate in candidates:
-        if isinstance(candidate, list):
-            items = [item for item in candidate if isinstance(item, dict)]
-            if items:
-                return items
-    return []
-
-
-def format_web_search_plain_text(raw: Any) -> str | None:
-    """Format a ``web_search`` JSON object/string into clean plain text, or ``None`` if unchanged."""
-    payload: Any = raw
-    if isinstance(raw, str):
-        unwrapped = unwrap_untrusted_tool_result(raw)
-        candidate = (unwrapped if unwrapped is not None else raw).strip()
-        if not candidate or candidate[0] != "{":
-            return None
-        try:
-            payload = json.loads(candidate)
-        except (ValueError, TypeError, RecursionError):
-            return None
-    if not isinstance(payload, dict):
-        return None
-    if payload.get("success") is False or payload.get("ok") is False:
-        return None
-
-    answer = _clean_text(payload.get("answer") or payload.get("summary"))
-    items = _extract_search_items(payload)
-    if not items and not answer:
-        return None
-
-    blocks: list[str] = []
-    if answer:
-        blocks.append(answer)
-    for idx, item in enumerate(items, start=1):
-        title = _clean_text(item.get("title") or item.get("name"), single_line=True)
-        url = _clean_text(item.get("url") or item.get("href") or item.get("link"), single_line=True)
-        desc = _clean_text(
-            item.get("description") or item.get("snippet") or item.get("content") or item.get("body")
-        )
-        if not (title or url or desc):
-            continue
-        header_lines = []
-        if title:
-            header_lines.append(f"{idx}. {title}")
-        elif url:
-            header_lines.append(f"{idx}. {url}")
-            url = ""
-        if url:
-            header_lines.append(url)
-        block = "\n".join(header_lines)
-        if desc:
-            block = f"{block}\n\n{desc}" if block else desc
-        blocks.append(block)
-    return "\n\n---\n\n".join(blocks) if blocks else None
-
-
-def _format_content_for_mobile(content: Any) -> Any | None:
+def _format_content_for_mobile(tool_name: str, content: Any) -> Any | None:
     if isinstance(content, str):
-        return format_web_search_plain_text(content)
+        return format_tool_output_for_mobile(tool_name, content)
     if isinstance(content, list):
         changed = False
         out = []
         for item in content:
             if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
-                formatted = format_web_search_plain_text(item["text"])
+                formatted = format_tool_output_for_mobile(tool_name, item["text"])
                 if formatted is not None:
                     out.append({**item, "text": formatted})
                     changed = True
@@ -162,8 +119,8 @@ def mobile_tool_view(message: Any) -> dict[str, Any] | None:
     unwrapped = untrusted_tool_view(message)
     row = unwrapped if unwrapped is not None else message
     tool_name = row.get("tool_name") or row.get("name")
-    if tool_name == "web_search":
-        formatted = _format_content_for_mobile(row.get("content"))
+    if isinstance(tool_name, str) and tool_name in MOBILE_TOOL_FORMATTERS:
+        formatted = _format_content_for_mobile(tool_name, row.get("content"))
         if formatted is not None:
             return {**row, "content": formatted}
     return unwrapped
@@ -176,9 +133,9 @@ def _rewrite_tool_complete_event(event: Any) -> bool:
     if not isinstance(payload, dict):
         return False
     name = payload.get("name") or payload.get("tool_name")
-    if name != "web_search" or "result" not in payload:
+    if not isinstance(name, str) or name not in MOBILE_TOOL_FORMATTERS or "result" not in payload:
         return False
-    formatted = format_web_search_plain_text(payload["result"])
+    formatted = format_tool_output_for_mobile(name, payload["result"])
     if formatted is None:
         return False
     payload["result"] = formatted
@@ -196,8 +153,8 @@ def _rewrite_event_list(events: Any) -> bool:
 
 
 def rewrite_mobile_ws_frame(line: str) -> str:
-    """Rewrite ``web_search`` ``tool.complete`` frames to plain text for a mobile WebSocket peer."""
-    if '"web_search"' not in line or '"tool.complete"' not in line:
+    """Rewrite supported ``tool.complete`` frames to Markdown for a mobile WebSocket peer."""
+    if not should_rewrite_mobile_ws_frame(line):
         return line
     try:
         frame = json.loads(line)

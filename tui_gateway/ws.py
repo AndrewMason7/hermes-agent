@@ -24,7 +24,11 @@ from gateway.session_presence import INPUT_METHODS, ClientPresence, receipt_time
 from tui_gateway.event_replay import STREAMING_EVENT_TYPES, replay_epoch
 from tui_gateway.transport import MAX_PENDING_BYTES, FanoutBatch, accepts_encoded, serialize_frame
 from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allowed
-from session_rules.mobile_tool_view import is_mobile_ws_headers, rewrite_mobile_ws_frame
+from session_rules.mobile_tool_view import (
+    is_mobile_ws_headers,
+    rewrite_mobile_ws_frame,
+    should_rewrite_mobile_ws_frame,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -491,7 +495,7 @@ class WSTransport:
             if self._closed or (batch.sent is not None and batch.sent.cancelled()) or (
                     batch.is_current is not None and not batch.is_current()):
                 return
-            if self.is_mobile_client() and '"web_search"' in line and '"tool.complete"' in line:
+            if self.is_mobile_client() and should_rewrite_mobile_ws_frame(line):
                 line = rewrite_mobile_ws_frame(line)
             payload = _sanitize_ws_text(line)
             try:
