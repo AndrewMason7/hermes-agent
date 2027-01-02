@@ -1127,16 +1127,22 @@ class AuthorityConnection:
                 await to_thread(display_projection, shown, self.authority.profile_id) if holds_old_reports(shown)
                 else display_projection(shown, self.authority.profile_id))
         transcript = await _resume_transcript(self.authority, ref, snapshot, history, omit)
-        if params.get('source') == 'desktop' and not omit:
+        resume_source = params.get('source')
+        if resume_source in ('mobile', 'ios') and hasattr(self.transport, 'mark_mobile_client'):
+            self.transport.mark_mobile_client()
+        if resume_source == 'desktop' and not omit:
             # Desktop paints ``messages`` as it paints a REST history page, so they get that page's display
             # fields (``display_content``, ``display_kind``); ``content`` stays the stored text.
             from hermes_cli.web_routers.sessions import _project_for_display
             transcript['messages'] = await to_thread(_project_for_display, history, home=self.authority.profile_id)
-        elif not omit and params.get('source') in ('mobile', 'ios', 'webapp'):
+        elif not omit and (resume_source in ('mobile', 'ios') or (
+                resume_source != 'webapp' and callable(getattr(self.transport, 'is_mobile_client', None))
+                and self.transport.is_mobile_client())):
+            from session_rules.mobile_tool_view import mobile_tool_view
+            transcript['messages'] = [mobile_tool_view(row) or row for row in transcript['messages']]
+        elif not omit and resume_source == 'webapp':
             from session_rules.untrusted_tool_view import untrusted_tool_view
-            transcript['messages'] = [
-                untrusted_tool_view(row) or row for row in transcript['messages']
-            ]
+            transcript['messages'] = [untrusted_tool_view(row) or row for row in transcript['messages']]
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id, **transcript, **display,
                 'running': snapshot.handle.execution_state == 'running',
                 'turn_started_at': snapshot.turn_started_at,

@@ -965,7 +965,9 @@ def _is_untyped_scaffold_notice(message) -> bool:
     return isinstance(content, str) and content.lstrip().startswith("[System:")
 
 
-def _project_for_display(messages: list, *, home=None, inline_images: bool = True) -> list:
+def _project_for_display(
+    messages: list, *, home=None, inline_images: bool = True, mobile_view: bool = False,
+) -> list:
     """Replace compaction summaries with their display-only projection and hide untyped
     gateway-scaffold notices.
 
@@ -989,6 +991,7 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
     from agent.history_commentary import project_history_commentary
     from agent.prompt_builder import STEER_DISPLAY_KIND
     from agent.turn_failure_copy import CONTENT_REFUSED_DISPLAY_KIND, untyped_failed_turn_display_kind
+    from session_rules.mobile_tool_view import mobile_tool_view
     from session_rules.untrusted_tool_view import untrusted_tool_view
 
     # inline_images=False (#116511): render content through the gateway's ``_coerce_message_text``
@@ -1046,8 +1049,10 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
         # A pre_llm_call veto stores a placeholder; the transcript shows what the user typed.
         if message.get("role") == "user" and (typed := withheld_prompt_text(message)) is not None:
             message = {**message, "display_content": typed}
-        if message.get("role") == "tool" and (unwrapped_tool := untrusted_tool_view(message)) is not None:
-            message = unwrapped_tool
+        if message.get("role") == "tool":
+            tool_view = mobile_tool_view(message) if mobile_view else untrusted_tool_view(message)
+            if tool_view is not None:
+                message = tool_view
         if (media := auto_media_lines(message)) and isinstance(message.get("content"), str):
             message = {**message, "display_content": message["content"] + media}
         if not is_compaction_summary_message(message):
@@ -1182,9 +1187,10 @@ async def get_session_messages(
     sid, _limit, latest_page, messages, has_more, next_cursor, heal = result
     if heal:
         _queue_display_index_heal(request, profile, *heal)
+    from session_rules.mobile_tool_view import is_mobile_request
     projected_messages = await _on_transcript_pool(
         _project_for_display, messages, home=_history_profile_home(profile),
-        inline_images=inline_images)
+        inline_images=inline_images, mobile_view=is_mobile_request(request))
     pagination = {
         "limit": _limit,
         "offset": offset,
@@ -1257,6 +1263,7 @@ async def get_session_messages_around(
     session_id: str, row_id: int = Query(..., ge=1), profile: Optional[str] = None,
     limit: int = Query(120, ge=1, le=120),
     tool_preview_chars: _ToolPreviewChars = None,
+    request: Request = None,  # type: ignore[assignment]  # None when awaited in-process
 ):
     """Bounded display page starting at a timeline prompt; no intervening payloads."""
     owner = _serving_profile(profile)
@@ -1273,9 +1280,11 @@ async def get_session_messages_around(
                                "order": "oldest", "offset": page.offset, "total": page.total,
                                "has_older": page.has_older, "has_newer": page.has_newer}}
 
+    from session_rules.mobile_tool_view import is_mobile_request
     result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
     result["messages"] = await _on_transcript_pool(
-        _project_for_display, result["messages"], home=_history_profile_home(profile))
+        _project_for_display, result["messages"], home=_history_profile_home(profile),
+        mobile_view=is_mobile_request(request))
     return result
 
 
@@ -1285,6 +1294,7 @@ async def get_session_message(
     message_id: int,
     profile: Optional[str] = None,
     inline_images: bool = Query(True),
+    request: Request = None,  # type: ignore[assignment]  # None when awaited in-process
 ):
     """Fetch one display-visible message row with its full, untruncated content (Show all)."""
     if message_id < 1:
@@ -1300,13 +1310,14 @@ async def get_session_message(
             return None
         return sid, row.as_wire_row()
 
+    from session_rules.mobile_tool_view import is_mobile_request
     result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
     if result is None:
         raise HTTPException(status_code=404, detail="Message not found")
     sid, wire_row = result
     projected = await _on_transcript_pool(
         _project_for_display, [wire_row], home=_history_profile_home(profile),
-        inline_images=inline_images)
+        inline_images=inline_images, mobile_view=is_mobile_request(request))
     if not projected:
         raise HTTPException(status_code=404, detail="Message not found")
     return {

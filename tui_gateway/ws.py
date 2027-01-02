@@ -24,6 +24,7 @@ from gateway.session_presence import INPUT_METHODS, ClientPresence, receipt_time
 from tui_gateway.event_replay import STREAMING_EVENT_TYPES, replay_epoch
 from tui_gateway.transport import MAX_PENDING_BYTES, FanoutBatch, accepts_encoded, serialize_frame
 from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allowed
+from session_rules.mobile_tool_view import is_mobile_ws_headers, rewrite_mobile_ws_frame
 
 _log = logging.getLogger(__name__)
 
@@ -303,6 +304,8 @@ class WSTransport:
         #: and for the ``user_id`` the agent is built with (``server._session_auth_user_id``).
         self.auth_identity = auth_identity
         self.desktop_local = False
+        self._mobile_ua = is_mobile_ws_headers(ws)
+        self._mobile_client_hint = False
         #: The client label this peer announced (``client.capabilities`` ``client``, unknown kind removed);
         #: None until it does. Self-declared, attribution only.
         self.client_identity: dict | None = None
@@ -334,6 +337,17 @@ class WSTransport:
         # One socket close per transport: the send-deadline path and abort() both reach for a 1011,
         # and under load both fire — latched on the loop thread so the peer gets a single close frame.
         self._close_scheduled = False
+
+    def mark_mobile_client(self) -> None:
+        """Remember that this socket's peer identified itself as a mobile app (e.g. session.resume)."""
+        self._mobile_client_hint = True
+
+    def is_mobile_client(self) -> bool:
+        """Whether this socket belongs to a native mobile app (explicit client.kind wins)."""
+        kind = self.client_identity.get("kind") if isinstance(self.client_identity, dict) else None
+        if isinstance(kind, str) and kind:
+            return kind == "mobile"
+        return self._mobile_client_hint or self._mobile_ua
 
     def _on_loop(self) -> bool:
         try:
@@ -477,6 +491,8 @@ class WSTransport:
             if self._closed or (batch.sent is not None and batch.sent.cancelled()) or (
                     batch.is_current is not None and not batch.is_current()):
                 return
+            if self.is_mobile_client() and '"web_search"' in line and '"tool.complete"' in line:
+                line = rewrite_mobile_ws_frame(line)
             payload = _sanitize_ws_text(line)
             try:
                 await asyncio.wait_for(self._ws.send_text(payload), timeout=_WS_SEND_DEADLINE_S)
