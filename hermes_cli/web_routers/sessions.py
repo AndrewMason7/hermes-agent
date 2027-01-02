@@ -1008,6 +1008,7 @@ def _project_for_display(
 
     from session_rules.voice_transcripts import without_voice_transcript
 
+    tool_projector = mobile_tool_view if mobile_view else untrusted_tool_view
     projected_messages = []
     for message in declare_delivered_reports(messages, home):
         message = _with_tool_call_labels(without_voice_transcript(message))  # model-only speech stays off display
@@ -1049,10 +1050,7 @@ def _project_for_display(
         # A pre_llm_call veto stores a placeholder; the transcript shows what the user typed.
         if message.get("role") == "user" and (typed := withheld_prompt_text(message)) is not None:
             message = {**message, "display_content": typed}
-        if message.get("role") == "tool":
-            tool_view = mobile_tool_view(message) if mobile_view else untrusted_tool_view(message)
-            if tool_view is not None:
-                message = tool_view
+        message = tool_projector(message) or message
         if (media := auto_media_lines(message)) and isinstance(message.get("content"), str):
             message = {**message, "display_content": message["content"] + media}
         if not is_compaction_summary_message(message):

@@ -11,6 +11,18 @@ import json
 import re
 from typing import Any
 
+from session_rules.mobile_tool_generic import (
+    flatten_dict_nested_values,
+    format_clarify_plain_text,
+    format_cronjob_plain_text,
+    format_manage_connections_plain_text,
+    format_skill_manage_plain_text,
+    format_skills_list_plain_text,
+    format_todo_list_plain_text,
+    format_tool_args_for_mobile,
+    format_tool_search_plain_text,
+    render_value_markdown,
+)
 from session_rules.untrusted_tool_view import unwrap_untrusted_tool_result
 
 _EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")
@@ -330,6 +342,29 @@ def format_tool_call_plain_text(raw: Any) -> str | None:
     return None
 
 
+def _dict_formatter(fn):
+    def _wrapped(raw: Any) -> str | None:
+        payload = parse_tool_json_object(raw)
+        return fn(payload) if payload is not None else None
+    return _wrapped
+
+
+def _parse_json_list(raw: Any) -> list[Any] | None:
+    if isinstance(raw, list):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    unwrapped = unwrap_untrusted_tool_result(raw)
+    candidate = (unwrapped if unwrapped is not None else raw).strip()
+    if not candidate or candidate[0] != "[":
+        return None
+    try:
+        parsed = json.loads(candidate)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, list) else None
+
+
 MOBILE_TOOL_FORMATTERS = {
     "web_search": format_web_search_plain_text,
     "web_extract": format_web_extract_plain_text,
@@ -337,12 +372,48 @@ MOBILE_TOOL_FORMATTERS = {
     "search_files": format_search_files_plain_text,
     "tool_describe": format_tool_describe_plain_text,
     "tool_call": format_tool_call_plain_text,
+    "todo_list": _dict_formatter(format_todo_list_plain_text),
+    "todo": _dict_formatter(format_todo_list_plain_text),
+    "tool_search": _dict_formatter(format_tool_search_plain_text),
+    "clarify": _dict_formatter(format_clarify_plain_text),
+    "skills_list": _dict_formatter(format_skills_list_plain_text),
+    "manage_connections": _dict_formatter(format_manage_connections_plain_text),
+    "skill_manage": _dict_formatter(format_skill_manage_plain_text),
+    "cronjob_manage": _dict_formatter(format_cronjob_plain_text),
+    "cronjob": _dict_formatter(format_cronjob_plain_text),
 }
 
 
-def format_tool_output_for_mobile(tool_name: str | None, raw: Any) -> str | None:
-    """Dispatch *raw* to the mobile Markdown formatter for *tool_name*, or ``None``."""
-    if not isinstance(tool_name, str):
-        return None
-    formatter = MOBILE_TOOL_FORMATTERS.get(tool_name)
-    return formatter(raw) if formatter is not None else None
+def format_tool_output_for_mobile(tool_name: str | None, raw: Any) -> Any | None:
+    """Format *raw* tool output for mobile viewers (bespoke Markdown or universal nested flattener)."""
+    if isinstance(tool_name, str):
+        formatter = MOBILE_TOOL_FORMATTERS.get(tool_name)
+        if formatter is not None:
+            formatted = formatter(raw)
+            if formatted is not None:
+                return formatted
+
+    payload = parse_tool_json_object(raw)
+    if payload is not None:
+        flattened = flatten_dict_nested_values(payload)
+        if flattened is None:
+            return None
+        return flattened if isinstance(raw, dict) else json.dumps(flattened, ensure_ascii=False)
+
+    root_list = _parse_json_list(raw)
+    if root_list is not None:
+        return render_value_markdown(root_list)
+    return None
+
+
+__all__ = [
+    "MOBILE_TOOL_FORMATTERS",
+    "format_search_files_plain_text",
+    "format_session_search_plain_text",
+    "format_tool_args_for_mobile",
+    "format_tool_call_plain_text",
+    "format_tool_describe_plain_text",
+    "format_tool_output_for_mobile",
+    "format_web_extract_plain_text",
+    "format_web_search_plain_text",
+]

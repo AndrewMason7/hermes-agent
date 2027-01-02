@@ -11,13 +11,16 @@ from hermes_cli.web_routers.sessions import _project_for_display
 from session_rules.mobile_tool_view import (
     format_search_files_plain_text,
     format_session_search_plain_text,
+    format_tool_args_for_mobile,
     format_tool_call_plain_text,
     format_tool_describe_plain_text,
+    format_tool_output_for_mobile,
     format_web_extract_plain_text,
     format_web_search_plain_text,
     is_mobile_user_agent,
     mobile_tool_view,
     rewrite_mobile_ws_frame,
+    should_rewrite_mobile_ws_frame,
 )
 from tui_gateway.ws import WSTransport
 
@@ -376,4 +379,160 @@ def test_ws_rewrite_and_project_cover_all_phase3_tools() -> None:
     [mob] = _project_for_display([row], mobile_view=True)
     assert json.loads(desk["content"]) == {"tools": {"demo": {"description": "Demo tool."}}}
     assert mob["content"] == "### `demo`\n\nDemo tool."
+
+
+def test_todo_list_input_and_output_formatting_and_todo_updated_untouched() -> None:
+    todos_arg = [
+        {"id": "1", "content": "Inspect tools", "status": "completed"},
+        {"id": "2", "content": "Build flattener", "status": "in_progress"},
+        {"id": "3", "content": "Write tests", "status": "pending"},
+        {"id": "4", "content": "Old step", "status": "cancelled"},
+    ]
+    formatted_args = format_tool_args_for_mobile("todo_list", {"merge": False, "todos": todos_arg})
+    assert formatted_args is not None
+    assert formatted_args["merge"] is False
+    assert "- [x] **1.** Inspect tools" in formatted_args["todos"]
+    assert "- [ ] **2.** Build flattener *(in progress)*" in formatted_args["todos"]
+    assert "- [ ] ~~**4.** Old step~~ *(cancelled)*" in formatted_args["todos"]
+
+    todo_out = format_tool_output_for_mobile(
+        "todo_list",
+        json.dumps({
+            "todos": todos_arg,
+            "summary": {"total": 4, "completed": 1, "in_progress": 1, "pending": 1, "cancelled": 1},
+        }),
+    )
+    assert isinstance(todo_out, str)
+    assert "**1/4 completed | 1 in progress | 1 pending | 1 cancelled**" in todo_out
+    assert "- [x] **1.** Inspect tools" in todo_out
+
+    # todo.updated and interactive clarify requests must NEVER be touched.
+    todo_updated_frame = json.dumps({
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {"type": "todo.updated", "payload": {"todos": todos_arg, "revision": 5}},
+    })
+    assert should_rewrite_mobile_ws_frame(todo_updated_frame) is False
+    assert rewrite_mobile_ws_frame(todo_updated_frame) == todo_updated_frame
+
+    clarify_req_frame = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "clarify.ask",
+        "params": {"questions": [{"question": "Pick one", "choices": ["A", "B"]}]},
+    })
+    assert should_rewrite_mobile_ws_frame(clarify_req_frame) is False
+    assert rewrite_mobile_ws_frame(clarify_req_frame) == clarify_req_frame
+
+
+def test_universal_flattener_handles_patch_and_unknown_plugin_tools() -> None:
+    patch_raw = json.dumps({
+        "success": True,
+        "diff": "--- a/x.py\n+++ b/x.py",
+        "files_modified": ["/home/claw/x.py"],
+        "lint": {"status": "ok", "output": ""},
+    })
+    flattened_patch = format_tool_output_for_mobile("patch", patch_raw)
+    assert isinstance(flattened_patch, str)
+    parsed = json.loads(flattened_patch)
+    assert parsed["success"] is True
+    assert parsed["diff"] == "--- a/x.py\n+++ b/x.py"
+    assert parsed["files_modified"] == "/home/claw/x.py"
+    assert parsed["lint"] == "**status:** ok"
+
+    # Unknown future/plugin tool with nested structuredContent is automatically flattened.
+    mcp_payload = {"ok": True, "structuredContent": {"items": [{"name": "alpha", "score": 9}]}}
+    flattened_mcp = format_tool_output_for_mobile("mcp__future__anything", mcp_payload)
+    assert isinstance(flattened_mcp, dict)
+    assert flattened_mcp["ok"] is True
+    assert isinstance(flattened_mcp["structuredContent"], str)
+    assert "alpha" in flattened_mcp["structuredContent"]
+
+    # Scalar-only tools like terminal remain completely untouched.
+    assert format_tool_output_for_mobile("terminal", json.dumps({"output": "hi", "exit_code": 0})) is None
+    assert format_tool_args_for_mobile("terminal", {"command": "ls", "timeout": 15}) is None
+
+
+def test_bespoke_tool_search_clarify_skills_connections_and_skill_manage() -> None:
+    ts = format_tool_output_for_mobile(
+        "tool_search",
+        {"queries": ["calendar"], "tools": {"gcal": {"source_name": "google", "description": "List events"}}},
+    )
+    assert isinstance(ts, str) and "### `gcal` *(google)*" in ts
+
+    cl = format_tool_output_for_mobile(
+        "clarify",
+        {"outcome": "submitted", "responses": [{"question": "Scope?", "user_response": "All", "status": "answered"}]},
+    )
+    assert isinstance(cl, str) and "**Q1:** Scope?" in cl and "**Answer:** All" in cl
+
+    sl = format_tool_output_for_mobile(
+        "skills_list",
+        {"skills": [{"name": "pdf", "category": "productivity", "description": "Work with PDFs"}]},
+    )
+    assert isinstance(sl, str) and "- **`pdf`** *(productivity)*: Work with PDFs" in sl
+
+    mc = format_tool_output_for_mobile(
+        "manage_connections",
+        {"connectors": [{"connector": "gmail", "connected": True}, {"connector": "slack", "connected": False}]},
+    )
+    assert isinstance(mc, str) and "- **`gmail`**: Connected" in mc and "- **`slack`**: Not connected" in mc
+
+    sm = format_tool_output_for_mobile(
+        "skill_manage",
+        {"results": [{"name": "my-skill", "action": "patch", "file_path": None, "success": True}]},
+    )
+    assert isinstance(sm, str) and "- **patch** `my-skill`: ok" in sm
+
+
+def test_assistant_tool_calls_and_ws_tool_start_separate_mobile_from_desktop() -> None:
+    assistant_row = {
+        "id": 50,
+        "session_id": "s1",
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "call-todo",
+                "type": "function",
+                "function": {
+                    "name": "todo_list",
+                    "arguments": json.dumps({
+                        "merge": False,
+                        "todos": [{"id": "1", "content": "Ship it", "status": "in_progress"}],
+                    }),
+                },
+            }
+        ],
+    }
+
+    [desk] = _project_for_display([assistant_row], mobile_view=False)
+    [mob] = _project_for_display([assistant_row], mobile_view=True)
+
+    desk_args = json.loads(desk["tool_calls"][0]["function"]["arguments"])
+    mob_args = json.loads(mob["tool_calls"][0]["function"]["arguments"])
+    assert isinstance(desk_args["todos"], list)
+    assert mob_args["merge"] is False
+    assert mob_args["todos"] == "- [ ] **1.** Ship it *(in progress)*"
+    # Source row is never mutated.
+    assert isinstance(json.loads(assistant_row["tool_calls"][0]["function"]["arguments"])["todos"], list)
+
+    # Live tool.start frame rewrites args for mobile only.
+    start_frame = json.dumps({
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+            "type": "tool.start",
+            "session_id": "s1",
+            "payload": {
+                "tool_id": "t1",
+                "name": "todo_list",
+                "args": {"merge": True, "todos": [{"id": "1", "content": "Done", "status": "completed"}]},
+            },
+        },
+    })
+    rewritten_start = json.loads(rewrite_mobile_ws_frame(start_frame))
+    assert rewritten_start["params"]["payload"]["args"]["merge"] is True
+    assert rewritten_start["params"]["payload"]["args"]["todos"] == "- [x] **1.** Done"
+
 
